@@ -4,7 +4,9 @@ package dmxstudio
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/Cd1s/EngineX-OS/docs/mods/src/modkit"
@@ -103,7 +105,7 @@ func (m *maestro) setTakeover(id string) error {
 			return err
 		}
 	}
-	m.takeoverID, m.takeoverError = id, ""
+	m.takeoverID, m.takeoverError, m.pendingShow = id, "", ""
 	m.takeoverAt, m.takeoverCueAt = time.Time{}, time.Time{}
 	return nil
 }
@@ -116,11 +118,11 @@ func (m *maestro) chooseLiveShow(id string) error {
 		if show.ID != id || show.Cues < 1 {
 			continue
 		}
-		if err := m.setTakeover(id); err != nil {
-			return err
-		}
+		m.pendingShow, m.takeoverError = id, ""
+		m.takeoverCueAt = time.Time{}
 		m.takeoverAt = time.Now()
 		if err := m.writeLive(oscMessage("/show", id)); err != nil {
+			m.pendingShow = ""
 			m.takeoverError = err.Error()
 			m.takeoverAt = time.Time{}
 			return err
@@ -131,6 +133,15 @@ func (m *maestro) chooseLiveShow(id string) error {
 	return modkit.Bad("Show is unavailable on Maestro")
 }
 
+func (m *maestro) failTakeover(message string) {
+	if m.takeoverID == "" && m.manual == nil {
+		// Selection may have reached Maestro even if its acknowledgement was lost.
+		m.resumeFollow()
+	}
+	m.pendingShow, m.takeoverAt, m.takeoverCueAt = "", time.Time{}, time.Time{}
+	m.takeoverError = message
+}
+
 // Wait for fresh selection feedback before starting cue one. Never send the
 // cue against the preceding show or repeatedly restart an automatic show.
 func (m *maestro) tickTakeover(now time.Time) {
@@ -138,16 +149,15 @@ func (m *maestro) tickTakeover(now time.Time) {
 		return
 	}
 	if now.Sub(m.takeoverAt) > 10*time.Second {
-		m.takeoverAt = time.Time{}
-		m.takeoverError = "Show not confirmed. Tap the show to retry."
+		m.failTakeover("Show not confirmed. Tap the show to retry.")
 		return
 	}
-	if !m.catalog.Reachable || m.catalogAt.Before(m.takeoverAt) || m.catalog.Selected != m.takeoverID {
+	if !m.catalog.Reachable || m.catalogAt.Before(m.takeoverAt) || m.catalog.Selected != m.pendingShow {
 		return
 	}
 	if m.takeoverCueAt.IsZero() {
 		if err := m.writeLive(oscCue(0)); err != nil {
-			m.takeoverError, m.takeoverAt = err.Error(), time.Time{}
+			m.failTakeover(err.Error())
 			return
 		}
 		m.takeoverCueAt = now
@@ -155,9 +165,59 @@ func (m *maestro) tickTakeover(now time.Time) {
 		return
 	}
 	p := m.catalog.Playing
-	if !m.catalogAt.Before(m.takeoverCueAt) && p != nil && p.ShowID == m.takeoverID && p.Index == 1 && p.Status == "playing" {
-		m.takeoverAt = time.Time{}
+	if !m.catalogAt.Before(m.takeoverCueAt) && p != nil && p.ShowID == m.pendingShow && p.Status == "playing" {
+		firstOrAdvanced := p.Index == 1
+		for _, show := range m.catalog.Shows {
+			if show.ID == p.ShowID && show.firstCueTimed && p.Index > 1 && p.Index <= show.Cues {
+				firstOrAdvanced = true
+				break
+			}
+		}
+		if firstOrAdvanced {
+			if err := m.setTakeover(m.pendingShow); err != nil {
+				m.failTakeover(err.Error())
+			}
+		}
 	}
+}
+
+func (c maestroSettings) controllerKey() string {
+	return fmt.Sprintf("%s:%d/%d", c.Host, c.Port, c.MCPPort)
+}
+
+// Editing the shortlist is a local preference; it never sends a lighting command.
+func (m *maestro) editFavorite(req map[string]any) error {
+	id, _ := req["showId"].(string)
+	key, _ := req["controller"].(string)
+	on, ok := req["on"].(bool)
+	if !ok || key != m.cfg.controllerKey() || !m.catalog.Reachable || !planUUID.MatchString(id) ||
+		!slices.ContainsFunc(m.catalog.Shows, func(s catalogShow) bool { return s.ID == id }) {
+		return modkit.Bad("Refresh the show list and select the favorite again")
+	}
+	current := m.favorites[key]
+	if slices.Contains(current, id) == on {
+		return nil
+	}
+	next := maps.Clone(m.favorites)
+	if next == nil {
+		next = make(map[string][]string)
+	}
+	ids := slices.Clone(current)
+	if on {
+		ids = append(ids, id)
+	} else {
+		ids = slices.DeleteFunc(ids, func(v string) bool { return v == id })
+	}
+	if len(ids) == 0 {
+		delete(next, key)
+	} else {
+		next[key] = ids
+	}
+	if err := modkit.SaveJSON(filepath.Join(m.dimmer.state, "favorite-shows.json"), next); err != nil {
+		return err
+	}
+	m.favorites = next
+	return nil
 }
 
 func (m *maestro) liveAction(req map[string]any) error {
@@ -168,11 +228,16 @@ func (m *maestro) liveAction(req map[string]any) error {
 	var packet []byte
 	override := false
 	switch control {
+	case "favorite":
+		return m.editFavorite(req)
 	case "show":
+		if key, present := req["controller"]; present && key != m.cfg.controllerKey() {
+			return modkit.Bad("The connected Maestro has changed. Select the show again")
+		}
 		id, _ := req["showId"].(string)
 		return m.chooseLiveShow(id)
 	case "follow":
-		if m.takeoverID != "" {
+		if m.takeoverID != "" || m.pendingShow != "" {
 			if err := m.setTakeover(""); err != nil {
 				return err
 			}
@@ -283,6 +348,8 @@ func (m *maestro) releaseHeld(name string, until *time.Time) {
 
 func (m *maestro) resumeFollow() {
 	m.manual = nil
+	m.tagRequest = tagPlayback{}
+	m.takeoverError = ""
 	m.last = maestroShow{}
 	m.follow.asked = cueRequest{}
 	m.fallback.done = false

@@ -5,6 +5,7 @@ The earlier panel runs as is. The native panel runs against stand-ins for Engine
 import ctypes
 import json
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -142,6 +143,19 @@ def check_panel(tmp):
     assert private_skin.items() <= manifest["qmlFiles"].items()
     for name in ("Panel.qml", "LegacyPanel.qml", "LivePanel.qml"):
         assert "127.0.0.1:17841/" in (tmp / name).read_text(), name
+    if "Prime4MixerReadout.qml" in manifest["qmlFiles"]:
+        module = tmp / "Planck"
+        module.mkdir()
+        (module / "qmldir").write_text("module Planck\nsingleton Planck 1.0 Planck.qml\n")
+        (module / "Planck.qml").write_text(r"""pragma Singleton
+import QtQml 2.12
+QtObject {
+    function getProperty(path) {
+        var match = /^\/Engine\/Mixer\/Channel([1-4])\/Volume\/Level$/.exec(path)
+        if (!match || match[1] === "4") return null
+        return {translator: {value: (Number(match[1]) - 1) / 2}}
+    }
+}""")
     clock = ThreadingHTTPServer(("127.0.0.1", 0), Clock)
     threading.Thread(target=clock.serve_forever, daemon=True).start()
     fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeMaestro)
@@ -189,8 +203,11 @@ def check_panel(tmp):
             wait_for("root.state.maestro.config.shows.warmup === 'Amber'")
             js("maestroPane.command({action:'maestroStart'})")
             wait_for("root.state.maestro.sent === 'Amber'")
-            assert rx.recv(256) == b"/show/name\0\0,s\0\0Amber\0\0\0"
-            assert rx.recv(256) == b"/show/play\0\0,\0\0\0"
+            # Amber is already playing. Once MCP is connected the helper confirms
+            # this directly, without restarting its transport. A cold OSC-only
+            # start may have emitted a selection/play pair before the first poll.
+            while select.select([rx], [], [], .05)[0]:
+                assert rx.recv(256) in (b"/show/name\0\0,s\0\0Amber\0\0\0", b"/show/play\0\0,\0\0\0")
             wait_for("root.state.maestro.catalog.reachable && root.state.maestro.catalog.shows.length === 2")
             assert js("maestroPane.playing.show === 'Amber' && maestroPane.playing.count === 8")
             assert js("maestroPane.showInfo('Amber').auto && maestroPane.showInfo('Amber').seconds === 360")
@@ -265,6 +282,7 @@ def check_native(app, tmp, version):
     """Panel.qml with Engine's Settings parts present loads the native page and drives the helper."""
     view = QQuickView()
     view.engine().addImportPath(str(STANDINS / "imports"))
+    view.engine().addImportPath(str(tmp))
     view.resize(1280, 720)
     view.setSource(QUrl.fromLocalFile(str(tmp / "Panel.qml")))
     if view.status() != QQuickView.Ready:
@@ -321,6 +339,11 @@ def check_native(app, tmp, version):
 
     js("panel.request({action:'start'})")
     wait_for("panel.toolsError.indexOf('DMX output') >= 0")
+
+    if (tmp / "Prime4MixerReadout.qml").exists():
+        tab("Decks")
+        values = [find("prime4Fader" + str(i)).property("valueText") for i in range(1, 5)]
+        assert values == ["0 %", "50 %", "100 %", "Unavailable"], values
 
     tab("Settings")
     assert find("maestroModVersion").property("value") == version
@@ -393,6 +416,8 @@ def check_live_shortcut(app, tmp, feedback_port):
         view.rootContext().setContextProperty("maestroNativeLightingIcon", QUrl.fromLocalFile(icon_path))
     for module in ("Planck", "airQuick", "Common"):
         path = tmp / module
+        if module == "Planck" and path.exists():
+            continue
         path.mkdir()
         (path / "qmldir").write_text("module " + module + "\nStub 1.0 Stub.qml\n")
         (path / "Stub.qml").write_text("import QtQml 2.12\nQtObject {}\n")
@@ -514,12 +539,25 @@ Item {
         wait(lambda: find("liveShow0") and find("liveShow0").isEnabled())
         assert not find("liveCue18") and all(find("liveShow" + str(i)).isEnabled() for i in range(8))
         assert view.grabWindow().save("maestro-show-picker.png")
+        tap("liveEditFavorites")
+        tap("liveShow1")
+        wait(lambda: find("liveShow1").property("text").startswith("★"))
+        tap("liveEditFavorites")
+        wait(lambda: find("liveShow0").property("text") == "★  Morning")
+        assert view.grabWindow().save("maestro-favorite-shows.png")
+        tap("liveEditFavorites")
+        tap("liveShow1")
+        wait(lambda: find("liveShow1").property("text").startswith("☆"))
+        tap("liveEditFavorites")
+        wait(lambda: find("liveShow0").property("text") == "House lights")
         tap("liveShow0")
         packet("/show", b",s\0\0" + FakeMaestro.selected_show.encode() + bytes(4))
         packet("/show/cue", b",i\0\0" + struct.pack(">i",0))
         FakeMaestro.cue_index = 0
         FakeMaestro.playback = "PATTERN_STATUS_PLAYING"
         wait(lambda: "Manual takeover" in find("liveCueStatus").property("text"))
+        wait(lambda: find("liveFollow").width() >= find("liveFollow").implicitWidth() - 1)
+        assert view.grabWindow().save("maestro-manual-takeover.png")
         tap("liveFollow")
         wait(lambda: find("liveFollowStatus"))
         FakeMaestro.cue_index = 17
@@ -631,6 +669,9 @@ Item {
             assert not find("liveFader_master")
             row = find("liveFader_" + key)
             slider = row.findChild(QQuickItem, "ControlCenterSlider")
+            # The bank switch rebuilds the rows; let Qt polish their geometry
+            # before converting the slider handle to touchscreen coordinates.
+            QTest.qWait(80)
             handle = point(slider.property("handle"))
             start = point(slider)
             def at_edge(level):
@@ -643,7 +684,7 @@ Item {
             QTest.touchEvent(view, touch_device).press(0, handle, view).commit()
             QTest.touchEvent(view, touch_device).move(0, first, view).commit()
             QTest.qWait(120)
-            assert row.property("pressed") and round(row.property("value")) == first_level
+            assert row.property("pressed") and round(row.property("value")) == first_level, (key, handle, first, row.property("pressed"), row.property("value"))
             if key == "motion/range":
                 # The controller polls while the finger stays down. A change to the same zone
                 # must reach the panel without forcing the handle away from its touch position.

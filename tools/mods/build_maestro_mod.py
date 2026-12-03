@@ -110,11 +110,11 @@ def maestro_files(version, helpers, plans=(), homepage="https://github.com/syntr
     return files
 
 
-def add_sc6000_r2_shortcut(files, packs_path):
-    """Build the private JP13 overlay from the exact English skin the player already runs."""
+def add_r2_shortcut(files, packs_path):
+    """Build the private JP13/JC11 r2 overlay from the exact English skin the player already runs."""
     digest = hashlib.sha256(packs_path.read_bytes()).hexdigest()
     if digest != "44f5c429d6020cf3e07294ecfa7955d2750ebd7a2628b1b347b10112b9c08c6d":
-        raise ValueError("Expected the SC6000 5.3.0.5-r2 ui-packs.tar.xz")
+        raise ValueError("Expected the verified SC6000/PRIME 4 5.3.0.5-r2 ui-packs.tar.xz")
     from build_packs import MAESTRO_CONTROL_CENTER
     manifest = json.loads(files["mod.json"])
     mod_id = manifest["id"]
@@ -149,11 +149,24 @@ def add_sc6000_r2_shortcut(files, packs_path):
             text = pack.extractfile("packs/en/" + base + rel).read().decode()
             for before, after in changes:
                 if text.count(before) != 1:
-                    raise ValueError("Unexpected SC6000 UI layout in " + rel)
+                    raise ValueError("Unexpected r2 UI layout in " + rel)
                 text = text.replace(before, after)
             filename = Path(rel).name
             files[filename] = text.encode()
             manifest["qmlFiles"][filename] = base + rel
+    files["mod.json"] = b.json_bytes(manifest)
+    b.validate(files)
+
+
+def add_prime4_readout(files):
+    name = "Prime4MixerReadout.qml"
+    manifest = json.loads(files["mod.json"])
+    manifest["qmlFiles"][name] = f"EngineXMods/{manifest['id']}/{name}"
+    files[name] = Path(__file__).with_name(name).read_bytes()
+    marker = b"        Item { Layout.preferredHeight: 32 }"
+    if files["NativeDecks.qml"].count(marker) != 1:
+        raise ValueError("Unexpected Maestro Decks layout")
+    files["NativeDecks.qml"] = files["NativeDecks.qml"].replace(marker, b"        Prime4MixerReadout {},\n" + marker)
     files["mod.json"] = b.json_bytes(manifest)
     b.validate(files)
 
@@ -170,7 +183,9 @@ def main():
     ap.add_argument("--engine-qrc", type=Path, metavar="DIR",
                     help="Engine's extracted qrc from the deck's firmware: adds the Control Center with the MaestroDMX "
                          "tab for this id (a deck build; never publish it)")
-    ap.add_argument("--sc6000-r2-packs", type=Path, help="Private deck build with the Live toolbar shortcut from the r2 ui-packs.tar.xz")
+    packs = ap.add_mutually_exclusive_group()
+    packs.add_argument("--sc6000-r2-packs", type=Path, help="Private JP13 toolbar build from its r2 UI pack")
+    packs.add_argument("--prime4-r2-packs", type=Path, help="Private JC11 toolbar build with internal mixer readout")
     ap.add_argument("--shared-id", action="store_true",
                     help="build under the id dmx-studio, for decks whose UI pack only knows that id")
     args = ap.parse_args()
@@ -185,9 +200,12 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         helpers = build_helpers(Path(tmp), args.version, args.autostart, args.fallback_show)
     files = maestro_files(args.version, helpers, plans, args.homepage, args.shared_id, args.engine_qrc)
-    if args.sc6000_r2_packs:
+    r2_packs = args.sc6000_r2_packs or args.prime4_r2_packs
+    if r2_packs:
         sys.path.insert(0, str(b.ROOT / "tools/ui-mod"))
-        add_sc6000_r2_shortcut(files, args.sc6000_r2_packs)
+        add_r2_shortcut(files, r2_packs)
+    if args.prime4_r2_packs:
+        add_prime4_readout(files)
     blob = b.archive(files)
     args.out.write_bytes(blob)
     print(f"{json.loads(files['mod.json'])['id']} {args.version}: {len(files)} files, {len(blob)} bytes, sha256={hashlib.sha256(blob).hexdigest()}")

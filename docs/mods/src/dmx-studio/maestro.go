@@ -112,9 +112,13 @@ func (c maestroSettings) validate() error {
 }
 
 type maestro struct {
+	favorites            map[string][]string // keyed by the configured OSC and feedback endpoint
 	master               liveFeedback[int]
 	smoke                smokeState
-	takeoverID           string
+	takeoverID           string // last confirmed manual selection
+	pendingShow          string
+	tagRequest           tagPlayback
+	catalogGeneration    uint64
 	takeoverAt           time.Time
 	takeoverCueAt        time.Time
 	takeoverError        string
@@ -155,6 +159,9 @@ func newMaestro(state string) (*maestro, error) {
 	if err := modkit.LoadJSON(filepath.Join(state, "manual-show.json"), &m.takeoverID); err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read manual show: %w", err)
 	}
+	if err := modkit.LoadJSON(filepath.Join(state, "favorite-shows.json"), &m.favorites); err != nil && !os.IsNotExist(err) {
+		m.fault = "Could not read favorite shows: " + err.Error()
+	}
 	saved := m.cfg
 	saved.Shows = map[string]string{}
 	err := modkit.LoadJSON(filepath.Join(state, "maestro.json"), &saved)
@@ -182,6 +189,7 @@ func (m *maestro) stop() {
 		m.sendSmoke(false)
 	}
 	m.manual = nil
+	m.pendingShow = ""
 	m.takeoverAt = time.Time{}
 	m.autoStartRetry = time.Time{}
 	if m.socket != nil {
@@ -212,6 +220,7 @@ func (m *maestro) startOSCLocked() error {
 	return nil
 }
 func (m *maestro) clearClock() {
+	m.tagRequest = tagPlayback{}
 	m.follow = deckFollow{}
 	m.fallback = fallbackPlayback{}
 	m.source = ""
@@ -256,6 +265,10 @@ func (m *maestro) action(action string, req map[string]any, state string) error 
 			m.midi.close()
 		}
 		if c.Host != m.cfg.Host || c.Port != m.cfg.Port || c.MCPPort != m.cfg.MCPPort {
+			m.catalogGeneration++
+			m.catalog = maestroCatalog{}
+			m.catalogAt = time.Time{}
+			m.wakeCatalog()
 			m.master = liveFeedback[int]{}
 			m.dim.Global = 0
 			m.smoke = smokeState{revision: m.smoke.revision}
@@ -403,6 +416,7 @@ func (m *maestro) observe(decks []deckSnapshot, now time.Time) {
 	m.bpm = d.effectiveBPM()
 	m.position = d.PositionMS
 	m.seen = now
+	previousTarget := m.next
 	m.next = maestroShow{}
 	if fallback {
 		m.next = maestroShow{"/show", m.cfg.FallbackShow}
@@ -410,6 +424,9 @@ func (m *maestro) observe(decks []deckSnapshot, now time.Time) {
 		m.next = m.follow.show
 	} else if d.TrackKey != "" {
 		m.next = m.cfg.showForTag(d.LightTag)
+	}
+	if previousTarget != m.next || fallback || m.follow.show.target != "" {
+		m.tagRequest = tagPlayback{}
 	}
 }
 func oscString(packet []byte, s string) []byte {
@@ -479,6 +496,58 @@ func (m *maestro) fallbackPackets(now time.Time) [][]byte {
 	return nil
 }
 
+// A plain tag starts at a phrase boundary. When MCP is available, wait for
+// selection before play and verify the resulting transport on a later poll.
+type tagPlayback struct {
+	sentPlay bool
+	target   maestroShow
+	attempts int
+	sent     time.Time
+}
+
+func (m *maestro) tagPacket(now time.Time) []byte {
+	r := &m.tagRequest
+	if r.target.target == "" || !m.catalog.Reachable || m.catalogAt.Before(r.sent) {
+		return nil
+	}
+	selected := m.catalog.Selected == r.target.target && r.target.address == "/show"
+	if r.target.address == "/show/name" {
+		for _, show := range m.catalog.Shows {
+			if show.Name == r.target.target && show.ID == m.catalog.Selected {
+				selected = true
+				break
+			}
+		}
+	}
+	if p := m.catalog.Playing; selected && p != nil && p.ShowID == m.catalog.Selected && p.Status == "playing" {
+		m.last = r.target
+		m.fault = ""
+		m.tagRequest = tagPlayback{}
+		return nil
+	}
+	if r.attempts >= 6 {
+		m.fault = "Track show not confirmed: " + r.target.target
+		// Keep following the current track if feedback or OSC recovers mid-set.
+		// Retry slowly after the initial burst, polling at the normal cadence.
+		if now.Sub(r.sent) < 10*time.Second {
+			return nil
+		}
+	}
+	if r.sentPlay == selected && !r.sent.IsZero() && now.Sub(r.sent) < time.Second {
+		return nil
+	}
+	if r.attempts < 6 {
+		r.attempts++
+	}
+	r.sentPlay = selected
+	r.sent = now
+	m.wakeCatalog()
+	if selected {
+		return oscMessage("/show/play")
+	}
+	return oscMessage(r.target.address, r.target.target)
+}
+
 func (m *maestro) tick(now time.Time) {
 	m.sendMu.Lock()
 	defer m.sendMu.Unlock()
@@ -495,7 +564,7 @@ func (m *maestro) tick(now time.Time) {
 	if !m.strobeUntil.IsZero() && !now.Before(m.strobeUntil) {
 		m.releaseHeld("strobe", &m.strobeUntil)
 	}
-	if m.takeoverID != "" {
+	if m.takeoverID != "" || m.pendingShow != "" {
 		m.tickTakeover(now)
 		m.mu.Unlock()
 		return
@@ -544,6 +613,15 @@ func (m *maestro) tick(now time.Time) {
 		}
 		return
 	}
+	if valid && m.socket != nil && m.tagRequest.target.target != "" {
+		packet := m.tagPacket(now)
+		socket := m.socket
+		m.mu.Unlock()
+		if packet != nil {
+			m.sendPackets(socket, [][]byte{packet}, maestroShow{})
+		}
+		return
+	}
 	// Look ahead by the lead time: Maestro needs a moment to load and start a show.
 	ahead := beat + float64(m.cfg.LeadMS)/1000*m.bpm/60
 	idx := int(math.Floor(ahead / float64(m.cfg.Phrase)))
@@ -557,6 +635,19 @@ func (m *maestro) tick(now time.Time) {
 	if idx != previous+1 || show.target == "" || show == m.last {
 		m.mu.Unlock()
 		return
+	}
+	if m.cfg.MCPPort != 0 && m.catalog.Reachable {
+		m.tagRequest = tagPlayback{target: show}
+		packet := m.tagPacket(now)
+		m.mu.Unlock()
+		if packet != nil {
+			m.sendPackets(socket, [][]byte{packet}, maestroShow{})
+		}
+		return
+	}
+	if m.cfg.MCPPort != 0 {
+		m.tagRequest = tagPlayback{target: show, attempts: 1, sent: now}
+		m.wakeCatalog()
 	}
 	m.mu.Unlock()
 	m.sendPackets(socket, [][]byte{oscMessage(show.address, show.target), oscMessage("/show/play")}, show)
@@ -630,7 +721,7 @@ func (m *maestro) status() map[string]any {
 	}
 	smokeOn, smokeConfirmed := m.smoke.status(now)
 	master, masterConfirmed := m.master.status(now)
-	return map[string]any{"version": maestroModVersion, "smokeOn": smokeOn, "smokeConfirmed": smokeConfirmed, "smokeRevision": m.smoke.revision,
-		"liveMaster": master, "liveMasterConfirmed": masterConfirmed, "manual": m.manual != nil || m.takeoverID != "", "manualShow": m.takeoverID, "showPending": !m.takeoverAt.IsZero(), "showError": m.takeoverError, "config": m.cfg, "armed": m.socket != nil, "starting": !m.autoStartRetry.IsZero(), "decks": decks, "source": source, "bpm": m.bpm,
+	return map[string]any{"controller": m.cfg.controllerKey(), "favoriteShows": m.favorites[m.cfg.controllerKey()], "version": maestroModVersion, "smokeOn": smokeOn, "smokeConfirmed": smokeConfirmed, "smokeRevision": m.smoke.revision,
+		"liveMaster": master, "liveMasterConfirmed": masterConfirmed, "manual": m.manual != nil || m.takeoverID != "" || m.pendingShow != "", "manualShow": m.takeoverID, "showPending": !m.takeoverAt.IsZero(), "showError": m.takeoverError, "config": m.cfg, "armed": m.socket != nil, "starting": !m.autoStartRetry.IsZero(), "decks": decks, "source": source, "bpm": m.bpm,
 		"beat": int(math.Floor(math.Mod(beat, float64(m.cfg.Phrase)))) + 1, "valid": valid, "next": next, "sent": m.last.target, "error": m.fault, "midi": m.midi.status(m.cfg), "catalog": m.catalog, "deckFollow": m.followStatus(), "planError": m.planError, "dim": m.dim}
 }

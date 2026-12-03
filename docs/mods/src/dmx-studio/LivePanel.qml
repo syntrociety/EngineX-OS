@@ -13,7 +13,7 @@ Rectangle {
     property bool online: false
     property int bank: 0
     property var queue: []
-    onVisibleChanged: if (!visible) clearCueRequest()
+    onVisibleChanged: if (!visible) { clearCueRequest(); editingFavorites = false }
     property bool sending: false
     property string errorText: ""
     readonly property var catalog: status.catalog || ({})
@@ -48,7 +48,17 @@ Rectangle {
         clearCueRequest()
     }
     readonly property var banks: ["Cues", "Motion", "Wash", "Environment", "Shows"]
-    readonly property var shows: catalog.shows || []
+    property bool editingFavorites: false
+    onBankChanged: editingFavorites = false
+    readonly property string controller: status.controller || ""
+    onControllerChanged: editingFavorites = false
+    readonly property var favorites: status.favoriteShows || []
+    readonly property var shows: {
+        var all = catalog.shows || []
+        if (editingFavorites || !favorites.length) return all
+        return all.filter(function(s) { return favorites.indexOf(s.id) >= 0 }).concat(
+            all.filter(function(s) { return favorites.indexOf(s.id) < 0 }))
+    }
     readonly property bool manualShowPlaying: !!status.manualShow && !status.showPending && !status.showError &&
         showingPlaying && playing.showId === status.manualShow && playing.status === "playing"
     readonly property int zone: [0, 1, 2, 4, 0][bank]
@@ -149,6 +159,15 @@ Rectangle {
                     : livePanel.showingPlaying ? [livePanel.manualShowPlaying ? "Manual takeover" : "", livePanel.playing.show, livePanel.playing.cue].filter(Boolean).join("  ·  ")
                     : livePanel.selectedShow.name || livePanel.playing.show || "Live controls")
             }
+            LiveButton {
+                objectName: "liveEditFavorites"
+                visible: livePanel.bank === 4
+                enabled: livePanel.online && !!livePanel.catalog.reachable && livePanel.shows.length > 0
+                Layout.fillHeight: true
+                text: livePanel.editingFavorites ? "Done" : "Edit favorites"
+                accented: livePanel.editingFavorites
+                onClicked: livePanel.editingFavorites = !livePanel.editingFavorites
+            }
             Label {
                 visible: livePanel.bank === 4
                 font: Style.fontH2
@@ -166,7 +185,8 @@ Rectangle {
             LiveButton {
                 objectName: "liveFollow"
                 visible: !livePanel.armed || !!livePanel.status.manual
-                Layout.preferredWidth: livePanel.compact ? 176 : 218
+                Layout.minimumWidth: implicitWidth
+                Layout.preferredWidth: Math.max(implicitWidth, livePanel.compact ? 176 : 218)
                 Layout.fillHeight: true
                 text: livePanel.armed ? "Resume Deck Follow" : "Enable OSC"
                 enabled: livePanel.online
@@ -215,13 +235,27 @@ Rectangle {
                     readonly property var show: livePanel.shows[index] || ({})
                     readonly property string showId: show.id || ""
                     wrapLabel: true
-                    text: show.name || showId
-                    enabled: livePanel.armed && !!livePanel.catalog.reachable && !!showId && show.cues > 0
+                    readonly property bool favorite: livePanel.favorites.indexOf(showId) >= 0
+                    text: (favorite ? "★  " : livePanel.editingFavorites ? "☆  " : "") + (show.name || showId)
+                        + (show.cues > 0 ? "" : " · Unavailable")
+                    enabled: livePanel.online && !!livePanel.catalog.reachable && !!showId && (livePanel.editingFavorites || (livePanel.armed && show.cues > 0))
                     accented: livePanel.showingPlaying && livePanel.playing.status === "playing" && livePanel.playing.showId === showId
                     property string pressedShow: ""
-                    onPressed: pressedShow = showId
+                    property string pressedController: ""
+                    property bool editingOnPress: false
+                    onPressed: {
+                        pressedShow = showId
+                        pressedController = livePanel.controller
+                        editingOnPress = livePanel.editingFavorites
+                    }
                     onCanceled: pressedShow = ""
-                    onClicked: if (pressedShow && pressedShow === showId) livePanel.send("show", {showId: pressedShow})
+                    onClicked: {
+                        if (!pressedShow || pressedShow !== showId || pressedController !== livePanel.controller ||
+                                editingOnPress !== livePanel.editingFavorites) return
+                        if (editingOnPress)
+                            livePanel.send("favorite", {controller: pressedController, showId: pressedShow, on: !favorite})
+                        else livePanel.send("show", {showId: pressedShow, controller: pressedController})
+                    }
                 }
             }
             Label {

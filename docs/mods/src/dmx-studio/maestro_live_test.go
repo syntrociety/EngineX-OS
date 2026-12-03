@@ -207,6 +207,12 @@ func TestLiveShowTakeoverSurvivesTrackChangesAndRestart(t *testing.T) {
 	}
 	m.tick(time.Now())
 	read(oscMessage("/show/name", "Automatic B"))
+	// Play only after Maestro reports the newly selected show.
+	m.catalog.Selected = "automatic-b"
+	m.catalog.Shows = append(m.catalog.Shows, catalogShow{ID: "automatic-b", Name: "Automatic B"})
+	now := time.Now().Add(1100 * time.Millisecond)
+	m.seen, m.catalogAt = now, now
+	m.tick(now)
 	read(oscMessage("/show/play"))
 	restarted, err = newMaestro(state)
 	if err != nil || restarted.takeoverID != "" || m.takeoverID != "" {

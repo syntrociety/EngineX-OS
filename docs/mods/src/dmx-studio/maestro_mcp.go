@@ -23,18 +23,19 @@ import (
 )
 
 type catalogShow struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Cues     int    `json:"cues"`
-	Auto     bool   `json:"auto"`    // every cue has a finite duration: the show runs on after /show/play
-	Seconds  int    `json:"seconds"` // sum of the cue durations when Auto
-	Laser    bool   `json:"laser"`   // a cue lights a zone whose fixture group is named like a laser
-	cueNames []string
-	firstCue string
-	cueCodes map[string]string
-	holdCues map[string]int
-	allHold  bool
-	Energy   []int `json:"energy"` // 0-100 per cue, in show order
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Cues          int    `json:"cues"`
+	Auto          bool   `json:"auto"`    // every cue has a finite duration: the show runs on after /show/play
+	Seconds       int    `json:"seconds"` // sum of the cue durations when Auto
+	Laser         bool   `json:"laser"`   // a cue lights a zone whose fixture group is named like a laser
+	cueNames      []string
+	firstCue      string
+	firstCueTimed bool
+	cueCodes      map[string]string
+	holdCues      map[string]int
+	allHold       bool
+	Energy        []int `json:"energy"` // 0-100 per cue, in show order
 }
 
 type catalogPlaying struct {
@@ -277,6 +278,7 @@ func summarize(show mcpShow, laserZones map[int]bool) catalogShow {
 		}
 		if i == 0 {
 			out.firstCue = cue.ID
+			out.firstCueTimed = duration > 0
 		}
 		if words := strings.Fields(cue.Name); len(words) > 0 && lighting.ValidCode(words[0]) {
 			code := words[0]
@@ -395,6 +397,7 @@ func readCatalog(ctx context.Context, host string, port int, cache map[string]ca
 		cache[id] = known
 		return known, nil
 	}
+	detailsComplete := true
 	selectedIndex, selectedFresh := -1, false
 	for _, item := range list.Show {
 		known, ok := cache[item.ID]
@@ -402,7 +405,13 @@ func readCatalog(ctx context.Context, host string, port int, cache map[string]ca
 			var err error
 			known, err = readShow(item.ID)
 			if err != nil {
-				return maestroCatalog{}, err
+				if ctx.Err() != nil {
+					return maestroCatalog{}, ctx.Err()
+				}
+				detailsComplete = false
+				delete(cache, item.ID)
+				catalog.Shows = append(catalog.Shows, catalogShow{ID: item.ID, Name: item.Name})
+				continue
 			}
 			if item.ID == list.Selected {
 				selectedFresh = true
@@ -427,12 +436,16 @@ func readCatalog(ctx context.Context, host string, port int, cache map[string]ca
 	if err := c.call(ctx, "get_playback_state", nil, &state); err != nil {
 		return maestroCatalog{}, err
 	}
-	if state.Mode == "PATTERN_MODE_SHOW" && state.ShowID == "" && selectedIndex >= 0 && list.Selected != "" &&
+	if detailsComplete && state.Mode == "PATTERN_MODE_SHOW" && state.ShowID == "" && selectedIndex >= 0 && list.Selected != "" &&
 		state.PlayIndex != nil && *state.PlayIndex >= 0 && planUUID.MatchString(state.CurrentCue.ID) {
 		if !selectedFresh {
 			show, err := readShow(list.Selected)
 			if err != nil {
-				return maestroCatalog{}, err
+				if ctx.Err() != nil {
+					return maestroCatalog{}, ctx.Err()
+				}
+				delete(cache, list.Selected)
+				show = catalogShow{ID: list.Selected, Name: catalog.Shows[selectedIndex].Name}
 			}
 			catalog.Shows[selectedIndex] = show
 		}
@@ -509,7 +522,7 @@ func readMaster(ctx context.Context, host string, port int) *int {
 func (m *maestro) watchMaster(ctx context.Context) {
 	for ctx.Err() == nil {
 		m.mu.Lock()
-		host, port, oscPort := m.cfg.Host, m.cfg.MCPPort, m.cfg.Port
+		host, port, generation := m.cfg.Host, m.cfg.MCPPort, m.catalogGeneration
 		m.mu.Unlock()
 		if host != "" && port != 0 {
 			sampled := time.Now()
@@ -517,7 +530,7 @@ func (m *maestro) watchMaster(ctx context.Context) {
 			level := readMaster(request, host, port)
 			cancel()
 			m.mu.Lock()
-			if host == m.cfg.Host && port == m.cfg.MCPPort && oscPort == m.cfg.Port {
+			if generation == m.catalogGeneration {
 				m.master.observe(level, sampled)
 			}
 			m.mu.Unlock()
@@ -547,27 +560,25 @@ func (m *maestro) watch(stop <-chan struct{}) {
 		<-masterDone
 	}()
 	cache := map[string]catalogShow{}
-	var target string
+	var cacheGeneration uint64
 	var lastFull time.Time
 	for {
 		m.mu.Lock()
-		host, port := m.cfg.Host, m.cfg.MCPPort
+		host, port, generation := m.cfg.Host, m.cfg.MCPPort, m.catalogGeneration
 		targetPlan := ""
 		if m.socket != nil && m.takeoverID == "" {
 			targetPlan = m.follow.showID
 		}
 		started := time.Now()
 		delay := 2 * time.Second
-		if !m.takeoverAt.IsZero() || targetPlan != "" && (!m.follow.load.IsZero() || (m.follow.asked.id != "" && (m.catalog.Playing == nil || m.catalog.Playing.CueID != m.follow.asked.id))) {
+		if !m.takeoverAt.IsZero() || m.tagRequest.target.target != "" && m.tagRequest.attempts < 6 || targetPlan != "" && (!m.follow.load.IsZero() || (m.follow.asked.id != "" && (m.catalog.Playing == nil || m.catalog.Playing.CueID != m.follow.asked.id))) {
 			delay = 250 * time.Millisecond
 		}
 		m.mu.Unlock()
-		if where := net.JoinHostPort(host, strconv.Itoa(port)); where != target {
-			target, cache, lastFull = where, map[string]catalogShow{}, time.Time{}
+		if generation != cacheGeneration {
+			cacheGeneration, cache, lastFull = generation, map[string]catalogShow{}, time.Time{}
 		}
-		if host == "" || port == 0 {
-			m.setCatalog(maestroCatalog{})
-		} else {
+		if host != "" && port != 0 {
 			full := time.Since(lastFull) > time.Minute
 			catalog, err := readCatalog(ctx, host, port, cache, full, targetPlan)
 			if ctx.Err() != nil {
@@ -579,7 +590,7 @@ func (m *maestro) watch(stop <-chan struct{}) {
 				lastFull = time.Now()
 			}
 			m.mu.Lock()
-			if host == m.cfg.Host && port == m.cfg.MCPPort {
+			if generation == m.catalogGeneration && host == m.cfg.Host && port == m.cfg.MCPPort {
 				m.catalog = catalog
 				m.catalogAt = started
 				m.smoke.observe(catalog.smokeOn, catalog.smokeAt)
@@ -593,10 +604,4 @@ func (m *maestro) watch(stop <-chan struct{}) {
 		case <-time.After(delay):
 		}
 	}
-}
-
-func (m *maestro) setCatalog(c maestroCatalog) {
-	m.mu.Lock()
-	m.catalog = c
-	m.mu.Unlock()
 }

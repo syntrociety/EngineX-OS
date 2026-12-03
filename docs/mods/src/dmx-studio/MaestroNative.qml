@@ -92,6 +92,7 @@ ColumnLayout {
     Prefs.PreferencesTabView {
         id: tabs
         objectName: "maestroTabs"
+        Layout.topMargin: 12
         tabs: ListModel {
             ListElement { display: "Show" }
             ListElement { display: "Live" }

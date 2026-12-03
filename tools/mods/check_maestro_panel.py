@@ -373,6 +373,7 @@ def check_native(app, tmp, version):
         return (item.mapToScene(QPointF(0, 0)).x(), item.mapToScene(QPointF(item.width(), 0)).x())
 
     menu = find("ControlCenter_SubTabBar")
+    assert menu.mapToItem(find("maestroNative"), QPointF(0, 0)).y() == 12
     indicators = find("maestroStatusBand")
     assert indicators.parentItem() == menu and indicators.isVisible()
     status_text = [item.property("text") for row in indicators.childItems() for item in row.childItems()]

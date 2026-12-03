@@ -369,11 +369,26 @@ def check_native(app, tmp, version):
     assert find("maestroModVersion").property("value") == version
 
     tab("Live")
-    call("liveBank4", "clicked()")
+    def horizontal_edges(item):
+        return (item.mapToScene(QPointF(0, 0)).x(), item.mapToScene(QPointF(item.width(), 0)).x())
+
+    menu = find("ControlCenter_SubTabBar")
+    indicators = find("maestroStatusBand")
+    assert indicators.parentItem() == menu and indicators.isVisible()
+    status_text = [item.property("text") for row in indicators.childItems() for item in row.childItems()]
+    assert "Maestro" in status_text and "OSC active" in status_text, status_text
+    assert horizontal_edges(menu.property("contentItem"))[1] < horizontal_edges(indicators)[0]
+    assert view.grabWindow().save("maestro-native-live-favorites.png")
+    tab_left, tab_right = horizontal_edges(find("ControlCenter_SubTabBar"))
+    assert abs(horizontal_edges(find("liveBank4"))[0] - tab_left) <= 1
+    assert abs(horizontal_edges(find("liveBank3"))[1] - tab_right) <= 1
+    assert find("maestroLivePanel").property("bank") == 4
+    assert find("liveEmptyShows").isVisible() and "Add favorites first" in find("liveEmptyShows").property("text")
+    call("liveEditFavorites", "clicked()")
     app.processEvents()
     for i, name in enumerate(("Amber", "Peak Time")):
         tile = find("liveShow" + str(i))
-        assert tile.property("text") == name and tile.isEnabled(), name
+        assert tile.property("text") == "☆  " + name and tile.isEnabled(), name
     call("liveBank0", "clicked()")
     call("liveCue1", "clicked()")
     wait_for("!!panel.state.maestro.manual")
@@ -536,20 +551,44 @@ Item {
         bar.setProperty("state","performanceView")
         tap("maestroLiveShortcut", 5)
         wait(lambda: find("liveHold_strobe") and find("liveHold_strobe").isEnabled())
-        wait(lambda: find("liveShow0") and find("liveShow0").isEnabled())
-        assert not find("liveCue18") and all(find("liveShow" + str(i)).isEnabled() for i in range(8))
-        assert view.grabWindow().save("maestro-show-picker.png")
+        wait(lambda: find("liveEmptyShows") and "Add favorites first" in find("liveEmptyShows").property("text"))
+        assert not find("liveShow0") and not find("liveCue18")
+        assert view.grabWindow().save("maestro-live-empty.png")
         tap("liveEditFavorites")
+        wait(lambda: find("liveShow7") and find("liveShow7").isEnabled())
+        assert view.grabWindow().save("maestro-show-picker.png")
+
+        def right_edge(item):
+            return item.mapToScene(QPointF(item.width(), 0)).x()
+
+        for width, height in ((1024, 560), (1280, 800)):
+            view.resize(width, height)
+            QTest.qWait(120)
+            last_column = 1 if find("maestroLivePanel").property("compact") else 2
+            edge = right_edge(find("liveBank3"))
+            assert abs(right_edge(find("liveShow" + str(last_column))) - edge) <= 2
+            assert abs(right_edge(find("liveHold_blackout")) - edge) <= 2
+            assert find("liveEditFavorites").property("leftPadding") >= 16
+            assert find("liveEditFavorites").property("rightPadding") >= 16
+
         tap("liveShow1")
         wait(lambda: find("liveShow1").property("text").startswith("★"))
         tap("liveEditFavorites")
-        wait(lambda: find("liveShow0").property("text") == "★  Morning")
+        wait(lambda: find("liveShow0") and find("liveShow0").property("text") == "★  Morning")
+        assert not find("liveShow1")
+        wait(lambda: abs(right_edge(find("liveShow0")) - right_edge(find("liveBank3"))) <= 2)
+        assert abs(right_edge(find("liveBackToDeck")) - right_edge(find("liveBank3"))) <= 2
         assert view.grabWindow().save("maestro-favorite-shows.png")
         tap("liveEditFavorites")
         tap("liveShow1")
         wait(lambda: find("liveShow1").property("text").startswith("☆"))
         tap("liveEditFavorites")
-        wait(lambda: find("liveShow0").property("text") == "House lights")
+        wait(lambda: find("liveEmptyShows") and not find("liveShow0"))
+        tap("liveEditFavorites")
+        tap("liveShow0")
+        wait(lambda: find("liveShow0").property("text") == "★  House lights")
+        tap("liveEditFavorites")
+        wait(lambda: not find("liveShow1"))
         tap("liveShow0")
         packet("/show", b",s\0\0" + FakeMaestro.selected_show.encode() + bytes(4))
         packet("/show/cue", b",i\0\0" + struct.pack(">i",0))

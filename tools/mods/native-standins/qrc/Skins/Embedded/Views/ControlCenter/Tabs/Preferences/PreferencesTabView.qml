@@ -30,7 +30,7 @@ FocusScope {
         Repeater {
             id: tabBarRepeater
             TabButton {
-                text: display
+                text: model.display
                 height: 64
                 background: Rectangle { color: checked ? Style.surface03Color : Style.surface02Color }
                 contentItem: Text { text: parent.text; font: Style.mainFont(20, Font.Normal, Font.AllUppercase); color: parent.checked ? Style.active01Color : Style.font01Color; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }

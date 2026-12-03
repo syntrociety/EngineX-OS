@@ -39,8 +39,6 @@ Compounds.StatusBarButton {
                 anchors.fill: parent
                 RowLayout {
                     Layout.fillWidth: true
-                    Layout.leftMargin: overlay.width < 900 ? 12 : 20
-                    Layout.rightMargin: Layout.leftMargin
                     Label { text: "Maestro Live"; font: Style.fontH0; color: Style.font01Color; Layout.fillWidth: true }
                     LiveButton {
                         objectName: "liveBackToDeck"

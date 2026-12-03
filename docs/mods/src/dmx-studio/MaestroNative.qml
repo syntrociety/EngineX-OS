@@ -4,9 +4,6 @@ import QtQml.Models 2.12
 import EngineOS.UI.Style 1.0
 import "qrc:/Skins/Embedded/Views/ControlCenter/Tabs/Preferences" as Prefs
 
-// The MaestroDMX tab built like Engine's own Settings tab: the band above the sub-tabs, then
-// Engine's sub-tab bar with one scrolling list of settings rows per sub-tab. DMX Studio's own
-// direct DMX output is left out: with Maestro, Maestro drives the fixtures.
 ColumnLayout {
     id: page
     objectName: "maestroNative"
@@ -22,37 +19,55 @@ ColumnLayout {
         onCommand: function(body) { page.panel.request(body) }
     }
 
-    // Engine's Settings tab keeps 64 px above its sub-tabs; Profile puts its actions there.
-    // MaestroDMX shows its live state there, so it stays in view on every sub-tab.
-    Item {
-        Layout.fillWidth: true
-        Layout.preferredHeight: 64
-        Row {
-            objectName: "maestroStatusBand"
-            anchors {
-                right: parent.right
-                rightMargin: tabs.narrow ? 24 : 88
-                verticalCenter: parent.verticalCenter
+    // The native tab view exposes its tab bar by objectName on both r2 player layouts.
+    property Item menuBar: null
+    readonly property int statusInset: 12
+    readonly property bool statusFits: !!menuBar && menuBar.availableHeight > 0 &&
+        menuBar.width >= menuBar.contentItem.implicitWidth + indicators.implicitWidth + 3 * statusInset
+    Component.onCompleted: {
+        for (var i = 0; i < tabs.children.length; i++) {
+            if (tabs.children[i].objectName === "ControlCenter_SubTabBar") {
+                menuBar = tabs.children[i]
+                break
             }
-            spacing: 28
+        }
+    }
+    Binding {
+        target: page.menuBar
+        property: "rightPadding"
+        when: page.statusFits
+        value: indicators.implicitWidth + 2 * page.statusInset
+    }
+
+    Item {
+        id: statusFallback
+        visible: !page.statusFits
+        Layout.fillWidth: true
+        Layout.preferredHeight: indicators.implicitHeight + 8
+        Row {
+            id: indicators
+            objectName: "maestroStatusBand"
+            parent: page.statusFits ? page.menuBar : statusFallback
+            z: 3
+            anchors.right: parent.right
+            anchors.rightMargin: page.statusFits ? page.statusInset : (tabs.narrow ? 24 : 88)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 16
             Repeater {
                 model: [
-                    {text: maestro.connection, tone: maestro.linked ? 1 : maestro.connection === "Feedback off" ? 0 : 2},
-                    {text: maestro.oscState, tone: maestro.armed ? 1 : !maestro.available || maestro.status.starting ? 2 : 0},
-                    {text: page.panel && page.panel.actionError ? page.panel.actionError : "", tone: 2}
+                    {text: maestro.linked ? "Maestro" : maestro.connection, tone: maestro.linked ? 1 : maestro.connection === "Feedback off" ? 0 : 2},
+                    {text: maestro.oscState, tone: maestro.armed ? 1 : !maestro.available || maestro.status.starting ? 2 : 0}
                 ]
                 delegate: Row {
-                    visible: modelData.text.length > 0
-                    spacing: 10
+                    spacing: 7
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         width: 10
                         height: 10
                         radius: 5
-                        color: modelData.tone === 1 ? Style.active01Color : modelData.tone === 2 ? Style.systemOrange01Color : Style.font02Color
+                        color: modelData.tone === 1 ? Style.systemGreen01Color : modelData.tone === 2 ? Style.systemOrange01Color : Style.font02Color
                     }
                     Text {
-                        anchors.verticalCenter: parent.verticalCenter
                         text: modelData.text
                         color: modelData.tone === 2 ? Style.systemOrange01Color : Style.font02Color
                         font.family: Style.fontH2.family
@@ -61,6 +76,17 @@ ColumnLayout {
                 }
             }
         }
+    }
+    Text {
+        Layout.fillWidth: true
+        Layout.leftMargin: tabs.narrow ? 24 : 88
+        Layout.rightMargin: Layout.leftMargin
+        visible: text.length > 0
+        text: page.panel ? page.panel.actionError : ""
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        color: Style.systemOrange01Color
+        font: Style.fontH2
     }
 
     Prefs.PreferencesTabView {

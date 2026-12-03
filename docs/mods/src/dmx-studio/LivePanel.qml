@@ -11,7 +11,7 @@ Rectangle {
     color: Style.surface01Color
     property var status: ({})
     property bool online: false
-    property int bank: 0
+    property int bank: 4
     property var queue: []
     onVisibleChanged: if (!visible) { clearCueRequest(); editingFavorites = false }
     property bool sending: false
@@ -20,7 +20,7 @@ Rectangle {
     readonly property var playing: catalog.playing || ({})
     readonly property bool armed: online && !!status.armed
     readonly property bool compact: width < 900 || height < 530
-    readonly property int edge: compact ? 12 : 20
+    readonly property int verticalInset: compact ? 12 : 20
     readonly property int gap: compact ? 6 : 12
     readonly property int buttonHeight: compact ? 48 : 68
     readonly property var cueNames: catalog.cueNames || []
@@ -53,12 +53,10 @@ Rectangle {
     readonly property string controller: status.controller || ""
     onControllerChanged: editingFavorites = false
     readonly property var favorites: status.favoriteShows || []
-    readonly property var shows: {
-        var all = catalog.shows || []
-        if (editingFavorites || !favorites.length) return all
-        return all.filter(function(s) { return favorites.indexOf(s.id) >= 0 }).concat(
-            all.filter(function(s) { return favorites.indexOf(s.id) < 0 }))
-    }
+    readonly property var availableShows: catalog.shows || []
+    readonly property var shows: editingFavorites ? availableShows :
+        availableShows.filter(function(show) { return livePanel.favorites.indexOf(show.id) >= 0 })
+    onEditingFavoritesChanged: showGrid.positionViewAtBeginning()
     readonly property bool manualShowPlaying: !!status.manualShow && !status.showPending && !status.showError &&
         showingPlaying && playing.showId === status.manualShow && playing.status === "playing"
     readonly property int zone: [0, 1, 2, 4, 0][bank]
@@ -140,7 +138,8 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: livePanel.edge
+        anchors.topMargin: livePanel.verticalInset
+        anchors.bottomMargin: livePanel.verticalInset
         spacing: livePanel.gap
         RowLayout {
             Layout.fillWidth: true
@@ -162,7 +161,10 @@ Rectangle {
             LiveButton {
                 objectName: "liveEditFavorites"
                 visible: livePanel.bank === 4
-                enabled: livePanel.online && !!livePanel.catalog.reachable && livePanel.shows.length > 0
+                enabled: livePanel.editingFavorites || (livePanel.online && !!livePanel.catalog.reachable && livePanel.availableShows.length > 0)
+                leftPadding: livePanel.compact ? 16 : 20
+                rightPadding: leftPadding
+                Layout.minimumWidth: implicitWidth
                 Layout.fillHeight: true
                 text: livePanel.editingFavorites ? "Done" : "Edit favorites"
                 accented: livePanel.editingFavorites
@@ -220,7 +222,8 @@ Rectangle {
             Layout.minimumHeight: 0
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            cellWidth: width / (livePanel.compact ? 2 : 3)
+            readonly property int columns: Math.max(1, Math.min(count, livePanel.compact ? 2 : 3))
+            cellWidth: width / columns
             cellHeight: livePanel.buttonHeight + livePanel.gap
             model: livePanel.shows.length
             ScrollBar.vertical: ScrollBar {}
@@ -229,7 +232,9 @@ Rectangle {
                 height: showGrid.cellHeight
                 LiveButton {
                     anchors.fill: parent
-                    anchors.rightMargin: livePanel.gap
+                    readonly property int column: index % showGrid.columns
+                    anchors.leftMargin: livePanel.gap * column / showGrid.columns
+                    anchors.rightMargin: livePanel.gap * (showGrid.columns - 1 - column) / showGrid.columns
                     anchors.bottomMargin: livePanel.gap
                     objectName: "liveShow" + index
                     readonly property var show: livePanel.shows[index] || ({})
@@ -260,8 +265,14 @@ Rectangle {
             }
             Label {
                 anchors.centerIn: parent
+                objectName: "liveEmptyShows"
                 visible: !showGrid.count
-                text: livePanel.catalog.reachable ? "No shows on this Maestro" : "Waiting for Maestro"
+                width: parent.width - 2 * livePanel.gap
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
+                text: !livePanel.online || !livePanel.catalog.reachable ? "Waiting for Maestro" :
+                    !livePanel.availableShows.length ? "No shows on this Maestro" :
+                    "Add favorites first. Tap Edit favorites to choose your shows."
                 font: Style.fontH2
                 color: Style.font02Color
             }

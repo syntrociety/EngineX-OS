@@ -11,6 +11,24 @@ import (
 	"github.com/Cd1s/EngineX-OS/docs/mods/src/modkit"
 )
 
+func TestMaestroStatusReportsRunningBuildVersion(t *testing.T) {
+	state := t.TempDir()
+	if err := modkit.SaveJSON(filepath.Join(state, "maestro.json"), map[string]any{"version": "99.99.99"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := NewFeature(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := f.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := status.(map[string]any)["maestro"].(map[string]any)["version"]; got != maestroModVersion {
+		t.Fatalf("status version = %v, want running helper's build version %q", got, maestroModVersion)
+	}
+}
+
 func TestMaestroShowIDTag(t *testing.T) {
 	const tag = "3c8ff84c026e4e44a9e1869fa9ae35d7"
 	cfg := maestroSettings{Shows: map[string]string{}}

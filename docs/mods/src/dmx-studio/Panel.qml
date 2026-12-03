@@ -11,6 +11,9 @@ Item {
     implicitWidth: 1024
     implicitHeight: 640
 
+    function openShows() { if (directLive.item) directLive.item.bank = 4 }
+    property bool liveOnly: false
+    readonly property bool liveSending: !!directLive.item && directLive.item.sending
     property var state: ({})
     property string lastText: ""
     property string message: "DMX Studio is unavailable."
@@ -26,7 +29,7 @@ Item {
         if (!value || typeof value.error !== "string" || !value.error)
             return "DMX Studio did not respond. Try again."
         if (value.error === "configure an output first")
-            return "Add and apply an output under DMX Tools before starting DMX."
+            return "Add and apply a DMX output before starting DMX."
         return value.error
     }
     function formatClock(c) {
@@ -44,7 +47,7 @@ Item {
         xhr.open(body ? "POST" : "GET", "http://127.0.0.1:17834/" + (body ? "action" : "status"))
         if (body) xhr.setRequestHeader("Content-Type", "application/json")
         xhr.onreadystatechange = function() {
-            if (xhr.readyState !== XMLHttpRequest.DONE) return
+            if (xhr.readyState !== XMLHttpRequest.DONE || !panel) return
             var value = null
             try { value = JSON.parse(xhr.responseText) } catch (error) { }
             if (xhr.status !== 200 || !value) {
@@ -77,7 +80,7 @@ Item {
     // The legacy panel polls on its own; this one polls only for the native page.
     Timer {
         interval: 500
-        running: panel.visible && panel.nativeReady
+        running: panel.visible && (panel.nativeReady || panel.liveOnly)
         repeat: true
         triggeredOnStart: true
         onTriggered: panel.request(null)
@@ -87,6 +90,7 @@ Item {
         id: nativePage
         objectName: "maestroNativeLoader"
         anchors.fill: parent
+        active: !panel.liveOnly
         source: "MaestroNative.qml"
         onLoaded: item.panel = panel
         onStatusChanged: if (status === Loader.Error) console.warn("MaestroDMX: Engine's Settings parts are unavailable, using the earlier panel")
@@ -95,7 +99,16 @@ Item {
         id: legacyPage
         objectName: "maestroLegacyLoader"
         anchors.fill: parent
-        active: nativePage.status === Loader.Error
+        active: !panel.liveOnly && nativePage.status === Loader.Error
         source: "LegacyPanel.qml"
+    }
+    Loader {
+        anchors.fill: parent
+        id: directLive
+        active: panel.liveOnly
+        source: "LivePanel.qml"
+        onLoaded: panel.openShows()
+        Binding { target: directLive.item; property: "status"; value: panel.state.maestro || ({}); when: !!directLive.item }
+        Binding { target: directLive.item; property: "online"; value: panel.helperOnline; when: !!directLive.item }
     }
 }

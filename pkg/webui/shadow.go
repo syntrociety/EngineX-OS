@@ -42,6 +42,7 @@ import (
 
 	"github.com/Cd1s/EngineX-OS/pkg/compat"
 	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
+	"github.com/Cd1s/EngineX-OS/pkg/lighting"
 	"github.com/Cd1s/EngineX-OS/pkg/prolink"
 )
 
@@ -52,31 +53,32 @@ var shadowDataRoot, shadowMediaRoot, shadowBeaconOn = "/data", "/media", true
 
 // deckState is one deck as a shadow deck follows it.
 type deckState struct {
-	LightTag     string  `json:"lightTag,omitempty"`
-	baseKey      string  // source-only file identity; Key also identifies the loaded session
-	Deck         int     `json:"deck"`
-	Src          int     `json:"src,omitempty"`  // shadow deck in another slot than the source's own deck number (#160): that number, by which stock's position mirror names it
-	Path         string  `json:"path,omitempty"` // a file on this deck
-	Net          string  `json:"net,omitempty"`  // Engine's TrackNetworkPath, posted by the QML
-	Key          string  `json:"key,omitempty"`  // changes with the track
-	Ext          string  `json:"ext,omitempty"`
-	Name         string  `json:"name,omitempty"`  // the file's name, which the copy keeps
-	Title        string  `json:"title,omitempty"` // a streaming track's real title (QML or stm.db): the copy is named after it
-	Artist       string  `json:"artist,omitempty"`
-	KeyName      string  `json:"keyName,omitempty"`      // the key as the source's header writes it ("-": none); the shadow header shows it, not the copy's own analysis
-	ID           string  `json:"id,omitempty"`           // Engine mode, what the source has loaded: its Key (a copy), its Net (this player's own file), a CDJ's slot and track id. The QML loads again when it changes
-	DurationMS   float64 `json:"durationMs,omitempty"`   // the track's length on the source: tells the QML whether Engine holds this track or another
-	Loading      bool    `json:"loading,omitempty"`      // shadow deck: the peer has a track whose audio is still being fetched
-	Progress     float64 `json:"progress,omitempty"`     // while loading, 0..1: how much of the copy (Engine mode) or of the source's detail waveform is done. Absent: not known, the QML shows a ring that turns
-	Error        string  `json:"error,omitempty"`        // Engine mode: why the copy failed (shadowCopy.err); it is tried again
-	Stale        bool    `json:"stale,omitempty"`        // frozen display sample; not an eject/goodbye
-	MetadataOnly bool    `json:"metadataOnly,omitempty"` // CDJ state has no peer display asset endpoint
-	LineIn       bool    `json:"lineIn,omitempty"`       // all-in-one console: shadow source mapped to Line In channel
-	DisplayOnly  bool    `json:"displayOnly,omitempty"`  // this slot goes to the display renderer; Engine must not load it
-	Fallback     string  `json:"fallback,omitempty"`     // auto mode, a CDJ on the display renderer: why Engine cannot have its file (cdjFallback); the QML says so on the lane
-	Playing      bool    `json:"playing"`
-	PositionMS   float64 `json:"positionMs"`
-	Pitch        float64 `json:"pitch"` // percent
+	LightTag     string            `json:"lightTag,omitempty"`
+	LightCues    []lighting.Marker `json:"lightCues,omitempty"`
+	baseKey      string            // source-only file identity; Key also identifies the loaded session
+	Deck         int               `json:"deck"`
+	Src          int               `json:"src,omitempty"`  // shadow deck in another slot than the source's own deck number (#160): that number, by which stock's position mirror names it
+	Path         string            `json:"path,omitempty"` // a file on this deck
+	Net          string            `json:"net,omitempty"`  // Engine's TrackNetworkPath, posted by the QML
+	Key          string            `json:"key,omitempty"`  // changes with the track
+	Ext          string            `json:"ext,omitempty"`
+	Name         string            `json:"name,omitempty"`  // the file's name, which the copy keeps
+	Title        string            `json:"title,omitempty"` // a streaming track's real title (QML or stm.db): the copy is named after it
+	Artist       string            `json:"artist,omitempty"`
+	KeyName      string            `json:"keyName,omitempty"`      // the key as the source's header writes it ("-": none); the shadow header shows it, not the copy's own analysis
+	ID           string            `json:"id,omitempty"`           // Engine mode, what the source has loaded: its Key (a copy), its Net (this player's own file), a CDJ's slot and track id. The QML loads again when it changes
+	DurationMS   float64           `json:"durationMs,omitempty"`   // the track's length on the source: tells the QML whether Engine holds this track or another
+	Loading      bool              `json:"loading,omitempty"`      // shadow deck: the peer has a track whose audio is still being fetched
+	Progress     float64           `json:"progress,omitempty"`     // while loading, 0..1: how much of the copy (Engine mode) or of the source's detail waveform is done. Absent: not known, the QML shows a ring that turns
+	Error        string            `json:"error,omitempty"`        // Engine mode: why the copy failed (shadowCopy.err); it is tried again
+	Stale        bool              `json:"stale,omitempty"`        // frozen display sample; not an eject/goodbye
+	MetadataOnly bool              `json:"metadataOnly,omitempty"` // CDJ state has no peer display asset endpoint
+	LineIn       bool              `json:"lineIn,omitempty"`       // all-in-one console: shadow source mapped to Line In channel
+	DisplayOnly  bool              `json:"displayOnly,omitempty"`  // this slot goes to the display renderer; Engine must not load it
+	Fallback     string            `json:"fallback,omitempty"`     // auto mode, a CDJ on the display renderer: why Engine cannot have its file (cdjFallback); the QML says so on the lane
+	Playing      bool              `json:"playing"`
+	PositionMS   float64           `json:"positionMs"`
+	Pitch        float64           `json:"pitch"` // percent
 	// Rate is how fast PositionMS runs on the receiver's clock, track ms per ms,
 	// measured (peerDeck.skew). Absent: 1 + Pitch/100.
 	Rate float64 `json:"rate,omitempty"`
@@ -345,7 +347,8 @@ func (c cdjSeen) exact(pitch float64) float64 {
 
 type shadowState struct {
 	lightMu        sync.Mutex
-	lightCache     [5]lightLookup
+	lightCache     [5]*lightLookup
+	peerLightCache [5]*lightLookup
 	fetchCalls     atomic.Uint64
 	fetchCDJCalls  atomic.Uint64
 	mu             sync.Mutex
@@ -699,7 +702,7 @@ func (s *Server) decksPost(w http.ResponseWriter, r *http.Request) {
 		if logIt {
 			log.Printf("stream-sync: shadow: deck %d track %q has no local file", d.Deck, np)
 		}
-		d.LightTag = s.shadow.lightTag(d.Deck, d.Path, d.Key)
+		d.LightTag, d.LightCues = s.shadow.lightTag(d.Deck, d.Path, d.Key)
 		own = append(own, d)
 	}
 	// Pro DJ Link players see these decks in our status: playing, tempo and
@@ -847,22 +850,23 @@ func (sh *shadowState) ownForPeer(now time.Time) []deckState {
 }
 
 type clockDeck struct {
-	TrackKey   string  `json:"trackKey,omitempty"`
-	Title      string  `json:"title,omitempty"`
-	LightTag   string  `json:"lightTag,omitempty"`
-	Deck       int     `json:"deck"`
-	Source     string  `json:"source"`
-	SourceID   string  `json:"sourceId,omitempty"`
-	Master     bool    `json:"master,omitempty"`
-	Lead       bool    `json:"lead,omitempty"`
-	Playing    bool    `json:"playing"`
-	Cue        bool    `json:"cue,omitempty"`
-	BPM        float64 `json:"bpm,omitempty"`
-	CurrentBPM float64 `json:"currentBpm,omitempty"`
-	Pitch      float64 `json:"pitch,omitempty"`
-	Beat       float64 `json:"beat"`
-	PositionMS float64 `json:"positionMs,omitempty"`
-	At         int64   `json:"at"`
+	TrackKey   string            `json:"trackKey,omitempty"`
+	Title      string            `json:"title,omitempty"`
+	LightTag   string            `json:"lightTag,omitempty"`
+	LightCues  []lighting.Marker `json:"lightCues,omitempty"`
+	Deck       int               `json:"deck"`
+	Source     string            `json:"source"`
+	SourceID   string            `json:"sourceId,omitempty"`
+	Master     bool              `json:"master,omitempty"`
+	Lead       bool              `json:"lead,omitempty"`
+	Playing    bool              `json:"playing"`
+	Cue        bool              `json:"cue,omitempty"`
+	BPM        float64           `json:"bpm,omitempty"`
+	CurrentBPM float64           `json:"currentBpm,omitempty"`
+	Pitch      float64           `json:"pitch,omitempty"`
+	Beat       float64           `json:"beat"`
+	PositionMS float64           `json:"positionMs,omitempty"`
+	At         int64             `json:"at"`
 }
 
 // deckClockPost takes lightweight local deck beat samples from Engine's UI pack
@@ -899,7 +903,7 @@ func (s *Server) deckClockPost(w http.ResponseWriter, r *http.Request) {
 		if local != "" {
 			d.Key = fmt.Sprintf("%x", fnvSum(d.Net))
 		}
-		d.LightTag = s.shadow.lightTag(d.Deck, local, d.Key)
+		d.LightTag, d.LightCues = s.shadow.lightTag(d.Deck, local, d.Key)
 		if d.Title == "" && local != "" {
 			d.Title = filepath.Base(local)
 		}
@@ -946,7 +950,7 @@ func carriedClockDeck(d deckState, source, sourceID string, lastSeen time.Time, 
 	master := d.Master != nil && *d.Master
 	lead := d.Lead != nil && *d.Lead
 	return clockDeck{
-		TrackKey: d.Key, Title: d.Title, LightTag: d.LightTag,
+		TrackKey: d.Key, Title: d.Title, LightTag: d.LightTag, LightCues: d.LightCues,
 		Deck:       d.Deck,
 		Source:     source,
 		SourceID:   sourceID,
@@ -973,16 +977,26 @@ func (s *Server) deckClockGet(w http.ResponseWriter, r *http.Request) {
 	sh.mu.Lock()
 	sh.clockPolled = now
 	var out []clockDeck
+	var local []deckState
+	var localAt time.Time
 	switch {
 	case len(sh.own) > 0 && now.Sub(sh.ownAt) < 2*time.Second:
-		for _, d := range sh.own {
-			out = append(out, carriedClockDeck(d, "local", fmt.Sprintf("local:%d", d.Deck), sh.ownAt, now))
-		}
+		local, localAt = sh.own, sh.ownAt
 	case len(sh.clockDecks) > 0 && now.Sub(sh.clockAt) < 2*time.Second:
-		for _, d := range sh.clockDecks {
-			out = append(out, carriedClockDeck(d, "local", fmt.Sprintf("local:%d", d.Deck), sh.clockAt, now))
+		local, localAt = sh.clockDecks, sh.clockAt
+	}
+	var owner string
+	for _, d := range local {
+		out = append(out, carriedClockDeck(d, "local", fmt.Sprintf("local:%d", d.Deck), localAt, now))
+		if d.Link != "" {
+			owner = d.Link
 		}
 	}
+	type peerFile struct {
+		clockIndex int
+		netPath    string
+	}
+	var peerFiles []peerFile
 	var peerKeys []int
 	for slot := range sh.peerDecks {
 		peerKeys = append(peerKeys, slot)
@@ -999,9 +1013,16 @@ func (s *Server) deckClockGet(w http.ResponseWriter, r *http.Request) {
 		}
 		d := p.deckState
 		d.At = p.at.UnixMilli()
+		if owner != "" && d.Net != "" && (d.Key == "" || d.LightTag == "" || len(d.LightCues) == 0) {
+			peerFiles = append(peerFiles, peerFile{len(out), d.Net})
+		}
 		out = append(out, carriedClockDeck(d, "peer", fmt.Sprintf("peer:%s:%d", srcID, d.Deck), p.at, now))
 	}
 	sh.mu.Unlock()
+	// Reading a USB file or its library must never hold the deck-state lock.
+	for _, f := range peerFiles {
+		sh.peerClockLighting(&out[f.clockIndex], f.netPath, owner)
+	}
 
 	for _, dev := range devices {
 		if dev.Number < 1 || dev.Number > 4 || strings.HasPrefix(dev.Name, "EngineX") || now.Sub(dev.LastSeen) >= 2*time.Second {

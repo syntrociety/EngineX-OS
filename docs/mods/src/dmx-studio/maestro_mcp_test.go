@@ -14,7 +14,7 @@ import (
 
 // fakeMaestroMCP answers the read-only tools the helper uses. sse switches the
 // replies to a server-sent event stream, which Maestro may also use.
-func fakeMaestroMCP(t *testing.T, sse bool) (*httptest.Server, *[]string) {
+func fakeMaestroMCP(t *testing.T, sse bool, configure ...func(tools, shows map[string]any)) (*httptest.Server, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	calls := []string{}
@@ -37,6 +37,9 @@ func fakeMaestroMCP(t *testing.T, sse bool) (*httptest.Server, *[]string) {
 			"cues": []any{cue("I01", 45, "All Black"), cue("I02", 0, "All Black")}},
 		"b": map[string]any{"id": "b", "name": "01 - CORE LIVE", "defaultDuration": -1,
 			"cues": []any{cue("U00", -1, "All Black"), cue("P01", -1, "Party"), cue("A01", -1, "All Black")}},
+	}
+	for _, setup := range configure {
+		setup(tools, shows)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -74,6 +77,9 @@ func fakeMaestroMCP(t *testing.T, sse bool) (*httptest.Server, *[]string) {
 			value, ok := tools[req.Params.Name]
 			if req.Params.Name == "get_show" {
 				value, ok = shows[req.Params.Arguments["show_id"].(string)]
+			}
+			if next, dynamic := value.(func() any); dynamic {
+				value = next()
 			}
 			if !ok {
 				result = map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": "unknown"}}}
@@ -140,12 +146,12 @@ func TestMaestroCatalogFromMCP(t *testing.T) {
 		if p == nil || p.Show != "01 - CORE LIVE" || p.Index != 2 || p.Count != 3 || p.Cue != "P01 - Peak White" || p.Status != "playing" || p.Energy == nil || *p.Energy != 50 {
 			t.Fatalf("playing = %#v", p)
 		}
-		// A second round reuses cached show details and only asks for the list and playback.
+		// A second round reuses cached show details.
 		before := len(*calls)
 		if _, err = readCatalog(context.Background(), host, port, cache, false); err != nil {
 			t.Fatal(err)
 		}
-		if got := (*calls)[before:]; len(got) != 2 || got[0] != "get_show_list" || got[1] != "get_playback_state" {
+		if got := (*calls)[before:]; len(got) != 3 || got[0] != "get_show_list" || got[1] != "get_playback_state" || got[2] != "triggers_get_state" {
 			t.Fatalf("cached round called %v", got)
 		}
 	}
@@ -210,5 +216,74 @@ func TestMaestroCueEnergy(t *testing.T) {
 	show := summarize(mcpShow{Cues: []mcpCue{{Params: []mcpParam{{Zone: 3, PatternID: "Party", Brightness: .6, Blackout: true}}}}}, map[int]bool{3: true})
 	if show.Laser || len(show.Energy) != 1 || show.Energy[0] != 0 {
 		t.Fatalf("blackout laser cue = %#v", show)
+	}
+}
+
+func TestMCPPlaybackWithoutShowID(t *testing.T) {
+	const eleven = "f43c087b-41a2-5f9a-bd8b-8e160835447e"
+	const cafe = "81c4102a-486d-50cc-9bcc-197ba5da9760"
+	const opening = "c1a2b2a6-77fd-510d-9f57-a9bfa9436306"
+	const otherCue = "d4956354-c21e-5a69-ba0d-ade9e5c5c0cd"
+	for _, tc := range []struct {
+		name, mode, explicit, cue, other, selectedCue, laterSelection, expected string
+		index                                                                   *int
+	}{
+		{name: "Eleven opening", expected: eleven, cue: opening, index: new(0)},
+		{name: "different index", cue: opening, index: new(1)},
+		{name: "missing index", cue: opening},
+		{name: "missing UUID", index: new(0)},
+		{name: "name is not identity", cue: "Opening", index: new(0)},
+		{name: "copied cue", cue: opening, other: opening, index: new(0)},
+		{name: "foreign cue", cue: otherCue, index: new(0)},
+		{name: "changed selection during poll", cue: opening, index: new(0), laterSelection: cafe},
+		{name: "stale selected cue cache", cue: opening, index: new(0), selectedCue: otherCue},
+		{name: "live mode", cue: opening, index: new(0), mode: "PATTERN_MODE_LIVE"},
+		{name: "explicit playing show", cue: otherCue, index: new(0), explicit: cafe, expected: cafe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := map[string]catalogShow{}
+			server, _ := fakeMaestroMCP(t, false, func(tools, shows map[string]any) {
+				list := []map[string]string{{"id": eleven, "name": "Eleven"}, {"id": cafe, "name": "Café Del Mar"}}
+				reads := 0
+				tools["get_show_list"] = func() any {
+					reads++
+					selected := eleven
+					if reads > 1 && tc.laterSelection != "" {
+						selected = tc.laterSelection
+					}
+					return map[string]any{"selected": selected, "show": list}
+				}
+				mode := tc.mode
+				if mode == "" {
+					mode = "PATTERN_MODE_SHOW"
+				}
+				tools["get_playback_state"] = map[string]any{"mode": mode, "status": "PATTERN_STATUS_PLAYING", "playIndex": tc.index, "showId": tc.explicit, "currentCue": map[string]any{"id": tc.cue, "name": "Opening"}}
+				show := mcpShow{ID: eleven, Name: "Eleven", DefaultDuration: -1, Cues: []mcpCue{{ID: opening, Name: "Opening"}}}
+				if tc.selectedCue != "" {
+					cache[eleven] = summarize(show, nil)
+					show.Cues[0].ID = tc.selectedCue
+				}
+				shows[eleven] = show
+				id := tc.other
+				if id == "" {
+					id = otherCue
+				}
+				shows[cafe] = mcpShow{ID: cafe, Name: "Café Del Mar", DefaultDuration: -1, Cues: []mcpCue{{ID: id, Name: "Opening"}}}
+			})
+			host, port := hostPort(t, server.URL)
+			c, err := readCatalog(context.Background(), host, port, cache, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.expected == "" {
+				if c.Playing != nil {
+					t.Fatalf("unexpected attribution: %+v", c.Playing)
+				}
+				return
+			}
+			if c.Playing == nil || c.Playing.ShowID != tc.expected || c.Playing.Index != 1 || c.Playing.CueID != tc.cue || c.Playing.Status != "playing" {
+				t.Fatalf("playback = %+v", c.Playing)
+			}
+		})
 	}
 }

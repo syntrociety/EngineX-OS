@@ -5,7 +5,8 @@ import EngineOS.UI.Style 1.0
 import "qrc:/Skins/Embedded/Views/ControlCenter/Tabs/Preferences" as Prefs
 
 // The MaestroDMX tab built like Engine's own Settings tab: the band above the sub-tabs, then
-// Engine's sub-tab bar with one scrolling list of settings rows per sub-tab.
+// Engine's sub-tab bar with one scrolling list of settings rows per sub-tab. DMX Studio's own
+// direct DMX output is left out: with Maestro, Maestro drives the fixtures.
 ColumnLayout {
     id: page
     objectName: "maestroNative"
@@ -67,19 +68,19 @@ ColumnLayout {
         objectName: "maestroTabs"
         tabs: ListModel {
             ListElement { display: "Show" }
+            ListElement { display: "Live" }
             ListElement { display: "Decks" }
             ListElement { display: "Tags" }
             ListElement { display: "Brightness" }
             ListElement { display: "Settings" }
-            ListElement { display: "DMX Tools" }
         }
         views: ObjectModel {
             NativeShow { model: maestro }
+            LivePanel { status: maestro.status; online: maestro.available }
             NativeDecks { model: maestro }
             NativeTags { model: maestro }
             NativeBrightness { model: maestro }
             NativeSettings { model: maestro }
-            NativeTools { panel: page.panel }
         }
     }
 }

@@ -127,6 +127,9 @@ def go_sources(mid):
         for source in sorted((SRC / part).glob("*.go")):
             if not source.name.endswith("_test.go"):
                 files[f"src/{part}/{source.name}"] = source.read_bytes()
+    if mid == "dmx-studio":
+        source = ROOT / "pkg/lighting/marker.go"
+        files["src/pkg/lighting/marker.go"] = source.read_bytes()
     return files
 
 
@@ -135,7 +138,7 @@ EXTRA_QML = {
     "dmx-studio": {name: f"EngineXMods/dmx-studio/{name}" for name in (
         "LegacyPanel.qml", "MaestroPane.qml", "HostAppearance.qml",
         "MaestroNative.qml", "MaestroModel.qml", "NativeShow.qml", "NativeDecks.qml", "NativeTags.qml",
-        "NativeBrightness.qml", "NativeSettings.qml", "NativeTools.qml",
+        "NativeBrightness.qml", "NativeSettings.qml", "LivePanel.qml", "LiveShortcut.qml", "LiveButton.qml",
         "NativeHint.qml", "NativeChoice.qml", "NativeTextEntry.qml", "NativeLevelEntry.qml", "NativeStripEntry.qml",
         "NativeSection.qml")},
     "cpu-ram-monitor": {

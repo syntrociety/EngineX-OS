@@ -81,13 +81,22 @@ QtObject {
         if (!target || !linked || showInfo(target)) return ""
         return "Show not found on Maestro"
     }
-    // The show a deck's light tag points to: a manual assignment or a Lightstage show id.
     function mappedShow(deck) {
-        var tag = deck && deck.lightTag
-        if (!tag) return ""
-        var manual = (cfg.shows || {})[tag]
-        if (manual) return manual
+        if (!deck) return ""
+        var tag = deck.lightTag || deck.planTag
+        if (!tag) return deck.title || deck.trackKey ? cfg.fallbackShow || "" : ""
+        if (deck.lightTag) {
+            var manual = (cfg.shows || {})[tag]
+            if (manual) return manual
+        }
         return /^[0-9a-f]{32}$/.test(tag) ? tag.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5") : ""
+    }
+    function deckShowLabel(deck, target) {
+        if (!deck.lightTag && !deck.planTag)
+            return target ? "Default · " + showLabel(target) : "No show for this track"
+        if (!target) return deck.lightTag ? "Tag not assigned" : "Recording plan · unknown show"
+        var prefix = deck.lightTag ? "" : "Recording plan · "
+        return prefix + showLabel(target) + (routeProblem(target) ? " · not on Maestro" : "")
     }
     // Channel fader from the Xone MIDI input (0-127), or -1 when unknown.
     function faderOf(deck) {

@@ -10,7 +10,7 @@ PrefsBase.FlickableTabContent {
     id: tab
     objectName: "maestroBrightnessTab"
     property QtObject model
-    readonly property int global: model.dim.global || 100
+    readonly property int global: model.available && typeof model.status.liveMaster === "number" ? model.status.liveMaster : -1
     readonly property bool canGlobal: model.available && !!model.cfg.host
     onVisibleChanged: if (visible && model.available) model.refreshGroups()
 
@@ -27,13 +27,27 @@ PrefsBase.FlickableTabContent {
                 to: 100
                 stepSize: 10
                 snapMode: Slider.SnapAlways
-                sliderValue: tab.global
-                sliderValueText: Math.round(value) + " %"
-                onSliderMoved: globalSend.restart()
+                property int requested: -1
+                function sendRequested() {
+                    if (requested < 0) return
+                    globalSend.stop()
+                    tab.model.globalSet(requested)
+                }
+                sliderValue: pressed && requested >= 0 ? requested : Math.max(from, tab.global)
+                sliderValueText: pressed ? Math.round(value) + " %" : tab.global < 0 ? "—" :
+                    tab.global + (tab.model.status.liveMasterConfirmed ? " %" : " % (sent)")
+                onSliderMoved: {
+                    requested = Math.round(value)
+                    globalSend.restart()
+                }
+                onPressedChanged: {
+                    if (pressed) requested = -1
+                    else if (globalSend.running) sendRequested()
+                }
                 Timer {
                     id: globalSend
                     interval: 250
-                    onTriggered: tab.model.globalSet(globalSlider.value)
+                    onTriggered: globalSlider.sendRequested()
                 }
             }
             NativeHint {

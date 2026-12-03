@@ -60,7 +60,7 @@ PrefsBase.FlickableTabContent {
                 inputMethodHints: Qt.ImhPreferLowercase | Qt.ImhNoAutoUppercase
             }
             NativeHint {
-                text: tab.model.editable ? "Put [licht:" + (tagEntry.fieldText.trim() || "warmup") + "] in the track comment."
+                text: tab.model.editable ? "Put [licht:" + (tagEntry.fieldText.trim() || "warmup") + "] in the track comment. Add [L:P01] to a hot cue or saved loop to select cue P01 in this show."
                     : "Turn off Send shows to Maestro on the Show tab to change assignments."
                 warning: !tab.model.editable && tab.model.available
             }
@@ -105,6 +105,29 @@ PrefsBase.FlickableTabContent {
             NativeHint {
                 text: tab.error
                 warning: true
+            }
+        },
+        NativeSection {
+            label: "Tracks without a light tag"
+            Entry.PrefsValueEntry {
+                text: "Default show"
+                value: tab.model.showLabel(tab.model.cfg.fallbackShow) || "Off"
+            }
+            NativeHint {
+                text: "For automatic cue changes on untagged tracks, choose a show marked 'Runs by itself'. A cue with unlimited duration waits for a cue command."
+            }
+            Entry.PrefsButtonEntry {
+                text: "Use selected show as default"
+                buttonText: "Set"
+                enabled: tab.model.editable && !!tab.model.showInfo(tab.chosenShow)
+                onClicked: tab.model.configure({fallbackShow: tab.model.showInfo(tab.chosenShow).id})
+            }
+            Entry.PrefsButtonEntry {
+                visible: !!tab.model.cfg.fallbackShow
+                enabled: tab.model.editable
+                text: "Clear default show"
+                buttonText: "Clear"
+                onClicked: tab.model.configure({fallbackShow: ""})
             }
         },
         Item { Layout.preferredHeight: 32 }

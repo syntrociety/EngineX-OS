@@ -11,6 +11,7 @@ Rectangle {
     signal command(var body)
     signal toolsRequested()
     readonly property var cfg: status.config || ({})
+    MaestroModel { id: deckRoutes; status: desk.status }
     readonly property var midi: status.midi || ({})
     readonly property bool fourFaders: !!cfg.deckCC && cfg.deckCC.length === 4
     readonly property var decks: status.decks || []
@@ -18,6 +19,7 @@ Rectangle {
     readonly property var catalog: status.catalog || ({})
     // Brightness per fixture group (scaled on Maestro's Stage) and the global level sent over OSC.
     readonly property var dim: status.dim || ({})
+    readonly property int masterLevel: available && typeof status.liveMaster === "number" ? status.liveMaster : -1
     readonly property var dimGroups: dim.groups || []
     readonly property var follow: status.deckFollow || null
     readonly property var playingDeck: decks.filter(function(d) { return d.sourceId === status.source })[0] || null
@@ -282,7 +284,7 @@ Rectangle {
                 background: Item {}
                 onCurrentIndexChanged: if (currentIndex === 3 && desk.available) desk.command({action:"maestroDimRead"})
                 Repeater {
-                    model: ["Show Control", "Deck Mix", "Tags & Shows", "Brightness"]
+                    model: ["Show Control", "Deck Mix", "Tags & Shows", "Brightness", "Live"]
                     TabButton {
                         id: tab
                         text: modelData
@@ -308,7 +310,7 @@ Rectangle {
                 Layout.fillWidth: true; Layout.fillHeight: true
                 Layout.minimumWidth: 0; Layout.minimumHeight: 0
                 clip: true
-                currentIndex: desk.settingUp ? 4 : views.currentIndex
+                currentIndex: desk.settingUp ? 5 : views.currentIndex
 
                 Item {
                     objectName: "showControl"
@@ -469,7 +471,7 @@ Rectangle {
                             readonly property bool leads: modelData.sourceId === desk.status.source
                             color: leads ? desk.cardLit : desk.card
                             border.width: leads ? 2 : 0; border.color: desk.accent
-                            readonly property string mapped: modelData.lightTag ? ((desk.cfg.shows || {})[modelData.lightTag] || (/^[0-9a-f]{32}$/.test(modelData.lightTag) ? modelData.lightTag.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5") : "")) : ""
+                            readonly property string mapped: deckRoutes.mappedShow(modelData)
                             // Channel fader from the Xone MIDI input (0-127), or -1 when unknown.
                             readonly property int fader: {
                                 if (modelData.source !== "local" && modelData.source !== "peer") return -1
@@ -491,8 +493,8 @@ Rectangle {
                                 }
                                 Label {
                                     width: parent.width; elide: Text.ElideRight
-                                    color: !modelData.lightTag ? desk.soft : !mapped || desk.routeProblem(mapped) ? desk.warn : desk.accent
-                                    text: !modelData.lightTag ? "No show assigned to this track" : !mapped ? "Unassigned tag" : "→ " + desk.showLabel(mapped) + (desk.routeProblem(mapped) ? " · missing on Maestro" : "")
+                                    color: !modelData.lightTag && !modelData.planTag ? desk.soft : !mapped || desk.routeProblem(mapped) ? desk.warn : desk.accent
+                                    text: deckRoutes.deckShowLabel(modelData, mapped)
                                 }
                                 BadgeFlow {
                                     width: parent.width
@@ -675,9 +677,9 @@ Rectangle {
                                 Label { Layout.fillWidth: true; text: "All Fixtures"; color: desk.foreground; font.pixelSize: 18; font.bold: true }
                                 Label { Layout.fillWidth: true; elide: Text.ElideRight; text: "Global brightness over OSC, including the laser"; color: desk.soft; font.pixelSize: 12 }
                             }
-                            DeckButton { text: "−"; font.pixelSize: 22; implicitWidth: 64; implicitHeight: desk.controlHeight; enabled: desk.available && !!desk.cfg.host; onClicked: desk.globalSet((desk.dim.global || 100) - 10) }
-                            Label { text: (desk.dim.global || 100) + " %"; color: (desk.dim.global || 100) < 100 ? desk.warn : desk.foreground; font.pixelSize: 26; font.bold: true; horizontalAlignment: Text.AlignHCenter; Layout.preferredWidth: 90 }
-                            DeckButton { text: "+"; font.pixelSize: 22; implicitWidth: 64; implicitHeight: desk.controlHeight; enabled: desk.available && !!desk.cfg.host; onClicked: desk.globalSet((desk.dim.global || 100) + 10) }
+                            DeckButton { text: "−"; font.pixelSize: 22; implicitWidth: 64; implicitHeight: desk.controlHeight; enabled: !!desk.cfg.host && desk.masterLevel > 10; onClicked: desk.globalSet(desk.masterLevel - 10) }
+                            Label { text: desk.masterLevel < 0 ? "—" : desk.masterLevel + " %"; color: desk.masterLevel < 100 ? desk.warn : desk.foreground; font.pixelSize: 26; font.bold: true; horizontalAlignment: Text.AlignHCenter; Layout.preferredWidth: 90 }
+                            DeckButton { text: "+"; font.pixelSize: 22; implicitWidth: 64; implicitHeight: desk.controlHeight; enabled: !!desk.cfg.host && desk.masterLevel >= 0 && desk.masterLevel < 100; onClicked: desk.globalSet(desk.masterLevel + 10) }
                             DeckButton { text: "100 %"; implicitWidth: 96; implicitHeight: desk.controlHeight; enabled: desk.available && !!desk.cfg.host; onClicked: desk.globalSet(100) }
                         }
                     }
@@ -730,6 +732,19 @@ Rectangle {
                     }
                 }
 
+                Loader {
+                    id: legacyLive
+                    property bool sending: false
+                    active: (desk.screen === 4 && !desk.settingUp) || sending
+                    source: "LivePanel.qml"
+                    Connections {
+                        target: legacyLive.item
+                        onSendingChanged: legacyLive.sending = target.sending
+                    }
+                    Binding { target: legacyLive.item; property: "status"; value: desk.status; when: !!legacyLive.item }
+                    Binding { target: legacyLive.item; property: "online"; value: desk.available; when: !!legacyLive.item }
+                }
+
                 // ---------- Output & MIDI ----------
                 ColumnLayout {
                     spacing: desk.gap
@@ -744,6 +759,11 @@ Rectangle {
                         ColumnLayout {
                             width: outputForm.availableWidth
                             spacing: desk.gap
+                            Label {
+                                objectName: "maestroModVersion"
+                                color: desk.foreground
+                                text: "Mod version  " + (desk.available && desk.status.version ? desk.status.version : "Unavailable")
+                            }
                             Label {
                                 Layout.fillWidth: true
                                 wrapMode: Text.Wrap

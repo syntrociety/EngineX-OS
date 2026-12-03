@@ -65,6 +65,7 @@ type Feature struct {
 	pollerActive        bool
 	lastExternalClock   float64
 	clockAPIAbsentUntil time.Time
+	stockPlan           stockPlanProbe // owned by clockLoop
 	midiMu              sync.Mutex
 	midiRunning         bool
 	midiStop            chan struct{}
@@ -516,6 +517,16 @@ func (f *Feature) Action(req map[string]any) (any, error) {
 	if a, ok := req["action"].(string); ok && strings.HasPrefix(a, "maestro") {
 		if err := f.maestro.action(a, req, f.state); err != nil {
 			return nil, err
+		}
+		if a == "maestroLive" {
+			if req["control"] == "smoke" {
+				f.maestro.mu.Lock()
+				revision := f.maestro.smoke.revision
+				f.maestro.mu.Unlock()
+				return map[string]any{"ok": true, "smokeRevision": revision}, nil
+			}
+			// Dragging a fader must not serialize the entire show catalogue per movement.
+			return map[string]bool{"ok": true}, nil
 		}
 		return f.Status()
 	}

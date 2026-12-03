@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Cd1s/EngineX-OS/pkg/lighting"
 )
 
 type planMarker struct {
@@ -89,15 +91,15 @@ func (m *maestro) loadPlans(dirs ...string) error {
 	return nil
 }
 
-func (p *trackPlan) cueAt(ms float64) string {
+func (p *trackPlan) cueAt(ms float64) (string, int) {
 	if ms < 0 || ms >= float64(p.DurationMS) || math.IsNaN(ms) {
-		return ""
+		return "", -1
 	}
 	i := sort.Search(len(p.Markers), func(i int) bool { return float64(p.Markers[i].AtMS) > ms })
 	if i == 0 {
-		return ""
+		return "", -1
 	}
-	return p.Markers[i-1].CueID
+	return p.Markers[i-1].CueID, p.Markers[i-1].AtMS
 }
 func (p *trackPlan) matches(title string) bool {
 	for _, s := range p.Titles {
@@ -114,11 +116,79 @@ type cueRequest struct {
 	at    time.Time
 }
 type deckFollow struct {
-	plan    *trackPlan
-	cue     string
-	message string
-	asked   cueRequest
-	load    time.Time
+	markerAt   int
+	plan       *trackPlan
+	show       maestroShow
+	showID     string
+	code       string
+	positionOK bool
+	cue        string
+	message    string
+	asked      cueRequest
+	load       time.Time
+}
+
+// A library plan belongs to this particular deck load. An empty code before its
+// first marker selects the opening cue of the tagged show.
+func libraryCodeAt(markers []lighting.Marker, ms float64) (string, int, bool) {
+	if len(markers) > 16 || !(ms >= 0 && ms < 86400000) {
+		return "", -1, false
+	}
+	at, code, unique := -1, "", true
+	for _, marker := range markers {
+		if marker.AtMS < 0 || marker.AtMS >= 86400000 || !lighting.ValidCode(marker.Code) {
+			return "", -1, false
+		}
+		if float64(marker.AtMS) > ms || marker.AtMS < at {
+			continue
+		}
+		if marker.AtMS == at {
+			unique = unique && code == marker.Code
+		} else {
+			at, code, unique = marker.AtMS, marker.Code, true
+		}
+	}
+	return code, at, unique
+}
+
+func (m *maestro) observeFollow(d *deckSnapshot, now time.Time) {
+	var plan *trackPlan
+	var show maestroShow
+	if d.PlanTag != "" {
+		plan = m.plans[d.PlanTag]
+		if plan != nil {
+			show = maestroShow{"/show", plan.ShowID}
+		}
+	} else if d.TrackKey != "" && d.LightTag != "" {
+		if len(d.LightCues) > 0 {
+			show = m.cfg.showForTag(d.LightTag)
+		} else if m.cfg.Shows[d.LightTag] == "" {
+			plan = m.plans[d.LightTag]
+			if plan != nil {
+				show = maestroShow{"/show", plan.ShowID}
+			}
+		}
+	}
+	f := &m.follow
+	if f.plan != plan || f.show != show || m.source != d.SourceID || m.track != d.TrackKey {
+		*f = deckFollow{plan: plan, show: show}
+	}
+	if show.target == "" {
+		return
+	}
+	f.positionOK = d.At == 0 || (now.UnixMilli()-d.At <= 500 && d.At <= now.UnixMilli()+100)
+	if !f.positionOK {
+		f.cue = ""
+		return
+	}
+	if plan != nil {
+		f.cue = ""
+		if plan.matches(d.Title) {
+			f.cue, f.markerAt = plan.cueAt(d.PositionMS)
+		}
+		return
+	}
+	f.code, f.markerAt, f.positionOK = libraryCodeAt(d.LightCues, d.PositionMS)
 }
 
 func oscCue(index int) []byte {
@@ -130,13 +200,13 @@ func oscCue(index int) []byte {
 // jumps. Never advance time here: extrapolating into a cue just beyond a loop end would flash it.
 func (m *maestro) followPackets(now time.Time) [][]byte {
 	f := &m.follow
-	p := f.plan
-	if p == nil {
+	if f.show.target == "" {
 		return nil
 	}
 	f.message = ""
-	if f.cue == "" {
-		f.message = "Waiting for a matching track position"
+	if !f.positionOK || (f.plan != nil && f.cue == "") {
+		f.cue = ""
+		f.message = "Check track position or conflicting lighting markers"
 		return nil
 	}
 	if !m.catalog.Reachable {
@@ -145,33 +215,51 @@ func (m *maestro) followPackets(now time.Time) [][]byte {
 	}
 	var info *catalogShow
 	for i := range m.catalog.Shows {
-		if m.catalog.Shows[i].ID == p.ShowID {
-			info = &m.catalog.Shows[i]
-			break
+		item := &m.catalog.Shows[i]
+		if (f.show.address == "/show" && item.ID == f.show.target) || (f.show.address == "/show/name" && item.Name == f.show.target) {
+			if info != nil {
+				f.cue = ""
+				f.message = "More than one Maestro show matches this tag"
+				return nil
+			}
+			info = item
 		}
 	}
 	if info == nil {
 		f.message = "Track show is missing from Maestro"
 		return nil
 	}
+	if f.showID != info.ID {
+		f.showID, f.asked, f.load = info.ID, cueRequest{}, time.Time{}
+	}
+	if f.plan == nil {
+		f.cue = info.firstCue
+		if f.code != "" {
+			f.cue = info.cueCodes[f.code]
+			if f.cue == "" {
+				f.message = "Missing or duplicate cue code " + f.code + " in " + info.Name
+				return nil
+			}
+		}
+	}
 	index, ok := info.holdCues[f.cue]
 	if !ok || !info.allHold {
 		f.message = "Check cue IDs and hold times on Maestro"
 		return nil
 	}
-	if m.catalog.Selected != p.ShowID {
+	if m.catalog.Selected != info.ID {
 		f.asked = cueRequest{}
 		if f.load.IsZero() || now.Sub(f.load) >= 1500*time.Millisecond {
 			f.load = now
 			m.wakeCatalog()
-			return [][]byte{oscMessage("/show", p.ShowID)}
+			return [][]byte{oscMessage("/show", info.ID)}
 		}
 		f.message = "Loading track show"
 		return nil
 	}
 	f.load = time.Time{}
 	playing := m.catalog.Playing
-	confirmed := playing != nil && playing.Status == "playing" && playing.ShowID == p.ShowID && playing.CueID == f.cue
+	confirmed := playing != nil && playing.Status == "playing" && playing.ShowID == info.ID && playing.CueID == f.cue
 	if f.asked.id == f.cue && f.asked.index == index {
 		if confirmed || m.catalogAt.Before(f.asked.at) || now.Sub(f.asked.at) < 700*time.Millisecond {
 			return nil
@@ -191,10 +279,10 @@ func (m *maestro) wakeCatalog() {
 }
 func (m *maestro) followStatus() map[string]any {
 	f := m.follow
-	if f.plan == nil {
+	if f.show.target == "" {
 		return nil
 	}
-	confirmed := f.asked.id != "" && !m.catalogAt.Before(f.asked.at) && m.catalog.Reachable && m.catalog.Playing != nil &&
-		m.catalog.Playing.ShowID == f.plan.ShowID && m.catalog.Playing.CueID == f.asked.id && m.catalog.Playing.Status == "playing"
+	confirmed := f.asked.id != "" && f.asked.id == f.cue && f.message == "" && !m.catalogAt.Before(f.asked.at) && m.catalog.Reachable && m.catalog.Playing != nil &&
+		m.catalog.Playing.ShowID == f.showID && m.catalog.Playing.CueID == f.asked.id && m.catalog.Playing.Status == "playing"
 	return map[string]any{"requested": f.asked.id, "index": f.asked.index + 1, "confirmed": confirmed, "message": f.message, "target": f.cue}
 }

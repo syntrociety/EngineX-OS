@@ -4,6 +4,7 @@ package dmxstudio
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"net"
 	"os"
@@ -18,24 +19,29 @@ import (
 )
 
 type maestroSettings struct {
-	Host      string            `json:"host"`
-	Port      int               `json:"port"`
-	Phrase    int               `json:"phrase"`
-	Shows     map[string]string `json:"shows"`  // comment tag -> unique saved show name
-	Device    string            `json:"device"` // optional Linux raw MIDI input
-	Channel   int               `json:"channel"`
-	LocalCC   int               `json:"localCC"`
-	PeerCC    int               `json:"peerCC"`
-	DeckCC    []int             `json:"deckCC,omitempty"` // CCs for paired clock decks 1 through 4
-	Cross     string            `json:"cross"`            // off (empty), local-X or local-Y
-	CrossCC   int               `json:"crossCC"`
-	MCPPort   int               `json:"mcpPort"`   // read-only feedback from Maestro MCP; 0 = off
-	LeadMS    int               `json:"leadMs"`    // send a show this long before the phrase boundary, so it lands on the beat
-	AutoStart bool              `json:"autoStart"` // arm OSC when the helper starts
+	FallbackShow string            `json:"fallbackShow"` // saved show UUID for tracks with no light tag
+	Host         string            `json:"host"`
+	Port         int               `json:"port"`
+	Phrase       int               `json:"phrase"`
+	Shows        map[string]string `json:"shows"`  // comment tag -> unique saved show name
+	Device       string            `json:"device"` // optional Linux raw MIDI input
+	Channel      int               `json:"channel"`
+	LocalCC      int               `json:"localCC"`
+	PeerCC       int               `json:"peerCC"`
+	DeckCC       []int             `json:"deckCC,omitempty"` // CCs for paired clock decks 1 through 4
+	Cross        string            `json:"cross"`            // off (empty), local-X or local-Y
+	CrossCC      int               `json:"crossCC"`
+	MCPPort      int               `json:"mcpPort"`   // read-only feedback from Maestro MCP; 0 = off
+	LeadMS       int               `json:"leadMs"`    // send a show this long before the phrase boundary, so it lands on the beat
+	AutoStart    bool              `json:"autoStart"` // arm OSC when the helper starts
 }
 
 // Builds can enable this default at link time. A saved setting takes precedence.
 var defaultMaestroAutoStart = "off"
+var defaultMaestroFallbackShow string
+
+// The Maestro package builder embeds the same version it writes to mod.json.
+var maestroModVersion string
 
 const maestroRetryDelay = 2 * time.Second
 
@@ -63,6 +69,9 @@ func (c maestroSettings) showForTag(tag string) maestroShow {
 }
 
 func (c maestroSettings) validate() error {
+	if c.FallbackShow != "" && !planUUID.MatchString(c.FallbackShow) {
+		return modkit.Bad("Choose a saved fallback show")
+	}
 	ip := net.ParseIP(c.Host)
 	if c.Host != "" && (ip.To4() == nil || strings.Contains(c.Host, ":") || !(ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() || ip.IsLoopback())) {
 		return modkit.Bad("Use Maestro's unicast IPv4 address")
@@ -103,6 +112,15 @@ func (c maestroSettings) validate() error {
 }
 
 type maestro struct {
+	master               liveFeedback[int]
+	smoke                smokeState
+	takeoverID           string
+	takeoverAt           time.Time
+	takeoverCueAt        time.Time
+	takeoverError        string
+	manual               *livePosition
+	blackoutUntil        time.Time
+	strobeUntil          time.Time
 	mu                   sync.Mutex
 	sendMu               sync.Mutex // serializes sends with stop/reconfigure, independent of fixture output
 	cfg                  maestroSettings
@@ -112,6 +130,7 @@ type maestro struct {
 	seen                 time.Time
 	source, track, fault string
 	next, last           maestroShow
+	fallback             fallbackPlayback
 	bpm, beats, position float64
 	boundary             int
 	midi                 mixerInput
@@ -128,11 +147,14 @@ type maestro struct {
 }
 
 func newMaestro(state string) (*maestro, error) {
-	m := &maestro{cfg: maestroSettings{Port: 7672, Phrase: 32, Channel: 16, PeerCC: 1, CrossCC: 5, MCPPort: 8888, LeadMS: 300, AutoStart: defaultMaestroAutoStart == "on", Shows: map[string]string{}}}
+	m := &maestro{cfg: maestroSettings{FallbackShow: defaultMaestroFallbackShow, Port: 7672, Phrase: 32, Channel: 16, PeerCC: 1, CrossCC: 5, MCPPort: 8888, LeadMS: 300, AutoStart: defaultMaestroAutoStart == "on", Shows: map[string]string{}}}
 	m.catalogWake = make(chan struct{}, 1)
 	m.midi.reset()
 	m.dimmer = dimmer{state: state}
 	m.dimmer.load()
+	if err := modkit.LoadJSON(filepath.Join(state, "manual-show.json"), &m.takeoverID); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read manual show: %w", err)
+	}
 	saved := m.cfg
 	saved.Shows = map[string]string{}
 	err := modkit.LoadJSON(filepath.Join(state, "maestro.json"), &saved)
@@ -154,6 +176,13 @@ func (m *maestro) stop() {
 	defer m.sendMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.releaseHeld("blackout", &m.blackoutUntil)
+	m.releaseHeld("strobe", &m.strobeUntil)
+	if m.smoke.owned {
+		m.sendSmoke(false)
+	}
+	m.manual = nil
+	m.takeoverAt = time.Time{}
 	m.autoStartRetry = time.Time{}
 	if m.socket != nil {
 		m.socket.Close()
@@ -184,6 +213,7 @@ func (m *maestro) startOSCLocked() error {
 }
 func (m *maestro) clearClock() {
 	m.follow = deckFollow{}
+	m.fallback = fallbackPlayback{}
 	m.source = ""
 	m.track = ""
 	m.next = maestroShow{}
@@ -202,6 +232,8 @@ func (m *maestro) action(action string, req map[string]any, state string) error 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch action {
+	case "maestroLive":
+		return m.liveAction(req)
 	case "maestroConfigure":
 		if m.socket != nil {
 			return modkit.Bad("Stop OSC to change settings")
@@ -210,7 +242,7 @@ func (m *maestro) action(action string, req map[string]any, state string) error 
 		if err != nil {
 			return err
 		}
-		c := maestroSettings{AutoStart: m.cfg.AutoStart}
+		c := maestroSettings{AutoStart: m.cfg.AutoStart, FallbackShow: m.cfg.FallbackShow}
 		if err = json.Unmarshal(b, &c); err != nil {
 			return modkit.Bad("Invalid Maestro settings")
 		}
@@ -222,6 +254,11 @@ func (m *maestro) action(action string, req map[string]any, state string) error 
 		}
 		if c.Device != m.cfg.Device || c.Channel != m.cfg.Channel || c.LocalCC != m.cfg.LocalCC || c.PeerCC != m.cfg.PeerCC || c.Cross != m.cfg.Cross || c.CrossCC != m.cfg.CrossCC || !slices.Equal(c.DeckCC, m.cfg.DeckCC) {
 			m.midi.close()
+		}
+		if c.Host != m.cfg.Host || c.Port != m.cfg.Port || c.MCPPort != m.cfg.MCPPort {
+			m.master = liveFeedback[int]{}
+			m.dim.Global = 0
+			m.smoke = smokeState{revision: m.smoke.revision}
 		}
 		m.cfg = c
 		if !c.AutoStart || c.Host == "" {
@@ -354,18 +391,12 @@ func (m *maestro) observe(decks []deckSnapshot, now time.Time) {
 		m.beats = d.Beat
 		m.boundary = 0
 	}
-	plan := m.plans[d.LightTag]
-	if m.cfg.Shows[d.LightTag] != "" || d.TrackKey == "" {
-		plan = nil
-	}
-	if plan != m.follow.plan || m.source != d.SourceID || m.track != d.TrackKey {
-		m.follow = deckFollow{plan: plan}
-	}
-	if plan != nil {
-		m.follow.cue = ""
-		if plan.matches(d.Title) && (d.At == 0 || now.UnixMilli()-d.At <= 500 && d.At <= now.UnixMilli()+100) {
-			m.follow.cue = plan.cueAt(d.PositionMS)
-		}
+	m.observeFollow(d, now)
+	fallback := m.cfg.FallbackShow != "" && d.LightTag == "" && d.PlanTag == "" && (d.TrackKey != "" || strings.TrimSpace(d.Title) != "")
+	if !fallback {
+		m.fallback = fallbackPlayback{}
+	} else if m.fallback.since.IsZero() || m.source != d.SourceID || now.Sub(m.seen) > 500*time.Millisecond {
+		m.fallback = fallbackPlayback{since: now}
 	}
 	m.source = d.SourceID
 	m.track = d.TrackKey
@@ -373,7 +404,11 @@ func (m *maestro) observe(decks []deckSnapshot, now time.Time) {
 	m.position = d.PositionMS
 	m.seen = now
 	m.next = maestroShow{}
-	if d.TrackKey != "" {
+	if fallback {
+		m.next = maestroShow{"/show", m.cfg.FallbackShow}
+	} else if d.PlanTag != "" {
+		m.next = m.follow.show
+	} else if d.TrackKey != "" {
 		m.next = m.cfg.showForTag(d.LightTag)
 	}
 }
@@ -400,6 +435,50 @@ func (m *maestro) phase(now time.Time) (float64, bool) {
 	}
 	return m.beats + age.Seconds()*m.bpm/60, true
 }
+
+// Let the tag lookup settle on a handoff. Once the fallback is playing, its
+// cues belong to the DJ until another track with an assignment takes over.
+type fallbackPlayback struct {
+	since, requested time.Time
+	done             bool
+}
+
+func (m *maestro) fallbackPackets(now time.Time) [][]byte {
+	f := &m.fallback
+	if f.done || now.Sub(f.since) < time.Second || (!f.requested.IsZero() && now.Sub(f.requested) < time.Second) {
+		return nil
+	}
+	show := m.cfg.FallbackShow
+	if m.cfg.MCPPort == 0 {
+		f.done = true
+		if m.last == m.next {
+			return nil
+		}
+		return [][]byte{oscMessage("/show", show), oscMessage("/show/play")}
+	}
+	if !m.catalog.Reachable || m.catalogAt.Before(f.since) || m.catalogAt.Before(f.requested) {
+		return nil
+	}
+	if m.catalog.Selected == show {
+		if p := m.catalog.Playing; p != nil && p.ShowID == show && p.Status == "playing" {
+			f.done = true
+			m.last = m.next
+			return nil
+		}
+		f.requested = now
+		m.wakeCatalog()
+		return [][]byte{oscMessage("/show/play")}
+	}
+	for _, entry := range m.catalog.Shows {
+		if entry.ID == show {
+			f.requested = now
+			m.wakeCatalog()
+			return [][]byte{oscMessage("/show", show)}
+		}
+	}
+	return nil
+}
+
 func (m *maestro) tick(now time.Time) {
 	m.sendMu.Lock()
 	defer m.sendMu.Unlock()
@@ -410,6 +489,25 @@ func (m *maestro) tick(now time.Time) {
 			m.autoStartRetry = now.Add(maestroRetryDelay)
 		}
 	}
+	if !m.blackoutUntil.IsZero() && !now.Before(m.blackoutUntil) {
+		m.releaseHeld("blackout", &m.blackoutUntil)
+	}
+	if !m.strobeUntil.IsZero() && !now.Before(m.strobeUntil) {
+		m.releaseHeld("strobe", &m.strobeUntil)
+	}
+	if m.takeoverID != "" {
+		m.tickTakeover(now)
+		m.mu.Unlock()
+		return
+	}
+	if m.manual != nil {
+		pos := m.livePosition()
+		if pos.source == "" || (m.follow.show.target != "" && !m.follow.positionOK) || pos == *m.manual {
+			m.mu.Unlock()
+			return
+		}
+		m.resumeFollow()
+	}
 	beat, valid := m.phase(now)
 	if valid && m.midi.ready(m.cfg) {
 		current := m.selectDeck(m.decks)
@@ -419,14 +517,27 @@ func (m *maestro) tick(now time.Time) {
 			return
 		}
 	}
-	if m.follow.plan != nil {
+	if !m.fallback.since.IsZero() {
+		if !valid || m.socket == nil {
+			m.mu.Unlock()
+			return
+		}
+		packets := m.fallbackPackets(now)
+		socket, show := m.socket, m.next
+		m.mu.Unlock()
+		if len(packets) > 0 {
+			m.sendPackets(socket, packets, show)
+		}
+		return
+	}
+	if m.follow.show.target != "" {
 		if !valid || m.socket == nil {
 			m.mu.Unlock()
 			return
 		}
 		packets := m.followPackets(now)
 		socket := m.socket
-		show := maestroShow{"/show", m.follow.plan.ShowID}
+		show := maestroShow{"/show", m.follow.showID}
 		m.mu.Unlock()
 		if len(packets) > 0 {
 			m.sendPackets(socket, packets, show)
@@ -517,6 +628,9 @@ func (m *maestro) status() map[string]any {
 			next = m.next.target
 		}
 	}
-	return map[string]any{"config": m.cfg, "armed": m.socket != nil, "starting": !m.autoStartRetry.IsZero(), "decks": decks, "source": source, "bpm": m.bpm,
+	smokeOn, smokeConfirmed := m.smoke.status(now)
+	master, masterConfirmed := m.master.status(now)
+	return map[string]any{"version": maestroModVersion, "smokeOn": smokeOn, "smokeConfirmed": smokeConfirmed, "smokeRevision": m.smoke.revision,
+		"liveMaster": master, "liveMasterConfirmed": masterConfirmed, "manual": m.manual != nil || m.takeoverID != "", "manualShow": m.takeoverID, "showPending": !m.takeoverAt.IsZero(), "showError": m.takeoverError, "config": m.cfg, "armed": m.socket != nil, "starting": !m.autoStartRetry.IsZero(), "decks": decks, "source": source, "bpm": m.bpm,
 		"beat": int(math.Floor(math.Mod(beat, float64(m.cfg.Phrase)))) + 1, "valid": valid, "next": next, "sent": m.last.target, "error": m.fault, "midi": m.midi.status(m.cfg), "catalog": m.catalog, "deckFollow": m.followStatus(), "planError": m.planError, "dim": m.dim}
 }

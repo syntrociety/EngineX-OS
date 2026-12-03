@@ -248,4 +248,8 @@ func TestMaestroGlobalBrightnessOSC(t *testing.T) {
 	if m.status()["dim"].(dimState).Global != 80 {
 		t.Fatal("global brightness not reported")
 	}
+	status := m.status()
+	if got := status["liveMaster"].(*int); got == nil || *got != 80 || status["liveMasterConfirmed"] != false {
+		t.Fatal("brightness action did not report the outstanding master request")
+	}
 }

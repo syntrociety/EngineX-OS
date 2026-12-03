@@ -38,14 +38,22 @@ PrefsBase.FlickableTabContent {
     }
 
     content: [
+        NativeSection {
+            first: true
+            label: "Maestro"
+            Entry.PrefsValueEntry {
+                objectName: "maestroModVersion"
+                text: "Mod version"
+                value: tab.model.available && tab.model.status.version ? tab.model.status.version : "Unavailable"
+            }
+        },
         NativeHint {
             objectName: "maestroSettingsLocked"
             text: tab.model.available && !tab.editable ? "Turn off Send shows to Maestro on the Show tab to change these settings." : ""
             warning: true
         },
         NativeSection {
-            first: true
-            label: "Maestro"
+            label: "Connection"
             enabled: tab.editable
             NativeTextEntry {
                 objectName: "maestroHost"

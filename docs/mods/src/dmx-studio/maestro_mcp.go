@@ -14,9 +14,12 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Cd1s/EngineX-OS/pkg/lighting"
 )
 
 type catalogShow struct {
@@ -26,6 +29,9 @@ type catalogShow struct {
 	Auto     bool   `json:"auto"`    // every cue has a finite duration: the show runs on after /show/play
 	Seconds  int    `json:"seconds"` // sum of the cue durations when Auto
 	Laser    bool   `json:"laser"`   // a cue lights a zone whose fixture group is named like a laser
+	cueNames []string
+	firstCue string
+	cueCodes map[string]string
 	holdCues map[string]int
 	allHold  bool
 	Energy   []int `json:"energy"` // 0-100 per cue, in show order
@@ -43,6 +49,10 @@ type catalogPlaying struct {
 }
 
 type maestroCatalog struct {
+	smokeOn   *bool
+	smokeAt   time.Time
+	CueNames  []string        `json:"cueNames,omitempty"`
+	Zones     []mcpParam      `json:"zones,omitempty"`
 	Selected  string          `json:"selected"`
 	Reachable bool            `json:"reachable"`
 	Shows     []catalogShow   `json:"shows"`
@@ -193,6 +203,7 @@ type mcpParam struct {
 	Zone        int      `json:"zone"`
 	PatternID   string   `json:"patternId"`
 	Brightness  float64  `json:"brightness"`
+	Background  *float64 `json:"background,omitempty"`
 	Intensity   *float64 `json:"intensity"`
 	Motion      *float64 `json:"motion"`
 	MotionSpeed *float64 `json:"motionSpeed"`
@@ -247,8 +258,10 @@ func summarize(show mcpShow, laserZones map[int]bool) catalogShow {
 	out := catalogShow{ID: show.ID, Name: show.Name, Cues: len(show.Cues), Auto: len(show.Cues) > 0, Energy: make([]int, 0, len(show.Cues))}
 	total := 0.0
 	out.holdCues = map[string]int{}
+	out.cueCodes = map[string]string{}
 	out.allHold = len(show.Cues) > 0
 	for i, cue := range show.Cues {
+		out.cueNames = append(out.cueNames, cue.Name)
 		duration := cue.Duration
 		if duration == 0 {
 			duration = show.DefaultDuration
@@ -258,8 +271,21 @@ func summarize(show mcpShow, laserZones map[int]bool) catalogShow {
 		}
 		if _, exists := out.holdCues[cue.ID]; exists {
 			out.allHold = false
+			out.holdCues[cue.ID] = -1 // A duplicate ID cannot identify a cue.
+		} else {
+			out.holdCues[cue.ID] = i
 		}
-		out.holdCues[cue.ID] = i
+		if i == 0 {
+			out.firstCue = cue.ID
+		}
+		if words := strings.Fields(cue.Name); len(words) > 0 && lighting.ValidCode(words[0]) {
+			code := words[0]
+			if _, found := out.cueCodes[code]; found {
+				out.cueCodes[code] = ""
+			} else {
+				out.cueCodes[code] = cue.ID
+			}
+		}
 		if duration <= 0 {
 			out.Auto = false
 		} else {
@@ -304,6 +330,29 @@ func playbackStatus(s string) string {
 	return "stopped"
 }
 
+// Some controllers omit showId even in SHOW mode. A cue number or display
+// name is shared by many shows. Require the exact cue UUID at that index
+// in the selected show, and reject copies in the rest of the current list.
+func (c maestroCatalog) uniquelyOwnsCue(id string, index int) bool {
+	matched := false
+	for _, show := range c.Shows {
+		i, exists := show.holdCues[id]
+		if !exists {
+			continue
+		}
+		if i < 0 {
+			return false
+		}
+		if i == index {
+			if matched || show.ID != c.Selected {
+				return false
+			}
+			matched = true
+		}
+	}
+	return matched
+}
+
 // readCatalog asks Maestro for its shows and playback. Show details are cached
 // by id and refreshed when full is true.
 func readCatalog(ctx context.Context, host string, port int, cache map[string]catalogShow, full bool, verify ...string) (maestroCatalog, error) {
@@ -312,44 +361,64 @@ func readCatalog(ctx context.Context, host string, port int, cache map[string]ca
 	if err := c.open(ctx); err != nil {
 		return maestroCatalog{}, err
 	}
-	var list struct {
+	type showList struct {
 		Selected string `json:"selected"`
 		Show     []struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"show"`
 	}
+	var list showList
 	if err := c.call(ctx, "get_show_list", nil, &list); err != nil {
 		return maestroCatalog{}, err
 	}
 	var laserZones map[int]bool
 	catalog := maestroCatalog{Reachable: true, Selected: list.Selected, Shows: []catalogShow{}}
+	readShow := func(id string) (catalogShow, error) {
+		if laserZones == nil {
+			var groups struct {
+				FixtureGroup []mcpGroup `json:"fixtureGroup"`
+			}
+			if err := c.call(ctx, "get_fixture_groups", nil, &groups); err != nil {
+				return catalogShow{}, err
+			}
+			laserZones = laserZonesOf(groups.FixtureGroup)
+		}
+		var show mcpShow
+		if err := c.call(ctx, "get_show", map[string]any{"show_id": id}, &show); err != nil {
+			return catalogShow{}, err
+		}
+		if show.ID != id {
+			return catalogShow{}, errors.New("Maestro returned details for another show")
+		}
+		known := summarize(show, laserZones)
+		cache[id] = known
+		return known, nil
+	}
+	selectedIndex, selectedFresh := -1, false
 	for _, item := range list.Show {
 		known, ok := cache[item.ID]
 		if !ok || full || known.Name != item.Name || (len(verify) > 0 && item.ID == verify[0] && item.ID == list.Selected) {
-			if laserZones == nil {
-				var groups struct {
-					FixtureGroup []mcpGroup `json:"fixtureGroup"`
-				}
-				if err := c.call(ctx, "get_fixture_groups", nil, &groups); err != nil {
-					return maestroCatalog{}, err
-				}
-				laserZones = laserZonesOf(groups.FixtureGroup)
-			}
-			var show mcpShow
-			if err := c.call(ctx, "get_show", map[string]any{"show_id": item.ID}, &show); err != nil {
+			var err error
+			known, err = readShow(item.ID)
+			if err != nil {
 				return maestroCatalog{}, err
 			}
-			known = summarize(show, laserZones)
-			cache[item.ID] = known
+			if item.ID == list.Selected {
+				selectedFresh = true
+			}
+		}
+		if item.ID == list.Selected {
+			selectedIndex = len(catalog.Shows)
 		}
 		catalog.Shows = append(catalog.Shows, known)
 	}
 	var state struct {
-		Mode       string `json:"mode"`
-		Status     string `json:"status"`
-		ShowID     string `json:"showId"`
-		PlayIndex  *int   `json:"playIndex"`
+		Params     []mcpParam `json:"params"`
+		Mode       string     `json:"mode"`
+		Status     string     `json:"status"`
+		ShowID     string     `json:"showId"`
+		PlayIndex  *int       `json:"playIndex"`
 		CurrentCue struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
@@ -358,6 +427,31 @@ func readCatalog(ctx context.Context, host string, port int, cache map[string]ca
 	if err := c.call(ctx, "get_playback_state", nil, &state); err != nil {
 		return maestroCatalog{}, err
 	}
+	if state.Mode == "PATTERN_MODE_SHOW" && state.ShowID == "" && selectedIndex >= 0 && list.Selected != "" &&
+		state.PlayIndex != nil && *state.PlayIndex >= 0 && planUUID.MatchString(state.CurrentCue.ID) {
+		if !selectedFresh {
+			show, err := readShow(list.Selected)
+			if err != nil {
+				return maestroCatalog{}, err
+			}
+			catalog.Shows[selectedIndex] = show
+		}
+		if catalog.uniquelyOwnsCue(state.CurrentCue.ID, *state.PlayIndex) {
+			// The controller can switch shows while we read their details and
+			// transport. A later poll will see the new selection consistently.
+			var after showList
+			if err := c.call(ctx, "get_show_list", nil, &after); err != nil {
+				return maestroCatalog{}, err
+			}
+			if after.Selected == list.Selected && slices.Equal(after.Show, list.Show) {
+				state.ShowID = list.Selected
+			}
+		}
+	}
+	if selectedIndex >= 0 {
+		catalog.CueNames = catalog.Shows[selectedIndex].cueNames
+	}
+	catalog.Zones = state.Params
 	if state.Mode == "PATTERN_MODE_SHOW" && state.ShowID != "" {
 		playing := &catalogPlaying{ShowID: state.ShowID, Cue: state.CurrentCue.Name, CueID: state.CurrentCue.ID, Status: playbackStatus(state.Status)}
 		if state.PlayIndex != nil && *state.PlayIndex >= 0 {
@@ -372,16 +466,85 @@ func readCatalog(ctx context.Context, host string, port int, cache map[string]ca
 		}
 		catalog.Playing = playing
 	}
+	// Older controllers can lack this optional tool. Their show and transport
+	// catalogue stays usable even if trigger feedback fails or times out.
+	triggerCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	catalog.smokeAt = time.Now()
+	var triggers map[string]json.RawMessage
+	if err := c.call(triggerCtx, "triggers_get_state", nil, &triggers); err == nil && triggers != nil {
+		// Maestro's protobuf JSON omits false fields. A failed call, null
+		// payload or a fog value of the wrong type does not confirm off.
+		value, exists := triggers["fogActive"]
+		if !exists || string(value) == "true" || string(value) == "false" {
+			on := string(value) == "true"
+			catalog.smokeOn = &on
+		}
+	}
 	return catalog, nil
+}
+
+func readMaster(ctx context.Context, host string, port int) *int {
+	c := newMCPClient(host, port)
+	defer c.close()
+	if err := c.open(ctx); err != nil {
+		return nil
+	}
+	var response struct {
+		Value *float64 `json:"value"`
+	}
+	if err := c.call(ctx, "get_brightness", nil, &response); err != nil || response.Value == nil {
+		return nil
+	}
+	value := *response.Value
+	if value < 0 || value > 1 {
+		return nil
+	}
+	percent := int(math.Round(value * 100))
+	return &percent
+}
+
+// Keep optional brightness feedback off the timing-sensitive show poll.
+// One read every two seconds also bounds the controller load during a drag.
+func (m *maestro) watchMaster(ctx context.Context) {
+	for ctx.Err() == nil {
+		m.mu.Lock()
+		host, port, oscPort := m.cfg.Host, m.cfg.MCPPort, m.cfg.Port
+		m.mu.Unlock()
+		if host != "" && port != 0 {
+			sampled := time.Now()
+			request, cancel := context.WithTimeout(ctx, time.Second)
+			level := readMaster(request, host, port)
+			cancel()
+			m.mu.Lock()
+			if host == m.cfg.Host && port == m.cfg.MCPPort && oscPort == m.cfg.Port {
+				m.master.observe(level, sampled)
+			}
+			m.mu.Unlock()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // watch keeps the catalog fresh while a Maestro address and MCP port are set.
 func (m *maestro) watch(stop <-chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	go func() {
 		<-stop
 		cancel()
+	}()
+	masterDone := make(chan struct{})
+	go func() {
+		defer close(masterDone)
+		m.watchMaster(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-masterDone
 	}()
 	cache := map[string]catalogShow{}
 	var target string
@@ -390,12 +553,12 @@ func (m *maestro) watch(stop <-chan struct{}) {
 		m.mu.Lock()
 		host, port := m.cfg.Host, m.cfg.MCPPort
 		targetPlan := ""
-		if m.follow.plan != nil && m.socket != nil {
-			targetPlan = m.follow.plan.ShowID
+		if m.socket != nil && m.takeoverID == "" {
+			targetPlan = m.follow.showID
 		}
 		started := time.Now()
 		delay := 2 * time.Second
-		if targetPlan != "" && (!m.follow.load.IsZero() || (m.follow.asked.id != "" && (m.catalog.Playing == nil || m.catalog.Playing.CueID != m.follow.asked.id))) {
+		if !m.takeoverAt.IsZero() || targetPlan != "" && (!m.follow.load.IsZero() || (m.follow.asked.id != "" && (m.catalog.Playing == nil || m.catalog.Playing.CueID != m.follow.asked.id))) {
 			delay = 250 * time.Millisecond
 		}
 		m.mu.Unlock()
@@ -419,6 +582,7 @@ func (m *maestro) watch(stop <-chan struct{}) {
 			if host == m.cfg.Host && port == m.cfg.MCPPort {
 				m.catalog = catalog
 				m.catalogAt = started
+				m.smoke.observe(catalog.smokeOn, catalog.smokeAt)
 			}
 			m.mu.Unlock()
 		}

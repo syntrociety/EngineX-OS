@@ -55,9 +55,8 @@ PrefsBase.FlickableTabContent {
                 }
                 Entry.PrefsValueEntry {
                     text: "Show"
-                    value: !deck.lightTag ? "No show for this track" : !deckSection.mapped ? "Tag not assigned"
-                        : tab.model.showLabel(deckSection.mapped) + (tab.model.routeProblem(deckSection.mapped) ? " · not on Maestro" : "")
-                    textItem.color: !deck.lightTag ? Style.font02Color
+                    value: tab.model.deckShowLabel(deck, deckSection.mapped)
+                    textItem.color: !deck.lightTag && !deck.planTag ? Style.font02Color
                         : !deckSection.mapped || tab.model.routeProblem(deckSection.mapped) ? Style.systemOrange01Color : Style.font01Color
                 }
                 NativeLevelEntry {

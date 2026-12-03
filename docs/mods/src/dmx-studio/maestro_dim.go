@@ -316,7 +316,10 @@ func (m *maestro) dimAction(action string, req map[string]any) error {
 			return err
 		}
 		m.mu.Lock()
-		m.dim.Global = percent
+		if host == m.cfg.Host && port == m.cfg.Port {
+			m.dim.Global = percent
+			m.master.request, m.master.requestAt = percent, time.Now()
+		}
 		m.mu.Unlock()
 		return nil
 	}

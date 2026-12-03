@@ -5,8 +5,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Cd1s/EngineX-OS/pkg/lighting"
 )
 
 const testShow = "994f1c0e-5a4e-56a2-b0db-ac31d334492a"
@@ -55,6 +58,16 @@ func TestDeckPlanSeeksLoopsPitchAndHandoff(t *testing.T) {
 	}
 	step(155, oscCue(2))
 	step(275, nil)
+	if err := m.action("maestroLive", map[string]any{"control": "cue", "cue": 5}, ""); err != nil {
+		t.Fatal(err)
+	}
+	step(305, oscCue(4)) // manual packet, unrelated to the recording's timeline
+	m.catalogAt = now.Add(time.Second)
+	step(2100, nil)
+	step(3100, nil) // a fresh mismatching readback must not reclaim a manual cue
+	if m.manual == nil {
+		t.Fatal("manual cue expired inside the same marker")
+	}
 	step(20110, oscCue(1)) // forward hot cue skips the entire build
 	step(10100, oscCue(0)) // backward hot cue
 	step(19980, nil)
@@ -118,5 +131,61 @@ func TestReadDeckPlan(t *testing.T) {
 	os.WriteFile(name, []byte("{}"), 0600)
 	if err := m.loadPlans(dir); err == nil {
 		t.Fatal("invalid plan accepted")
+	}
+}
+
+func TestLibraryMarkersSelectCuesInTheTaggedShow(t *testing.T) {
+	m, _ := newMaestro(t.TempDir())
+	show := mcpShow{ID: testShow, Name: "Core Live", DefaultDuration: -1, Cues: []mcpCue{
+		{ID: "base", Name: "U00 - Safe Base"}, {ID: "peak", Name: "P01 - Peak"}, {ID: "deep", Name: "F02 HOLD - Deep"},
+	}}
+	m.catalog = maestroCatalog{Reachable: true, Selected: "other", Shows: []catalogShow{summarize(show, nil)}}
+	now := time.Now()
+	d := deckSnapshot{Deck: 1, Source: "local", SourceID: "local:1", TrackKey: "first", LightTag: testTag, Title: "Extended Mix", Playing: true, BPM: 125, CurrentBPM: 135,
+		LightCues: []lighting.Marker{{AtMS: 20000, Code: "P01"}, {AtMS: 10000, Code: "F02"}}}
+	step := func(ms int, want []byte) {
+		t.Helper()
+		now = now.Add(100 * time.Millisecond)
+		d.At, d.PositionMS = now.UnixMilli(), float64(ms)
+		m.observe([]deckSnapshot{d}, now)
+		packets := m.followPackets(now)
+		if want == nil && len(packets) == 0 {
+			return
+		}
+		if len(packets) != 1 || !bytes.Equal(packets[0], want) {
+			t.Fatalf("%v at %d: got %q want %q; %s", d.TrackKey, ms, packets, want, m.follow.message)
+		}
+	}
+	step(0, oscMessage("/show", testShow))
+	m.catalog.Selected = testShow
+	step(9999, oscCue(0))
+	step(10000, oscCue(2))
+	step(10100, nil)
+	step(40000, oscCue(1))
+	step(12000, oscCue(2))
+	// The second recording shares the same tag and title and has different marker times.
+	d.TrackKey, d.Source, d.SourceID, d.Deck = "second", "peer", "peer:4", 4
+	d.LightCues = []lighting.Marker{{AtMS: 5000, Code: "P01"}}
+	step(12000, oscCue(1))
+	d.LightCues = append(d.LightCues, lighting.Marker{AtMS: 10000, Code: "Z99"})
+	step(11000, nil)
+	if !strings.Contains(m.follow.message, "Z99") {
+		t.Fatal(m.follow.message)
+	}
+	d.LightCues = append(d.LightCues, lighting.Marker{AtMS: 5000, Code: "F02"})
+	step(6000, nil)
+	d.LightCues = d.LightCues[:1]
+	show.Cues = append(show.Cues, mcpCue{ID: "secondPeak", Name: "P01 - Duplicate"})
+	m.catalog.Shows[0] = summarize(show, nil)
+	step(6000, nil)
+	m.cfg.Shows = map[string]string{"core": "Core Live"}
+	d.LightTag = "core"
+	step(100, oscCue(0))
+	m.catalog.Shows = append(m.catalog.Shows, catalogShow{ID: "other", Name: "Core Live"})
+	step(100, nil)
+	d.LightCues = nil
+	step(6000, nil)
+	if m.followStatus() != nil || m.next.target != "Core Live" {
+		t.Fatal("ordinary tag assignment lost")
 	}
 }

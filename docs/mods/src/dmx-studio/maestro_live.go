@@ -1,4 +1,4 @@
-// Manual controls mirror the Flourish Live controller using Maestro's OSC input.
+// Manual controls use Maestro's OSC input.
 // The sending deck owns the temporary cue override and the blackout release timer.
 package dmxstudio
 

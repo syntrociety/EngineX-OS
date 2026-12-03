@@ -346,6 +346,12 @@ def check_native(app, tmp, version):
     assert find("maestroModVersion").property("value") == version
 
     tab("Live")
+    call("liveBank4", "clicked()")
+    app.processEvents()
+    for i, name in enumerate(("Amber", "Peak Time")):
+        tile = find("liveShow" + str(i))
+        assert tile.property("text") == name and tile.isEnabled(), name
+    call("liveBank0", "clicked()")
     call("liveCue1", "clicked()")
     wait_for("!!panel.state.maestro.manual")
     call("maestroLivePanel", "send('follow')")
@@ -471,11 +477,10 @@ Item {
         FakeMaestro.include_playing_show_id = False
         FakeMaestro.fog_active = True
         FakeMaestro.selected_show = "f43c087b-41a2-5f9a-bd8b-8e160835447e"
-        FakeMaestro.shows = [dict(id=FakeMaestro.selected_show, name="01 - FLOURISH CORE LIVE", defaultDuration=-1,
+        FakeMaestro.shows = [dict(id=FakeMaestro.selected_show, name="House lights", defaultDuration=-1,
                                   cues=[dict(id=f"00000000-0000-4000-8000-{n:012d}",name=name,duration=-1,params=[]) for n,name in enumerate(names)])]
-        for n, preset in enumerate(("Flourish Core Live · Auto", "02 - WARM JOURNEY", "03 - DEEP JOURNEY",
-                                     "04 - RECOVERY", "05 - MELODIC TECHNO", "06 - PROGRESSIVE HOUSE DRIVE",
-                                     "00 - COMMISSIONING"), 1):
+        for n, preset in enumerate(("Morning", "Doors open", "Second room", "Closing",
+                                    "Intermission", "Scene change", "Soundcheck"), 1):
             FakeMaestro.shows.append(dict(id=f"00000000-0000-4000-8020-{n:012d}", name=preset,
                                           defaultDuration=-1, cues=[dict(id=f"00000000-0000-4000-8030-{n:012d}", name="Start")]))
         cfg.update(host="127.0.0.1",port=rx.getsockname()[1],mcpPort=feedback_port,shows={},fallbackShow="")

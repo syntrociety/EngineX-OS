@@ -48,14 +48,7 @@ Rectangle {
         clearCueRequest()
     }
     readonly property var banks: ["Cues", "Motion", "Wash", "Environment", "Shows"]
-    readonly property var presets: [
-        ["01 - FLOURISH CORE LIVE", "Flourish Core Live", "Manual"],
-        ["Flourish Core Live · Auto", "Core Live · Auto", "Auto"],
-        ["02 - WARM JOURNEY", "Warm Journey", "Auto"], ["03 - DEEP JOURNEY", "Deep Journey", "Auto"],
-        ["04 - RECOVERY", "Recovery", "Auto"], ["05 - MELODIC TECHNO", "Melodic Techno", "Manual"],
-        ["06 - PROGRESSIVE HOUSE DRIVE", "Progressive House Drive", "Manual"],
-        ["00 - COMMISSIONING", "Commissioning", "Test"]
-    ]
+    readonly property var shows: catalog.shows || []
     readonly property bool manualShowPlaying: !!status.manualShow && !status.showPending && !status.showError &&
         showingPlaying && playing.showId === status.manualShow && playing.status === "playing"
     readonly property int zone: [0, 1, 2, 4, 0][bank]
@@ -199,36 +192,44 @@ Rectangle {
                 }
             }
         }
-        GridLayout {
+        GridView {
+            id: showGrid
             visible: livePanel.bank === 4
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: 0
-            columns: 3
-            rowSpacing: livePanel.gap
-            columnSpacing: livePanel.gap
-            Repeater {
-                model: livePanel.presets
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            cellWidth: width / (livePanel.compact ? 2 : 3)
+            cellHeight: livePanel.buttonHeight + livePanel.gap
+            model: livePanel.shows.length
+            ScrollBar.vertical: ScrollBar {}
+            delegate: Item {
+                width: showGrid.cellWidth
+                height: showGrid.cellHeight
                 LiveButton {
+                    anchors.fill: parent
+                    anchors.rightMargin: livePanel.gap
+                    anchors.bottomMargin: livePanel.gap
                     objectName: "liveShow" + index
-                    readonly property var matches: (livePanel.catalog.shows || []).filter(function(show) {
-                        return show.name === modelData[0] && show.cues > 0
-                    })
-                    readonly property string showId: matches.length === 1 ? matches[0].id : ""
-                    Layout.columnSpan: index === 0 ? 2 : 1
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredWidth: 1
-                    Layout.preferredHeight: 1
-                    Layout.minimumHeight: 0
+                    readonly property var show: livePanel.shows[index] || ({})
+                    readonly property string showId: show.id || ""
                     wrapLabel: true
-                    text: modelData[1] + "\n" + (showId ? modelData[2] : "Unavailable")
-                    enabled: livePanel.armed && livePanel.catalog.reachable && !!showId
+                    text: show.name || showId
+                    enabled: livePanel.armed && !!livePanel.catalog.reachable && !!showId && show.cues > 0
                     accented: livePanel.showingPlaying && livePanel.playing.status === "playing" && livePanel.playing.showId === showId
                     property string pressedShow: ""
                     onPressed: pressedShow = showId
+                    onCanceled: pressedShow = ""
                     onClicked: if (pressedShow && pressedShow === showId) livePanel.send("show", {showId: pressedShow})
                 }
+            }
+            Label {
+                anchors.centerIn: parent
+                visible: !showGrid.count
+                text: livePanel.catalog.reachable ? "No shows on this Maestro" : "Waiting for Maestro"
+                font: Style.fontH2
+                color: Style.font02Color
             }
         }
         Item {

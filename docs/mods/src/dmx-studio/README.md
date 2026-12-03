@@ -44,7 +44,7 @@ Keep existing comment text, for example `4A [licht:warmup]` when **warmup** is m
 
 ### Named markers in the Engine library (level 2)
 
-1. Choose one Maestro show per recording in Lexicon's **Comment** field. A compact UUID works directly. For a readable alias, assign `core-live` to Flourish Core Live once in the **Tags** tab and use `[licht:core-live]` in any number of tracks.
+1. Choose one Maestro show per recording in Lexicon's **Comment** field. A compact UUID works directly. For a readable alias, assign `warmup` to a show on your controller once in the **Tags** tab and use `[licht:warmup]` in any number of tracks.
 2. In Lexicon, append one code to each hot cue or saved loop that should change the lighting. For example, name the build `Build [L:F02]` and the drop `Drop [L:P01]`. On Maestro these refer to `F02 - Flow Deep` and `P01 - Peak White`. Codes have one uppercase letter and two digits and must be the first word of a unique Maestro cue name within the chosen show. All cues in the show must hold (duration −1).
 3. Sync the comments, cue names, positions and saved loops to the **Engine DJ** drive, then reload the track. Use the marker-aware EngineX gateway on the player with the drive and the matching Maestro helper on the sending player. Enable OSC and MCP feedback so Deck Follow can resolve the exported cue codes.
 4. The first cue in the show is the opening look up to the first marker. Playback and jumps select the latest marker at or before the audible deck's track position. A saved loop contributes its start time. A loop inside one lighting cue keeps that look. If a valid code has no unique destination, the **Show** tab reports it and holds the last look.
@@ -223,7 +223,7 @@ for audio input and fixture patching.
 
 1. In **Show**, turn off **Send shows to Maestro**. In **Tags → Show on Maestro**, select a saved show with finite cue durations. In **Tracks without a light tag**, press **Set** beside **Use selected show as default**. Check **Default show**, then turn sending back on.
 2. Play an identifiable track with an empty light tag on the audible deck for at least one second. With MCP enabled, the mod checks which show is selected and playing. Maestro advances the fallback's cues according to their durations. Consecutive untagged tracks can continue the same show.
-3. In the Flourish setup, choose **Flourish Core Live · Auto** for this role. It starts with **I01 - Invite Warm** (12 seconds), then **G01 - Gather**. The original **01 - FLOURISH CORE LIVE** opens on **U00 - Safe Base**, which waits indefinitely for a cue command. Keep that version for manual selection and level 2 markers.
+3. For an automatic fallback, choose a show on your controller whose cues advance on a timer. A cue with an indefinite hold waits for a manual or track cue command.
 
 If an expected track show gives way to the default, check **Decks → Light tag** for the file actually loaded and repeat the Engine DJ export if its comment is missing. If the correct default is playing but stays on the opening cue, check its duration and **Show type**. Use **Clear default show** to disable the fallback. Private packages can supply an initial choice with `--fallback-show UUID`.
 
@@ -302,11 +302,11 @@ suppresses its deck once the mixer is initialized. This is an estimate from
 controls. The controller's physical audio input remains the mixed programme.
 
 
-### Flourish wiring with the Launch Control XL 3
+### Example wiring with the Launch Control XL 3
 
 | Source | H4MIDI route | Destination |
 | --- | --- | --- |
 | Xone:96 MIDI OUT | DIN IN 1 → DIN OUT 1 | USB-MIDI interface **MIDI IN** plug → USB-A on the left SC6000 |
 | Launch Control XL 3 MIDI OUT | DIN IN 2 → USB-C Virtual Out 1 | H4MIDI USB-C device port → Maestro USB-A host, using a data cable |
 
-Power the Launch Control separately through its USB-C port when using DIN. Maestro uses its own USB-C power input. For setup with a laptop, connect the H4MIDI USB-C to the computer to edit its routing in HxMIDI Tools. Connect the Launch Control directly to the computer to edit its custom mode in Components. For a set, reconnect the H4MIDI USB-C to Maestro and select **Flourish Live** on the controller. The Xone route selects the audible deck. The Launch Control route sends manual lighting controls to Maestro. A blinking DIN IN 2 LED confirms reception at the router. To check the full route, move a mapped brightness fader and read the value on Maestro.
+Power the Launch Control separately through its USB-C port when using DIN. Maestro uses its own USB-C power input. For setup with a laptop, connect the H4MIDI USB-C to the computer to edit its routing in HxMIDI Tools. Connect the Launch Control directly to the computer to edit its custom mode in Components. For a set, reconnect the H4MIDI USB-C to Maestro and select your mapped custom mode on the controller. The Xone route selects the audible deck. The Launch Control route sends manual lighting controls to Maestro. A blinking DIN IN 2 LED confirms reception at the router. To check the full route, move a mapped brightness fader and read the value on Maestro.

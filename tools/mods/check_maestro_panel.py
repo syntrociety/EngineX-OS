@@ -120,6 +120,72 @@ class FakeMaestro(BaseHTTPRequestHandler):
     def log_message(self, *unused):
         pass
 
+def check_stalled_status(tmp):
+    """Both panel entry points stay usable when a helper status read stalls."""
+    class SlowStatus(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.server.reads += 1
+            self.reply(stall=self.server.reads == 1)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.server.commands += 1
+            self.reply()
+
+        def reply(self, stall=False):
+            body = b'{"running":false}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if stall:
+                self.server.release.wait(8)
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass  # The expired request has been cancelled by Qt.
+
+        def log_message(self, *args):
+            pass
+
+    live = tmp / "PollTestLive.qml"
+    live.write_text('import QtQuick 2.12\nPanel { liveOnly: true }\n')
+    rcc = qrc_pack.from_directory(STANDINS / "qrc")
+    assert QResource.registerResourceData(rcc)
+    for page in [live, tmp / "LegacyPanel.qml"]:
+        with ThreadingHTTPServer(("127.0.0.1", 17841), SlowStatus) as server:
+            server.reads = server.commands = 0
+            server.release = threading.Event()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            view = QQuickView()
+            view.engine().addImportPath(str(STANDINS / "imports"))
+            try:
+                view.setSource(QUrl.fromLocalFile(str(page)))
+                assert view.status() == QQuickView.Ready, view.errors()
+                view.show()
+                root = view.rootObject()
+                QTest.qWait(1700)
+                assert server.reads == 1, (page.name, "overlapping status requests", server.reads)
+                command = QQmlExpression(QQmlEngine.contextForObject(root), root,
+                                         'request({action:"maestroStop"})')
+                command.evaluate()
+                assert not command.hasError(), command.error().toString()
+                until = time.monotonic() + 1.5
+                while server.commands == 0 and time.monotonic() < until:
+                    QTest.qWait(50)
+                assert server.commands == 1, "operator command blocked by pending read"
+                deadline = time.monotonic() + 6
+                while server.reads < 2 and time.monotonic() < deadline:
+                    QTest.qWait(50)
+                assert server.reads >= 2, "polling did not recover from a stalled read"
+            finally:
+                server.release.set()
+                sip.delete(view)
+                server.shutdown()
+    assert QResource.unregisterResourceData(rcc)
+
+
 def check_panel(tmp):
     app = QGuiApplication(sys.argv)
     with tarfile.open("maestro-dmx-studio.tar.gz") as archive:
@@ -156,6 +222,7 @@ QtObject {
         return {translator: {value: (Number(match[1]) - 1) / 2}}
     }
 }""")
+    check_stalled_status(tmp)
     clock = ThreadingHTTPServer(("127.0.0.1", 0), Clock)
     threading.Thread(target=clock.serve_forever, daemon=True).start()
     fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeMaestro)

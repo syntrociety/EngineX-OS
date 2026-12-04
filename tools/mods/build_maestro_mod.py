@@ -110,11 +110,15 @@ def maestro_files(version, helpers, plans=(), homepage="https://github.com/syntr
     return files
 
 
-def add_r2_shortcut(files, packs_path):
-    """Build the private JP13/JC11 r2 overlay from the exact English skin the player already runs."""
+SC6000_R2_PACK_SHA256 = "44f5c429d6020cf3e07294ecfa7955d2750ebd7a2628b1b347b10112b9c08c6d"
+SC6000_5401_PACK_SHA256 = "decd0fbde12dc8d97a26de5bafeaf2e931175afce62f49e9037473ffb831a7ef"
+
+
+def add_shortcut(files, packs_path, expected_digest):
+    """Build the private shortcut overlay from the exact English skin the player already runs."""
     digest = hashlib.sha256(packs_path.read_bytes()).hexdigest()
-    if digest != "44f5c429d6020cf3e07294ecfa7955d2750ebd7a2628b1b347b10112b9c08c6d":
-        raise ValueError("Expected the verified SC6000/PRIME 4 5.3.0.5-r2 ui-packs.tar.xz")
+    if digest != expected_digest:
+        raise ValueError("UI pack does not match the firmware selected on the command line")
     from build_packs import MAESTRO_CONTROL_CENTER
     manifest = json.loads(files["mod.json"])
     mod_id = manifest["id"]
@@ -149,7 +153,7 @@ def add_r2_shortcut(files, packs_path):
             text = pack.extractfile("packs/en/" + base + rel).read().decode()
             for before, after in changes:
                 if text.count(before) != 1:
-                    raise ValueError("Unexpected r2 UI layout in " + rel)
+                    raise ValueError("Unexpected firmware UI layout in " + rel)
                 text = text.replace(before, after)
             filename = Path(rel).name
             files[filename] = text.encode()
@@ -185,6 +189,7 @@ def main():
                          "tab for this id (a deck build; never publish it)")
     packs = ap.add_mutually_exclusive_group()
     packs.add_argument("--sc6000-r2-packs", type=Path, help="Private JP13 toolbar build from its r2 UI pack")
+    packs.add_argument("--sc6000-5401-packs", type=Path, help="Private JP13 toolbar build from the 5.4.0.1 UI pack")
     packs.add_argument("--prime4-r2-packs", type=Path, help="Private JC11 toolbar build with internal mixer readout")
     ap.add_argument("--shared-id", action="store_true",
                     help="build under the id dmx-studio, for decks whose UI pack only knows that id")
@@ -200,10 +205,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         helpers = build_helpers(Path(tmp), args.version, args.autostart, args.fallback_show)
     files = maestro_files(args.version, helpers, plans, args.homepage, args.shared_id, args.engine_qrc)
-    r2_packs = args.sc6000_r2_packs or args.prime4_r2_packs
-    if r2_packs:
+    skin_pack = args.sc6000_5401_packs or args.sc6000_r2_packs or args.prime4_r2_packs
+    if skin_pack:
         sys.path.insert(0, str(b.ROOT / "tools/ui-mod"))
-        add_r2_shortcut(files, r2_packs)
+        expected = SC6000_5401_PACK_SHA256 if args.sc6000_5401_packs else SC6000_R2_PACK_SHA256
+        add_shortcut(files, skin_pack, expected)
     if args.prime4_r2_packs:
         add_prime4_readout(files)
     blob = b.archive(files)

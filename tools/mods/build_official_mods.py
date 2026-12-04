@@ -136,7 +136,7 @@ def go_sources(mid):
 EXTRA_QML = {
     # Panel.qml loads MaestroNative.qml (Engine's own Settings parts) or, without them, LegacyPanel.qml.
     "dmx-studio": {name: f"EngineXMods/dmx-studio/{name}" for name in (
-        "LegacyPanel.qml", "MaestroPane.qml", "HostAppearance.qml",
+        "LegacyPanel.qml", "MaestroPane.qml", "HostAppearance.qml", "StatusPoll.qml",
         "MaestroNative.qml", "MaestroModel.qml", "NativeShow.qml", "NativeDecks.qml", "NativeTags.qml",
         "NativeBrightness.qml", "NativeSettings.qml", "LivePanel.qml", "LiveShortcut.qml", "LiveButton.qml",
         "NativeHint.qml", "NativeChoice.qml", "NativeTextEntry.qml", "NativeLevelEntry.qml", "NativeStripEntry.qml",

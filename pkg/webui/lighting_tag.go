@@ -108,21 +108,25 @@ func libraryLightCues(ctx context.Context, db *sql.DB, trackID int64) ([]lightin
 	if err != nil {
 		return nil, err
 	}
-	cues, loops, err := enginedb.ParseDisplayCuesAndLoops(track, pads, saved)
+	deck, err := enginedb.ParseDeckCuesAndLoops(track, pads, saved, 0)
 	if err != nil {
 		return nil, err
 	}
 	var markers []lighting.Marker
-	add := func(label string, ms float64) {
+	add := func(label string, samples float64) {
 		if code := lighting.CodeFromLabel(label); code != "" {
-			markers = append(markers, lighting.Marker{AtMS: int(math.Round(ms)), Code: code})
+			markers = append(markers, lighting.Marker{AtMS: int(math.Round(samples * 1000 / deck.SampleRate)), Code: code})
 		}
 	}
-	for _, cue := range cues {
-		add(cue.N, cue.MS)
+	for _, cue := range deck.HotCues {
+		if cue != nil {
+			add(cue.Name, cue.Samples)
+		}
 	}
-	for _, loop := range loops {
-		add(loop.N, loop.StartMS)
+	for _, loop := range deck.Loops {
+		if loop != nil {
+			add(loop.Name, loop.StartSamples)
+		}
 	}
 	return markers, nil
 }

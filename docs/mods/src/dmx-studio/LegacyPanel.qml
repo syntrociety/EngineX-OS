@@ -51,12 +51,22 @@ Rectangle {
         }
         return "Beat: manual " + (c.bpm || 120) + " BPM" + (c.phrase ? " · phrase " + c.phrase : "")
     }
+    StatusPoll {
+        id: statusPoll
+        onTimedOut: {
+            root.helperOnline = false
+            root.message = "DMX Studio is unavailable."
+        }
+    }
+
     function request(body) {
-        var xhr = new XMLHttpRequest()
+        var xhr = body ? new XMLHttpRequest() : statusPoll.begin()
+        if (!xhr) return
         xhr.open(body ? "POST" : "GET", "http://127.0.0.1:17834/" + (body ? "action" : "status"))
         if (body) xhr.setRequestHeader("Content-Type", "application/json")
         xhr.onreadystatechange = function() {
             if (xhr.readyState !== XMLHttpRequest.DONE) return
+            if (!body && !statusPoll.finish(xhr)) return
             var value = null
             try { value = JSON.parse(xhr.responseText) } catch (error) { }
             if (xhr.status !== 200 || !value) {

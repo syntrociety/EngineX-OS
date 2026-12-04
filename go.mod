@@ -3,6 +3,7 @@ module github.com/Cd1s/EngineX-OS
 go 1.26.0
 
 require (
+	github.com/1Password/srp v0.2.0
 	github.com/devgianlu/go-librespot v0.10.5
 	github.com/ebitengine/purego v0.11.3
 	github.com/google/uuid v1.6.0

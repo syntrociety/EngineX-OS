@@ -68,10 +68,26 @@ write_state() {
     [ "$1" = deferred ] || rm -f "$RUN/sd-highspeed.deferred"
 }
 
+if [ "$mode" = boot ] && [ -f "$RUN/sd-highspeed.state" ] && [ -f "$RUN/sd-highspeed.boot-done" ]; then
+    cur_state=
+    { IFS= read -r cur_state < "$RUN/sd-highspeed.state" || [ -n "$cur_state" ]; } 2>/dev/null || cur_state=
+    if [ "$cur_state" = skip ]; then
+        exit 0
+    elif [ "$want" = 0 ] && [ "$cur_state" = off ]; then
+        exit 0
+    elif [ "$want" = 1 ] && [ "$cur_state" = active ]; then
+        exit 0
+    fi
+fi
+
 if [ -r "$COMPAT" ]; then
     compat_str=$(tr '\000' ' ' < "$COMPAT" 2>/dev/null || true)
     case $compat_str in
         *jp24*|*JP24*|*rmz2*|*RMZ2*|*rk3588*|*RK3588*)
+            if [ "$mode" = boot ]; then
+                : > "$RUN/sd-highspeed.boot-done"
+                write_state skip
+            fi
             log "skip: non-RK3288 board"
             exit 0 ;;
     esac
@@ -128,7 +144,7 @@ for _pass in 1 2; do
 done
 
 if [ -z "$sd_host" ]; then
-    [ "$want" = 1 ] || write_state off
+    # Wait for late mmc_host/mmcblk udev or Stage-2 boot retry; never mark settled while absent.
     exit 0
 fi
 
@@ -150,6 +166,7 @@ orig_fmt=$(printf '0x%08x' "$orig_val")
 
 # Never write caps when Off and 0x4 is already clear.
 if [ "$want" = 0 ] && [ "$has_hs" -eq 0 ]; then
+    [ "$mode" != boot ] || : > "$RUN/sd-highspeed.boot-done"
     write_state off
     exit 0
 fi
@@ -208,7 +225,16 @@ find_sd_card() {
 }
 
 if ! find_sd_card; then
-    [ "$want" = 1 ] && write_state active || write_state off
+    if [ "$want" = 1 ]; then
+        if [ "$mode" = boot ]; then
+            write_state armed
+        else
+            write_state active
+        fi
+    else
+        [ "$mode" != boot ] || : > "$RUN/sd-highspeed.boot-done"
+        write_state off
+    fi
     log "$sd_name: caps=$target_caps (no card)"
     exit 0
 fi
@@ -222,10 +248,12 @@ ios_is_hs() {
 }
 
 if [ "$want" = 1 ] && ios_is_hs; then
+    [ "$mode" != boot ] || : > "$RUN/sd-highspeed.boot-done"
     write_state active
     exit 0
 fi
 if [ "$want" = 0 ] && ! ios_is_hs; then
+    [ "$mode" != boot ] || : > "$RUN/sd-highspeed.boot-done"
     write_state off
     exit 0
 fi
@@ -235,8 +263,14 @@ if [ "$mode" = boot ] && [ "$want" = 1 ] && [ "$has_hs" -ne 0 ] && [ -f "$RUN/sd
     exit 0
 fi
 
-# Playing guard when toggling live: apply caps bit only, leave the running card alone.
+# Playing guard when toggling live or retrying via udev after UI is ready: apply caps bit only.
+check_playing=0
 if [ "$mode" = apply ]; then
+    check_playing=1
+elif [ -f "$UI/boot-stage" ] && grep -qx ui-ready "$UI/boot-stage" 2>/dev/null; then
+    check_playing=1
+fi
+if [ "$check_playing" = 1 ]; then
     playing=0
     if [ "${ENGINEX_DECK_PLAYING:-0}" = 1 ]; then
         playing=1

@@ -14,6 +14,8 @@ TimeoutStopSec=30
 CPUAffinity=3
 CPUWeight=10
 IOWeight=10
+Nice=19
+IOSchedulingClass=idle
 Slice=enginex-background.slice
 # The worker reads edisksd mounts in the host namespace. Do not add PrivateMounts,
 # ProtectSystem or other options that implicitly create a mount namespace.

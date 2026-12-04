@@ -155,7 +155,8 @@ func (m *TunnelManager) InstallPath() string {
 
 func isExecutableFile(p string) bool {
 	st, err := os.Stat(p)
-	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0
+	// An empty file is what a power cut right after a download can leave under the final name.
+	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 && st.Size() > 0
 }
 
 func (m *TunnelManager) findBinary() (string, bool) {
@@ -220,6 +221,9 @@ func (m *TunnelManager) installBinary(ctx context.Context) (string, error) {
 		return "", err
 	}
 	_, copyErr := io.Copy(f, io.LimitReader(resp.Body, 128<<20))
+	if copyErr == nil {
+		copyErr = f.Sync() // the content is on the drive before the rename gives it its name
+	}
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmp)
@@ -252,7 +256,21 @@ func validTunnelToken(tok string) error {
 
 // Configure updates the tunnel state, starting or stopping cloudflared as needed.
 func (m *TunnelManager) Configure(enabled bool, token *string) error {
+	return m.ConfigureContext(context.Background(), &enabled, token)
+}
+
+// ConfigureContext updates the tunnel state like Configure, aborting without
+// mutating state if ctx is already cancelled once the manager lock is acquired.
+func (m *TunnelManager) ConfigureContext(ctx context.Context, enabled *bool, token *string) error {
 	m.mu.Lock()
+	if ctx != nil && ctx.Err() != nil {
+		m.mu.Unlock()
+		return ctx.Err()
+	}
+	nextEnabled := m.enabled
+	if enabled != nil {
+		nextEnabled = *enabled
+	}
 	nextTok := m.token
 	if token != nil {
 		nextTok = strings.TrimSpace(*token)
@@ -267,12 +285,12 @@ func (m *TunnelManager) Configure(enabled bool, token *string) error {
 	}
 	m.gen++
 	myGen := m.gen
-	m.enabled = enabled
+	m.enabled = nextEnabled
 	m.token = nextTok
 	m.publicURL = ""
 	m.lastErr = ""
 
-	if !enabled {
+	if !nextEnabled {
 		m.status = "stopped"
 		err := m.saveConfigLocked()
 		m.mu.Unlock()
@@ -428,17 +446,15 @@ func (m *TunnelManager) runLoop(ctx context.Context, myGen uint64, token string,
 		m.publicURL = ""
 		return
 	}
-	if err == nil && m.status == "running" {
-		return
-	}
+	// The helper ended without being asked to, whatever its exit status: its address is dead.
 	m.status = "error"
 	m.publicURL = ""
-	if lastLine != "" {
+	if err == nil {
+		m.lastErr = "cloudflared exited unexpectedly" // after a clean exit its last line is no error text (often its own address)
+	} else if lastLine != "" {
 		m.lastErr = lastLine
-	} else if err != nil {
-		m.lastErr = err.Error()
 	} else {
-		m.lastErr = "cloudflared exited unexpectedly"
+		m.lastErr = err.Error()
 	}
 }
 
@@ -558,13 +574,28 @@ func (s *Server) tunnelPost(w http.ResponseWriter, r *http.Request) {
 	if !input(w, r, &req) {
 		return
 	}
-	enabled := mgr.Status(s.cfg.AccessToken).Enabled
-	if req.Enabled != nil {
-		enabled = *req.Enabled
+	clientID, writeSeq, hasWriteSeq := parseClientWriteSeq(r)
+	s.tunnelWriteMu.Lock()
+	defer s.tunnelWriteMu.Unlock()
+	if r.Context().Err() != nil {
+		return
 	}
-	if err := mgr.Configure(enabled, req.Token); err != nil {
+	if hasWriteSeq && s.tunnelWriteSeq.stale(clientID, writeSeq) {
+		fail(w, http.StatusConflict, errors.New("stale write sequence"))
+		return
+	}
+	endMut := s.beginUIMutation()
+	err := mgr.ConfigureContext(r.Context(), req.Enabled, req.Token)
+	endMut(err == nil)
+	if err != nil {
+		if r.Context().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
 		fail(w, http.StatusBadRequest, err)
 		return
+	}
+	if hasWriteSeq {
+		s.tunnelWriteSeq.record(clientID, writeSeq)
 	}
 	respond(w, mgr.Status(s.cfg.AccessToken))
 }

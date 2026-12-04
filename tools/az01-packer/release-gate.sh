@@ -6,7 +6,9 @@
 # On the real unpacked rootfs.ext2 of both images (unshare -m -n -p + chroot; armhf runs
 # natively on an ARM host with 32-bit EL0, elsewhere through qemu-arm binfmt):
 #  1. static audit of the new rootfs: unit dependencies, Exec* commands, tool
-#     paths, shared libraries of every shipped ELF (rootfs_audit.py, ld.so --list);
+#     paths, shared libraries of every shipped ELF (rootfs_audit.py, ld.so --list, and
+#     each program's own interpreter), the Shoutcast encoder front end, and the copies of
+#     it in the second-generation images of the same build on their stock rootfs;
 #  2. the previous release boots (prepare, stream-sync, Engine) with a populated
 #     internal Engine library (/media/az01-internal), finds the new release on a
 #     local TLS GitHub mock and runs the deck's online update:
@@ -43,6 +45,7 @@ export LC_ALL=C
 SELF=$(realpath "$0")
 REPO=$(cd "$(dirname "$SELF")/../.." && pwd)
 . "$REPO/rootfs-overlay/usr/libexec/enginex-migration"
+. "$REPO/tools/az01-packer/elf-loader-audit.sh"
 PATH_DECK=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 pass() { echo "PASS $*" | tee -a "$W/results.txt"; }
@@ -54,6 +57,39 @@ check() { # <name> <command...>: PASS when the command succeeds
 }
 json() { # <file> <python expression over j>: e.g. j["currentVersion"] == "5.3.0.1"
     python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' "$1" "$2"
+}
+check_single_resident_suite() {
+    python3 -I - "$1/proc" "${QEMU_INTERP:-}" <<'PY'
+import glob, os, sys
+proc, qemu = sys.argv[1], sys.argv[2]
+ss, extra = 0, []
+for p in glob.glob(os.path.join(proc, '[0-9]*/cmdline')):
+    try:
+        args = [a for a in open(p, 'rb').read().split(b'\0') if a]
+    except OSError:
+        continue
+    vals = [a.decode('utf-8', 'replace') for a in args]
+    if qemu and vals and vals[0] == qemu:
+        vals = vals[1:]
+    head = [os.path.basename(v) for v in vals[:2]]
+    if 'stream-sync' in head:
+        ss += 1
+    for leg in ('rb-bridge', 'enginex-deemixd'):
+        if leg in head:
+            extra.append(f'{p}:{vals[:3]}')
+sys.exit(0 if ss == 1 and not extra else 1)
+PY
+}
+prolink_udp_ports() {
+    awk 'NR > 1 { n = split($2, a, ":"); p = toupper(a[n]); if (p == "C350" || p == "C351" || p == "C352") print p }' \
+        "$1/proc/net/udp" "$1/proc/net/udp6" 2>/dev/null | sort -u | tr '\n' ' '
+}
+prolink_udp_50000_50002() {
+    local p; p=$(prolink_udp_ports "$1")
+    grep -qw C350 <<< "$p" && grep -qw C352 <<< "$p"
+}
+prolink_udp_closed_and_clean() {
+    [ -z "$(prolink_udp_ports "$1")" ] && [ ! -e "$1/tmp/enginex-prolink.json" ]
 }
 wait_for() { # <seconds> <command...>
     local end=$((SECONDS + $1)); shift
@@ -193,6 +229,9 @@ for c in /proc/[0-9]*/cmdline; do
     pid=\${c#/proc/}; pid=\${pid%/cmdline}
     cmd=\$(tr '\0' ' ' < "\$c" 2>/dev/null) || continue
     [ -z "$QEMU_INTERP" ] || case \$cmd in "$QEMU_INTERP "*) cmd=\${cmd#* }; cmd=\${cmd#* } ;; esac
+    # A handler this namespace cannot see (Docker Desktop registers "arm" in its VM, and binfmt_misc
+    # is not mounted in the container) leaves QEMU_INTERP empty but still adds the prefix.
+    case \$cmd in */qemu-arm\ *|*/qemu-arm-static\ *) cmd=\${cmd#* }; cmd=\${cmd#* } ;; esac
     [ "\$pid" = \$\$ ] || ! printf '%s\n' "\${cmd% }" | grep -Eq -- "\$3" || { kill "\$1" "\$pid" && rc=0; }
 done
 exit \$rc
@@ -268,10 +307,6 @@ SH
     # shellcheck disable=SC2046
     in_root $(unit_exec stream-sync.service) > "$W/$name-stream-sync.log" 2>&1 & pid[stream-sync]=$!
     if [ "$name" != old ]; then
-        # shellcheck disable=SC2046
-        in_root $(unit_exec $N_UNIT-deemixd.service) > "$W/$name-deemixd.log" 2>&1 & pid[deemixd]=$!
-        # shellcheck disable=SC2046
-        in_root $(unit_exec rb-bridge.service) > "$W/$name-rb-bridge.log" 2>&1 & pid[rb-bridge]=$!
         if [ "$name" = new ]; then
             # No udev here: edisksd quits after "Failed to get initial devices". Binding every
             # symbol of the preloaded hook at start is the check; the mount path itself is
@@ -386,6 +421,12 @@ SH
         JP07|JP08|JP13|JP14) check "new: player $PRODUCT has no recorder (#206 sites not applied)" grep -aqF 'SCPROBE recstream|none|0|' "$log" ;;
         *) check "new: recording active + streaming selection: loads, no record block/abort (#206)" grep -aqF 'SCPROBE recstream|1|1|1|0|0|' "$log" ;;
         esac
+        # Color FX on the channel knobs patches SweepFxControl's vtable slot 4 (install_cfx_scope): a base change that
+        # breaks its slot or prologue check is silent otherwise (the install logs one line and the UI row stays hidden).
+        case $PRODUCT in
+        JP07|JP08|JP13|JP14) check "new: player $PRODUCT has no Color FX channel knobs (no Sweep FX)" bash -c "! grep -aqF 'engine-ui-hook: Color FX channel knobs installed' '$log'" ;;
+        *) check "new: Color FX channel knobs installed on console $PRODUCT (SweepFxControl slot patch)" grep -aqF 'engine-ui-hook: Color FX channel knobs installed' "$log" ;;
+        esac
         note "new: render probe: $(grep -ao 'SCPROBE [a-z]*|.*|' "$log" | grep -v 'SCPROBE done' | tr '\n' ' ')"
         check "new: Engine build matched (Engine $BASE)" grep -aq "engine-ui-hook: Engine $BASE" "$log"
         check "new: $EXPECT_APPLIED Engine patches applied (TidalAPI gateway, Stems, getConfig...)" \
@@ -413,8 +454,15 @@ SH
         phone=$(python3 -I -c 'import json,sys,urllib.parse as u; p=u.urlsplit(json.load(open(sys.argv[1]))["target"]); print(p.path + "?" + p.query)' "$W/new-beatport-login.json" 2>/dev/null || :)
         check "new: Beatport phone login page" bash -c "curl -sf 'http://127.0.0.1:8080$phone' | grep -q 'Beatport'"
         check "new: UI pack carries the Beatport source" grep -rqs 'id: "beatport"' "$W/data/enginex/ui/packs/$LANG_PACK"
+        check "new: single 3-in-1 stream-sync daemon running (0 standalone rb-bridge/deemixd)" check_single_resident_suite "$R"
         curl -sf http://127.0.0.1:6595/healthz > "$W/new-deemixd.json" || :
-        check "new: deemixd /healthz" json "$W/new-deemixd.json" "j.get('ok') is True"
+        check "new: embedded deemixd /healthz" json "$W/new-deemixd.json" "j.get('ok') is True"
+        check "new: Pro DJ Link UDP 50000-50002 closed when prolink_share=0" test -z "$(prolink_udp_ports "$R")"
+        curl -sf -X POST "http://127.0.0.1:8080$N_API/prolink?share=1" > "$W/new-prolink-on.json" || :
+        check "new: embedded Pro DJ Link opens UDP 50000 and 50002 when prolink_share=1" wait_for 10 prolink_udp_50000_50002 "$R"
+        printf '{"devices":[{"number":4,"name":"Stale Gate"}]}\n' > "$R/tmp/enginex-prolink.json"
+        curl -sf -X POST "http://127.0.0.1:8080$N_API/prolink?share=0" > "$W/new-prolink-off.json" || :
+        check "new: embedded Pro DJ Link closes UDP 50000-50002 and cleans stale snapshot on prolink_share=0" wait_for 10 prolink_udp_closed_and_clean "$R"
         curl -sf -X POST -d '{"number":1,"name":"CDJ-3000","track_id":77,"bpm":128.0,"playing":true,"title":"Prolink Gate"}' http://127.0.0.1:8080$N_API/prolink > "$W/new-prolink.json" || :
         check "new: Pro DJ Link loopback API syncs CDJ-3000 to Deck 3 (#51)" json "$W/new-prolink.json" "j.get('enabled') is True and j.get('decks', {}).get('3', {}).get('title') == 'Prolink Gate'"
         curl -sf -X POST "http://127.0.0.1:8080$N_API/broadcast/metadata?artist=Denon&title=Prime" > "$W/new-broadcast.json" || :
@@ -461,8 +509,10 @@ SH
         curl -sf http://127.0.0.1:8080$N_API/ui > "$W/boot2-ui.json" || :
         check "boot2: GET $N_API/ui reports $NEWV and persisted upfaderEcho" \
             json "$W/boot2-ui.json" "j.get('version') == '$NEWV' and j.get('upfaderEcho') is True"
+        check "boot2: single 3-in-1 stream-sync daemon running (0 standalone rb-bridge/deemixd)" check_single_resident_suite "$R"
+        check "boot2: Pro DJ Link UDP 50000-50002 closed when prolink_share=0" test -z "$(prolink_udp_ports "$R")"
         curl -sf http://127.0.0.1:6595/healthz > "$W/boot2-deemixd.json" || :
-        check "boot2: deemixd /healthz" json "$W/boot2-deemixd.json" "j.get('ok') is True"
+        check "boot2: embedded deemixd /healthz" json "$W/boot2-deemixd.json" "j.get('ok') is True"
     fi
     if [ "$name" != old ]; then
         # This image must not be offered the release it was built for (a same-version
@@ -565,6 +615,7 @@ inner() {
     check "image: $N_ETC/version.txt is $NEWV" grep -qx "$NEWV" "$R$N_ETC/version.txt"
     check "image: $N_ETC/release-tag is $RELTAG" grep -qx "$RELTAG" "$R$N_ETC/release-tag"
     check "image: hfsplusx.ko at the LoadPin path, built for the image's kernel" sh "$REPO/tools/az01-packer/check-hfsplusx.sh" "$W/new-img/rootfs.ext2"
+    check "image: static armhf /usr/bin/apfs-fuse for read-only APFS sticks" bash -c "[ -x '$R/usr/bin/apfs-fuse' ] && readelf -h '$R/usr/bin/apfs-fuse' | grep -Eq 'Class:[[:space:]]+ELF32' && readelf -h '$R/usr/bin/apfs-fuse' | grep -q 'Machine:.*ARM' && ! readelf -l '$R/usr/bin/apfs-fuse' | grep -q INTERP"
     if [ "$N_ETC" = /etc/enginex ]; then # #234: what an older installer or gate reads, and the names it enables
         # Match unit names only: ls of several dirs prints their paths, and a /var/tmp/enginex-gate-* work dir matched.
         check "image: no unit under the old project name is enabled" bash -c "! find '$R/usr/lib/systemd/system/multi-user.target.wants' '$R/etc/systemd/system/multi-user.target.wants' '$R/usr/lib/systemd/system/enginex.target.wants' -mindepth 1 -maxdepth 1 -name '*$legacy_unit*' 2>/dev/null | grep -q ."
@@ -584,12 +635,18 @@ inner() {
     systemd-analyze verify --root="$R" --man=no $units > "$W/systemd-verify.txt" 2>&1 || :
     check "image: systemd-analyze verify of $(echo $units | wc -w) units is clean" test ! -s "$W/systemd-verify.txt"
     interp=$(readelf -l "$R/usr/sbin/az01-update" | sed -n 's/.*interpreter: \(.*\)]/\1/p')
+    local rc
     while IFS= read -r f; do
-        readelf -h "$R$f" >/dev/null 2>&1 || continue
-        readelf -l "$R$f" 2>/dev/null | grep -q 'INTERP\|DYN' || continue
-        if chroot "$R" "$interp" --list "$f" > "$W/ldd.txt" 2>&1 && ! grep -q 'not found' "$W/ldd.txt"; then pass "image: libraries of $f"
-        else fail "image: libraries of $f"; cat "$W/ldd.txt"; fi
-    done < <(cd "$REPO/rootfs-overlay" && find . -type f | sed 's|^\.||'; echo /usr/sbin/fsck.hfsplus)
+        rc=0; elf_loader_audit "$R" "$interp" "$f" > "$W/ldd.txt" 2>&1 || rc=$?
+        case $rc in
+            0) pass "image: libraries of $f" ;;
+            1) fail "image: libraries of $f"; cat "$W/ldd.txt" ;;
+        esac
+    done < <(cd "$REPO/rootfs-overlay" && find . -type f | sed 's|^\.||'; echo /usr/sbin/fsck.hfsplus; echo /usr/local/lib/enginex/enginex-aacenc)
+    # The live stream's Shoutcast mode: build-release.sh adds the encoder front end; it must be there
+    # and open the AAC encoder of this image's own libavcodec (review of the SHOUTcast mode, finding 2).
+    check "image: enginex-aacenc opens the stock AAC encoder" chroot "$R" /usr/local/lib/enginex/enginex-aacenc --check
+    gen2_aacenc_audit
     check "image: engine script no longer forces 100 Mbps" bash -c "! grep -Eq 'az01-ethernet-speed[[:space:]]+100([^0-9]|\$)' '$R/usr/Engine/Scripts/engine'"
     for f in "$R"/usr/Engine/Scripts/*.sh "$R/usr/Engine/Scripts/engine" "$R/usr/Engine/Scripts/runengine"; do
         check "image: sh -n ${f#"$R"}" chroot "$R" /bin/sh -n "${f#"$R"}"
@@ -644,11 +701,17 @@ COMPAT=inmusic,$(echo "$PRODUCT" | tr 'A-Z' 'a-z')
 # re-release (old and new image both <version>) is published as v<version>-rN.
 RELTAG=${GATE_RELEASE_TAG:-v$NEWV}
 export W REPO OLDV NEWV NEXTV RELTAG PREFIX PRODUCT COMPAT QEMU_INTERP NEW_IMG
+# Stock second-generation rootfs for the bundle encoder audit (gen2_aacenc_audit).
+ENGINEX_LAB=${ENGINEX_LAB:-$legacy_lab}
+export GATE_GEN2_ROOTFS=${GATE_GEN2_ROOTFS:-$ENGINEX_LAB/sclive4-rea61-followup/rootfs}
+export GATE_AZ04_ROOTFS=${GATE_AZ04_ROOTFS:-$ENGINEX_LAB/systemone-analysis/rootfs}
 export LANG_PACK=${GATE_LANG:-zh-Hans} ENGINE_START=${GATE_ENGINE_START:-300} ENGINE_SECONDS=${GATE_ENGINE_SECONDS:-90}
 export BOOT2_SECONDS=${GATE_BOOT2_SECONDS:-30}
 # #206: all-in-ones also get the 8 recording-with-streaming sites; players (no recorder) do not.
 # #207: and the Reverb decay site (players have no FX units).
-case $PRODUCT in JP07|JP08|JP13|JP14) applied=20 ;; *) applied=29 ;; esac
+# #336 S17: +2 InstantDouble remote TrackLength edits on all models.
+# #381: Mixstream Pro MainFxCollection (all 26 Beat FX) edit is strictly board-gated to NH08/NH08S/NH10.
+case $PRODUCT in JP07|JP08|JP13|JP14) applied=22 ;; NH08) applied=32 ;; *) applied=31 ;; esac
 export UPDATE_TIMEOUT=${GATE_UPDATE_TIMEOUT:-900} EXPECT_APPLIED=${GATE_EXPECT_APPLIED:-$applied} EXPECT_DSP=${GATE_EXPECT_DSP:-21}
 mkdir -p "$W/bin" "$W/tls" "$W/mock/assets"
 : > "$W/results.txt"
@@ -660,8 +723,9 @@ for side in old new; do
     check "$side image unpacks and verifies" json "$W/$side-unpack.json" "j.get('verified') is True"
 done
 export BASE=$(cut -d. -f1-3 <<< "$NEWV")  # the official Engine the image is built on, as the UI hook names it (5.3.0 for 5.3.0.1.1)
-# Tools the suite runs directly; the installer and shared Samba fixture are separate binaries.
-SUITE_CMDS=$(cd "$REPO" && grep -rhoE 'exec\.Command(Context)?\((ctx, )?"[^"]+"' --include='*.go' --exclude='*_test.go' --exclude-dir=enginex-installer --exclude-dir=testsmb cmd internal pkg | sed -E 's/.*"([^"]+)"$/\1/' | sort -u | tr '\n' ' ')
+# Tools the suite runs directly; the installer and shared Samba fixture are separate binaries, and *_darwin.go and
+# *_windows.go files are built only for another OS (a Mac renderer's vm_stat), never into the deck's Linux suite.
+SUITE_CMDS=$(cd "$REPO" && grep -rhoE 'exec\.Command(Context)?\((ctx, )?"[^"]+"' --include='*.go' --exclude='*_test.go' --exclude='*_darwin.go' --exclude='*_windows.go' --exclude-dir=enginex-installer --exclude-dir=testsmb cmd internal pkg | sed -E 's/.*"([^"]+)"$/\1/' | sort -u | tr '\n' ' ')
 export SUITE_CMDS
 
 # Host-side helpers: an armhf stems-probe, the Rekordbox fixture, and the internal Engine library.

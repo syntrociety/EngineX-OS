@@ -2,34 +2,21 @@ package enginedb
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"math"
 )
 
-// A row Engine has loaded keeps its grid, cues and loops at the next import (sync.go): they
-// may hold the deck's edits. They also hold the offset of the import that wrote them, and
-// Engine's own shift if it loaded the row while it carried the import mark: a stick imported
-// before #178 kept the raw rekordbox positions for good, an M4A the positions without its
-// priming (real decks, 2026-11-19). What is still the import's is moved to this import's
-// positions here; what the deck changed stays where it is.
+// A row the deck changed keeps its grid, cues and loops (ApplyPerformance), but they also hold the
+// offset of the import that wrote them: a stick imported before #178 kept the raw rekordbox
+// positions, an M4A the positions without its priming (real decks, 2026-11-19). realignKept moves
+// what is still the import's to this import's positions; what the deck changed stays. A row is the
+// import's while it holds what the bridge wrote (Track.Written, WrittenDigest): Engine's import
+// mark is not used, since Engine shifts a marked row again when it loads it (2292 samples, MP3).
 
-// A row is the import's as long as it holds what the import left in it; BridgeWritten has the
-// digest of that. Engine's import mark (thirdPartySourceId) said the same until Engine loaded
-// the row, but with it Engine shifts the row again (2292 samples for an MP3) whenever it loads
-// it with a decoder attached, so no row carries it any more. A row of before this record
-// still has the mark, or has lost it to Engine.
-
-// writtenDigest names the content of a row's grid, cues and loops, however it is compressed.
-func writtenDigest(beats, cues, loops []byte) []byte {
+func writtenDigestBytes(beatsRaw, cuesRaw, loops []byte) []byte {
 	h := sha256.New()
-	for _, blob := range [][]byte{beats, cues} {
-		raw, err := QUncompress(blob, 8<<20)
-		if err != nil {
-			raw = blob
-		}
+	for _, raw := range [][]byte{beatsRaw, cuesRaw} {
 		_ = binary.Write(h, big, uint64(len(raw)))
 		h.Write(raw)
 	}
@@ -37,128 +24,151 @@ func writtenDigest(beats, cues, loops []byte) []byte {
 	return h.Sum(nil)[:16]
 }
 
-// importKeeps reports whether track id's row holds something the import has to keep: Engine
-// or the deck has written it since an import did. What it keeps of the import's is moved to
-// perf's positions first.
-func importKeeps(ctx context.Context, q *stmtCache, id int64, perf Performance) (bool, error) {
-	var beats, cues, loops, written []byte
-	var mark sql.NullInt64
-	var imported, locked bool
-	// BridgeAnalysis is optional when the state database is capped. A completed
-	// BridgeState row still identifies an imported row whose deck edits must
-	// survive a rebuild; a fast row is intentionally excluded until its first
-	// full import supplies the source performance.
-	e := q.QueryRowContext(ctx, `SELECT p.beatData,p.quickCues,p.loops,p.thirdPartySourceId,COALESCE(t.isBeatGridLocked,0),
-		EXISTS(SELECT 1 FROM BridgeState WHERE trackId=p.trackId AND fingerprint NOT LIKE 'fast:%'),(SELECT digest FROM BridgeWritten WHERE trackId=p.trackId)
-		FROM PerformanceData p JOIN Track t ON t.id=p.trackId WHERE p.trackId=?`, id).Scan(&beats, &cues, &loops, &mark, &locked, &imported, &written)
-	if e != nil || !imported {
-		return false, e
+// writtenDigests decompresses beats and cues once and returns the normalized WrittenDigest and
+// the un-normalized RawWrittenDigest. When quickCues is already adjusted (or not an 8-slot cue
+// blob), both digests are identical and hashed once.
+func writtenDigests(beats, cues, loops []byte) (norm, raw []byte) {
+	beatsRaw, err := QUncompress(beats, 8<<20)
+	if err != nil {
+		beatsRaw = beats
 	}
-	if written != nil && bytes.Equal(written, writtenDigest(beats, cues, loops)) || written == nil && mark.Valid {
-		return false, nil
+	cuesRaw, err := QUncompress(cues, 8<<20)
+	if err != nil {
+		cuesRaw = cues
 	}
-	if b, c, l, changed := realignKept(beats, cues, loops, perf, locked); changed {
-		_, e = q.ExecContext(ctx, `UPDATE PerformanceData SET beatData=?,quickCues=?,loops=? WHERE trackId=?`, b, c, l, id)
+	raw = writtenDigestBytes(beatsRaw, cuesRaw, loops)
+	normCues := normalizeMainCueForWrittenDigest(cuesRaw)
+	if len(normCues) == len(cuesRaw) && (len(normCues) == 0 || &normCues[0] == &cuesRaw[0]) {
+		return raw, raw
 	}
-	return true, e
+	return writtenDigestBytes(beatsRaw, normCues, loops), raw
 }
 
-// recordWritten notes that track id's row is what the import leaves in it, or that it is not.
-func recordWritten(ctx context.Context, q *stmtCache, id int64, perf Performance) error {
-	var beats, cues, loops []byte
-	e := q.QueryRowContext(ctx, `SELECT beatData,quickCues,loops FROM PerformanceData WHERE trackId=?`, id).Scan(&beats, &cues, &loops)
-	if e != nil {
-		return e
+// RawWrittenDigest names the content of a row's grid, cues and loops without main-cue normalization.
+func RawWrittenDigest(beats, cues, loops []byte) []byte {
+	beatsRaw, err := QUncompress(beats, 8<<20)
+	if err != nil {
+		beatsRaw = beats
 	}
-	if digest := writtenDigest(beats, cues, loops); bytes.Equal(digest, writtenDigest(perf.Beats, perf.QuickCues, perf.Loops)) {
-		_, e = q.ExecContext(ctx, `INSERT OR REPLACE INTO BridgeWritten(trackId,digest) VALUES(?,?)`, id, digest)
-	} else {
-		_, e = q.ExecContext(ctx, `DELETE FROM BridgeWritten WHERE trackId=?`, id)
+	cuesRaw, err := QUncompress(cues, 8<<20)
+	if err != nil {
+		cuesRaw = cues
 	}
-	return e
+	return writtenDigestBytes(beatsRaw, cuesRaw, loops)
 }
 
-// carryLiveEdits is importKeeps for a build that replaces the live library (merge.go): what
-// Engine or the deck wrote to the live row of a track the build has imported again goes
-// into the build's row, moved to the build's positions like any row an import keeps.
-// Only the tracks Engine has written since the snapshot (temp.touched): the build was made
-// from the snapshot's row of every other track and has kept what that row held already.
-func carryLiveEdits(ctx context.Context, tx *sql.Tx) error {
-	if _, e := tx.ExecContext(ctx, bridgeWrittenSchema); e != nil {
-		return e
+// WrittenDigest names the content of a row's grid, cues and loops, however it is compressed.
+func WrittenDigest(beats, cues, loops []byte) []byte {
+	beatsRaw, err := QUncompress(beats, 8<<20)
+	if err != nil {
+		beatsRaw = beats
 	}
-	digest, n := `NULL`, 0 // the live library's state may be an earlier build's
-	if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM livebridge.sqlite_master WHERE name='BridgeWritten'`).Scan(&n); e != nil {
-		return e
+	cuesRaw, err := QUncompress(cues, 8<<20)
+	if err != nil {
+		cuesRaw = cues
 	}
-	if n > 0 {
-		digest = `(SELECT digest FROM livebridge.BridgeWritten WHERE trackId=m.trackId)`
+	return writtenDigestBytes(beatsRaw, normalizeMainCueForWrittenDigest(cuesRaw), loops)
+}
+
+func normalizeMainCueForWrittenDigest(raw []byte) []byte {
+	at, ok := cuePositions(raw)
+	if !ok || raw[at[8]+8] != 0 {
+		return raw
 	}
-	// A completed BridgeState row is enough here: temp.changed contains only rows
-	// the import owns. BridgeAnalysis may be absent when the state database hit
-	// its size cap, but fast rows must wait for their first full import.
-	rows, e := tx.QueryContext(ctx, `SELECT m.trackId,l.beatData,l.quickCues,l.loops,l.activeOnLoadLoops,l.thirdPartySourceId,`+digest+`,
-		m.beatData,m.quickCues,m.loops,m.activeOnLoadLoops,COALESCE(t.isBeatGridLocked,0)
-		FROM main.PerformanceData m JOIN live.PerformanceData l ON l.trackId=m.trackId JOIN live.Track t ON t.id=m.trackId
-		WHERE m.trackId IN (SELECT id FROM temp.touched) AND m.trackId IN (SELECT id FROM temp.changed)
-		AND EXISTS (SELECT 1 FROM livebridge.BridgeState s WHERE s.trackId=m.trackId AND s.fingerprint NOT LIKE 'fast:%')`)
-	if e != nil {
-		return e
+	out := append([]byte(nil), raw...)
+	clear(out[at[8] : at[8]+8])
+	clear(out[at[9]:])
+	return out
+}
+
+// UnadjustedLegacyMatches reports whether an unadjusted (adj==0) row whose main cue Engine rewrote
+// on load still matches a pre-normalization RawWrittenDigest stored by v1 or 9f2c0770 (either with
+// main=-1 for a track without a memory cue, its default main cue, stagedCues' memory cue position,
+// or any candidateMains supplied by write-back from the track's ANLZ memory cues).
+func UnadjustedLegacyMatches(beats, cues, loops, stagedCues, prevWritten []byte, candidateMains ...float64) bool {
+	if prevWritten == nil {
+		return false
 	}
-	type edit struct {
-		id                 int64
-		beats, cues, loops []byte
-		active             any
-		build              []byte
+	cuesRaw, err := QUncompress(cues, 8<<20)
+	if err != nil {
+		return false
 	}
-	var edits []edit
-	for rows.Next() {
-		var id int64
-		var lb, lc, ll, written, mb, mc, ml []byte
-		var la, ma any
-		var mark sql.NullInt64
-		var locked bool
-		if e = rows.Scan(&id, &lb, &lc, &ll, &la, &mark, &written, &mb, &mc, &ml, &ma, &locked); e != nil {
-			rows.Close()
-			return e
-		}
-		untouched := written == nil && mark.Valid || written != nil && bytes.Equal(written, writtenDigest(lb, lc, ll))
-		if untouched || lb == nil && lc == nil && ll == nil {
-			continue
-		}
-		b, c, l, _ := realignKept(lb, lc, ll, Performance{Beats: mb, QuickCues: mc, Loops: ml}, locked)
-		if lb == nil {
-			b = mb
-		}
-		if lc == nil {
-			c = mc
-		}
-		if ll == nil {
-			l, la = ml, ma
-		}
-		edits = append(edits, edit{id, b, c, l, la, writtenDigest(mb, mc, ml)})
+	at, ok := cuePositions(cuesRaw)
+	if !ok || cuesRaw[at[8]+8] != 0 {
+		return false
 	}
-	rows.Close()
-	if e = rows.Err(); e != nil {
-		return e
+	beatsRaw, err := QUncompress(beats, 8<<20)
+	if err != nil {
+		beatsRaw = beats
 	}
-	for _, x := range edits {
-		if _, e = tx.ExecContext(ctx, `UPDATE main.PerformanceData SET beatData=?,quickCues=?,loops=?,activeOnLoadLoops=?,thirdPartySourceId=NULL WHERE trackId=?`,
-			x.beats, x.cues, x.loops, x.active, x.id); e != nil {
-			return e
-		}
-		if !bytes.Equal(x.build, writtenDigest(x.beats, x.cues, x.loops)) {
-			if _, e = tx.ExecContext(ctx, `DELETE FROM bridge.BridgeWritten WHERE trackId=?`, x.id); e != nil {
-				return e
+	buf := append([]byte(nil), cuesRaw...)
+	tryMain := func(pos float64) bool {
+		big.PutUint64(buf[at[8]:], math.Float64bits(pos))
+		buf[at[8]+8] = 0
+		big.PutUint64(buf[at[9]:], math.Float64bits(pos))
+		return bytes.Equal(writtenDigestBytes(beatsRaw, buf, loops), prevWritten)
+	}
+	if tryMain(-1) {
+		return true
+	}
+	if def := math.Float64frombits(big.Uint64(cuesRaw[at[9]:])); def >= 0 && tryMain(def) {
+		return true
+	}
+	if refRaw, err := QUncompress(stagedCues, 64<<10); err == nil {
+		if rat, ok := cuePositions(refRaw); ok {
+			if main := math.Float64frombits(big.Uint64(refRaw[rat[8]:])); main >= 0 && tryMain(main) {
+				return true
 			}
 		}
 	}
-	return nil
+	for _, pos := range candidateMains {
+		if pos >= 0 && tryMain(pos) {
+			return true
+		}
+	}
+	return false
 }
 
-// realignKept returns the row's three blobs moved to perf's positions. The row's default
-// grid says how far off it is: it has to be perf's grid, every marker the same distance
-// away, or the row is left alone (rekordbox's grid has changed since, or it is not ours).
+func unadjustedLegacyMatches(beats, cues, loops, stagedCues, prevWritten []byte) bool {
+	return UnadjustedLegacyMatches(beats, cues, loops, stagedCues, prevWritten)
+}
+
+// MetadataDigest hashes the editable metadata fields write-back syncs (genre, comment, label)
+// so an unchanged on-demand track load can verify metadata parity without decrypting exports.
+func MetadataDigest(genre, comment, label string) []byte {
+	h := sha256.New()
+	for _, s := range []string{genre, comment, label} {
+		_ = binary.Write(h, big, uint32(len(s)))
+		h.Write([]byte(s))
+	}
+	return h.Sum(nil)[:16]
+}
+
+// SyncedDigest names what the deck can change in a row and cue write-back writes back: cues,
+// loops, activeOnLoadLoops (#321), genre, comment and label (#314). The grid and the analysis are
+// left out, so that an analysis does not set off a write-back.
+func SyncedDigest(_ []byte, cues, loops []byte, activeOnLoadLoops int64, genre, comment, label string) []byte {
+	h := sha256.New()
+	rawCues, err := QUncompress(cues, 8<<20)
+	if err != nil {
+		rawCues = cues
+	}
+	rawCues = normalizeMainCueForWrittenDigest(rawCues)
+	_ = binary.Write(h, big, uint64(len(rawCues)))
+	h.Write(rawCues)
+	_ = binary.Write(h, big, uint64(len(loops)))
+	h.Write(loops)
+	_ = binary.Write(h, big, activeOnLoadLoops)
+	for _, s := range []string{genre, comment, label} {
+		_ = binary.Write(h, big, uint32(len(s)))
+		h.Write([]byte(s))
+	}
+	return h.Sum(nil)[:16]
+}
+
+// realignKept returns the row's three blobs moved to perf's positions. The row's default grid
+// says how far off it is: perf's grid with every marker the same distance away, or the row is
+// left alone (rekordbox's grid has changed since, or it is not ours).
 func realignKept(beats, cues, loops []byte, perf Performance, locked bool) ([]byte, []byte, []byte, bool) {
 	rowRaw, e1 := QUncompress(beats, 8<<20)
 	newRaw, e2 := QUncompress(perf.Beats, 8<<20)
@@ -182,9 +192,8 @@ func realignKept(beats, cues, loops []byte, perf Performance, locked bool) ([]by
 	if !locked && bytes.Equal(rowDef, rowAdj) {
 		beats, changed = perf.Beats, true
 	}
-	// A position is still the import's when it is this import's of the same slot, the same
-	// distance away. Slot by slot: a cue the DJ named or added on the deck moves the bytes
-	// of every slot after it, and must not keep the import's other cues where they were.
+	// A position is the import's when it is this import's of the same slot, the same distance
+	// away; slot by slot, since a cue the DJ named or added moves the bytes of the slots after it.
 	move := func(row, now []byte, rowAt, nowAt []int, order binary.ByteOrder) bool {
 		moved := false
 		for i, off := range rowAt {

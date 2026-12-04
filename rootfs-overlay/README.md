@@ -49,15 +49,19 @@ player's base `/etc` still enables both from older images),
 `--prolink` (receives Pro DJ Link, writes no database), and hook repairs do not alter
 Engine's views or triggers, which Engine compares on attach.
 
-HFS+ must stay read-only. On the 6.6.119 RT kernel `hfsplus.ko` hits
+HFS+ was read-only before 5.3.0.5. On the 6.6.119 RT kernel `hfsplus.ko` hits
 `kernel BUG at mm/highmem.c:553` (`hfsplus_mkdir`) on the first write; with
 `panic_on_oops=1` the player reboots, and the interrupted write corrupted a
-catalog node on real media. Therefore `/etc/edisksd/main.conf` has no
-`[hfsplus] force` option, and dirty HFS+ volumes are never "cleaned" by
-editing the volume header. OverlayFS also refuses HFS+ as a lower layer
-(case-insensitive dentry ops), so the overlay's lower layer is empty: it hides
-any Engine Library already on the stick, and library changes live on the
-player, not on the stick.
+catalog node on real media. So `/etc/edisksd/main.conf` still has no
+`[hfsplus] force` option: the edisksd hook mounts HFS+ read-write only through
+each model's approved route (Gen-1 `hfsplusx.ko`, Gen-2 `lklfuse`, AZ04's
+stock `hfsplus`), and only after the player's `fsck.hfsplus -n -f` passes and
+the journal is empty. A volume whose only fault is a clear unmounted bit (a
+stick pulled while read-write) is then marked clean with the 8 header bytes
+`fsck.hfsplus -y` would write; any other dirty state stays read-only.
+OverlayFS refuses HFS+ as a lower layer (case-insensitive dentry ops), so a
+read-only stick's library changes live on the player (the view above) and are
+carried back onto the stick at its next writable mount.
 
 The scripts are POSIX `sh`: the stock rootfs has BusyBox ash, no bash and no
 `xz` (BusyBox `xzcat` unpacks `enginex-suite.xz`).

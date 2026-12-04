@@ -30,9 +30,9 @@ static int stock_position(const void *self) {
     return STOCK;
 }
 
-// PlanckGUI as far as the hook reads it: the vector of the decks' items at +0x244.
+// PlanckGUI as far as the hook reads it: the vector of the decks' items at +0x248.
 static struct {
-    unsigned char pad[0x244];
+    unsigned char pad[0x248];
     uintptr_t *begin, *end;
 } planck;
 static uintptr_t items[4];
@@ -49,7 +49,7 @@ static void reset(unsigned decks) {
     shadow_capture_waveform_item(&planck);
     build = NULL;
     for (size_t i = 0; i < sizeof engine_builds / sizeof *engine_builds; i++)
-        if (!strcmp(engine_builds[i].name, "5.3.0")) build = &engine_builds[i];
+        if (!strcmp(engine_builds[i].name, "5.4.0")) build = &engine_builds[i];
     assert(build && build->shadow_array_offset == offsetof(__typeof__(planck), begin));
 }
 
@@ -264,18 +264,18 @@ static void test_install_refuses_unverified_engines(void) {
         assert(!install_shadow_position_hooks((uintptr_t)image, 4096) && !shadow_feed);
     }
     for (size_t i = 0; i < sizeof engine_builds / sizeof *engine_builds; i++)
-        if (!strcmp(engine_builds[i].name, "5.3.0")) build = &engine_builds[i];
-    assert(build->shadow_position_fn == 0x4b9090 && build->shadow_capture_site == 0xa1746c);
+        if (!strcmp(engine_builds[i].name, "5.4.0")) build = &engine_builds[i];
+    assert(build->shadow_position_fn == 0x4f72dc && build->shadow_capture_site == 0xab3574);
     puts("an Engine without a verified site keeps its own function: PASS");
 }
 
-// The install on an image that holds Engine 5.3.0's bytes at the sites, on the first
+// The install on an image that holds Engine 5.4.0's bytes at the sites, on the first
 // Engine start after a boot (no /run/enginex yet), and the feed as stream-sync writes it:
 // through the file.
 static void test_install(void) {
     hf_reload();
     reset(2);
-    size_t size = 0x2c00000, page = 4096;
+    size_t size = 0x2e00000, page = 4096;
     unsigned char *image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(image != MAP_FAILED);
     unsigned char *site = image + build->shadow_capture_site;

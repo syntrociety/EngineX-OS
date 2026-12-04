@@ -3,6 +3,7 @@ package compat
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"strings"
@@ -38,16 +39,31 @@ func AudioHeader(path string) (AudioInfo, error) {
 		return AudioInfo{}, e
 	}
 	defer f.Close()
+	return AudioHeaderFile(f, path)
+}
+
+// AudioHeaderFile parses container headers from an already-open file handle.
+func AudioHeaderFile(f *os.File, nameHint string) (AudioInfo, error) {
 	st, e := f.Stat()
 	if e != nil {
 		return AudioInfo{}, e
 	}
-	baseOff, e := audioheader.SkipID3Seeker(f, st.Size())
+	if nameHint == "" {
+		nameHint = f.Name()
+	}
+	return AudioHeaderReader(f, st.Size(), nameHint)
+}
+
+// AudioHeaderReader parses container headers from r (of declared total size) using
+// bounded random reads.
+func AudioHeaderReader(r io.ReaderAt, size int64, nameHint string) (AudioInfo, error) {
+	sr := io.NewSectionReader(r, 0, size)
+	baseOff, e := audioheader.SkipID3Seeker(sr, size)
 	if e != nil {
 		return AudioInfo{}, e
 	}
-	if st.Size()-baseOff < 12 {
-		lower := strings.ToLower(path)
+	if size-baseOff < 12 {
+		lower := strings.ToLower(nameHint)
 		if strings.HasSuffix(lower, ".wav") || strings.HasSuffix(lower, ".wave") || strings.HasSuffix(lower, ".flac") || strings.HasSuffix(lower, ".aif") || strings.HasSuffix(lower, ".aiff") || strings.HasSuffix(lower, ".aifc") {
 			return AudioInfo{}, fmt.Errorf("invalid WAV/FLAC/AIFF magic")
 		}
@@ -57,29 +73,29 @@ func AudioHeader(path string) (AudioInfo, error) {
 		return AudioInfo{}, nil
 	}
 	var b [12]byte
-	if _, e = f.ReadAt(b[:], baseOff); e != nil {
+	if _, e = r.ReadAt(b[:], baseOff); e != nil {
 		return AudioInfo{}, e
 	}
 	switch {
 	case string(b[:4]) == "fLaC":
-		return flacHeader(f, baseOff, st.Size())
+		return flacHeader(r, baseOff, size, nameHint)
 	case (string(b[:4]) == "RIFF" || string(b[:4]) == "RF64") && string(b[8:12]) == "WAVE":
-		return wavHeader(f, baseOff, st.Size())
+		return wavHeader(r, baseOff, size)
 	case string(b[:4]) == "FORM" && (string(b[8:12]) == "AIFF" || string(b[8:12]) == "AIFC"):
-		return aiffHeader(f, baseOff, st.Size(), string(b[8:12]) == "AIFC")
+		return aiffHeader(r, baseOff, size, string(b[8:12]) == "AIFC")
 	default:
-		lower := strings.ToLower(path)
-		if IsMP4AudioPath(lower) && string(b[4:8]) == "ftyp" {
+		lower := strings.ToLower(nameHint)
+		if (IsMP4AudioPath(lower) || strings.HasSuffix(lower, ".aac")) && string(b[4:8]) == "ftyp" {
 			// Leave export timing available when the MP4 header is unreadable.
 			// The Link prefix reader still needs the error to request more bytes.
-			info, _ := mp4AudioHeader(f, baseOff, st.Size())
+			info, _ := mp4AudioHeader(r, baseOff, size)
 			return info, nil
 		}
 		if strings.HasSuffix(lower, ".wav") || strings.HasSuffix(lower, ".wave") || strings.HasSuffix(lower, ".flac") || strings.HasSuffix(lower, ".aif") || strings.HasSuffix(lower, ".aiff") || strings.HasSuffix(lower, ".aifc") {
 			return AudioInfo{}, fmt.Errorf("invalid WAV/FLAC/AIFF magic")
 		}
 		if strings.HasSuffix(lower, ".mp3") {
-			mp3, err := audioheader.ReadMP3(f, st.Size())
+			mp3, err := audioheader.ReadMP3(sr, size)
 			if err != nil {
 				return AudioInfo{}, err
 			}
@@ -114,7 +130,7 @@ func extended80(b []byte) float64 {
 	return math.Ldexp(float64(mant), exp-16383-63)
 }
 
-func aiffHeader(f *os.File, baseOff, size int64, aifc bool) (AudioInfo, error) {
+func aiffHeader(r io.ReaderAt, baseOff, size int64, aifc bool) (AudioInfo, error) {
 	a := AudioInfo{Format: "aiff"}
 	off := baseOff + 12
 	gotComm, gotSSND := false, false
@@ -122,7 +138,7 @@ func aiffHeader(f *os.File, baseOff, size int64, aifc bool) (AudioInfo, error) {
 	compressedCodec := false
 	for off+8 <= size {
 		var h [8]byte
-		if _, e := f.ReadAt(h[:], off); e != nil {
+		if _, e := r.ReadAt(h[:], off); e != nil {
 			return a, e
 		}
 		n := uint64(binary.BigEndian.Uint32(h[4:]))
@@ -136,7 +152,7 @@ func aiffHeader(f *os.File, baseOff, size int64, aifc bool) (AudioInfo, error) {
 				return a, fmt.Errorf("aiff: short COMM")
 			}
 			var b [22]byte
-			if _, e := f.ReadAt(b[:min(n, 22)], off+8); e != nil {
+			if _, e := r.ReadAt(b[:min(n, 22)], off+8); e != nil {
 				return a, e
 			}
 			if aifc {
@@ -160,7 +176,7 @@ func aiffHeader(f *os.File, baseOff, size int64, aifc bool) (AudioInfo, error) {
 				return a, fmt.Errorf("aiff: short SSND")
 			}
 			var b [8]byte
-			if _, e := f.ReadAt(b[:], off+8); e != nil {
+			if _, e := r.ReadAt(b[:], off+8); e != nil {
 				return a, e
 			}
 			skip := uint64(binary.BigEndian.Uint32(b[:4]))
@@ -193,7 +209,7 @@ func aiffHeader(f *os.File, baseOff, size int64, aifc bool) (AudioInfo, error) {
 	return a, nil
 }
 
-func wavHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
+func wavHeader(r io.ReaderAt, baseOff, size int64) (AudioInfo, error) {
 	a := AudioInfo{Format: "wav"}
 	var data uint64
 	var rfData uint64
@@ -202,7 +218,7 @@ func wavHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
 	var blockAlign uint64
 	for off+8 <= size {
 		var h [8]byte
-		if _, e := f.ReadAt(h[:], off); e != nil {
+		if _, e := r.ReadAt(h[:], off); e != nil {
 			return a, e
 		}
 		n := uint64(binary.LittleEndian.Uint32(h[4:]))
@@ -219,7 +235,7 @@ func wavHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
 				return a, fmt.Errorf("wav: short ds64")
 			}
 			var b [28]byte
-			if _, e := f.ReadAt(b[:], off+8); e != nil {
+			if _, e := r.ReadAt(b[:], off+8); e != nil {
 				return a, e
 			}
 			rfData = binary.LittleEndian.Uint64(b[8:])
@@ -228,7 +244,7 @@ func wavHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
 				return a, fmt.Errorf("wav: short fmt")
 			}
 			b := make([]byte, min(n, 64))
-			if _, e := f.ReadAt(b, off+8); e != nil {
+			if _, e := r.ReadAt(b, off+8); e != nil {
 				return a, e
 			}
 			tag := binary.LittleEndian.Uint16(b)
@@ -267,13 +283,13 @@ func wavHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
 	return a, nil
 }
 
-func flacHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
+func flacHeader(r io.ReaderAt, baseOff, size int64, nameHint string) (AudioInfo, error) {
 	a := AudioInfo{Format: "flac"}
 	off := baseOff + 4
 	found := false
 	for off+4 <= size {
 		var h [4]byte
-		if _, e := f.ReadAt(h[:], off); e != nil {
+		if _, e := r.ReadAt(h[:], off); e != nil {
 			return a, e
 		}
 		n := int64(h[1])<<16 | int64(h[2])<<8 | int64(h[3])
@@ -285,7 +301,7 @@ func flacHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
 				return a, fmt.Errorf("flac: invalid STREAMINFO")
 			}
 			var b [34]byte
-			if _, e := f.ReadAt(b[:], off+4); e != nil {
+			if _, e := r.ReadAt(b[:], off+4); e != nil {
 				return a, e
 			}
 			v := binary.BigEndian.Uint64(b[10:])
@@ -313,5 +329,5 @@ func flacHeader(f *os.File, baseOff, size int64) (AudioInfo, error) {
 			return a, nil
 		}
 	}
-	return a, fmt.Errorf("flac: truncated metadata %s", strings.TrimSpace(f.Name()))
+	return a, fmt.Errorf("flac: truncated metadata %s", strings.TrimSpace(nameHint))
 }

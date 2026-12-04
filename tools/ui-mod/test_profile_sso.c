@@ -1,4 +1,8 @@
 // Native armhf / AArch64 regression against the stock Engine ELF, never qemu.
+//   aarch64: gcc -O2 -Wall -Wextra tools/ui-mod/test_profile_sso.c -ldl -lpthread -lm -o /tmp/ps64 && /tmp/ps64 <5.4.0-az04 Engine>
+//   armhf:   arm-linux-gnueabihf-gcc ... -o /tmp/ps32 && /tmp/ps32 <5.4.0 Engine> <5.4.0-sclive4 Engine>
+// Slots (5.4.0): TidalProvider vtable slot 109 (hasProfileSSO), and the same slot of SoundCloudProvider
+// (its own true getter), found through the RTTI typeinfo names.
 #define ENGINE_UI_HOOK_TEST
 int hook_test_engine;
 #include "engine_ui_hook.c"
@@ -75,11 +79,11 @@ static void test_profile_sso(const char *filename, uintptr_t slot_rva, uintptr_t
 int main(int argc, char **argv) {
 #if defined(__aarch64__)
     assert(argc == 2);
-    test_profile_sso(argv[1], 0x2d52870, 0x713b80, 0x2d52d20);
+    test_profile_sso(argv[1], 0x2ebe858, 0x73e9e0, 0x2ebed40);
 #else
     assert(argc == 3);
-    test_profile_sso(argv[1], 0x2b68184, 0x573624, 0x2b683dc);
-    test_profile_sso(argv[2], 0x2be7944, 0x585a1c, 0x2be7b9c);
+    test_profile_sso(argv[1], 0x2cd5e40, 0x589b98, 0x2cd60b4);
+    test_profile_sso(argv[2], 0x2d579d8, 0x59585c, 0x2d57c4c);
 #endif
     return 0;
 }

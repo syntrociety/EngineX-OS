@@ -27,6 +27,11 @@ type Token struct {
 	Expiry       time.Time `json:"expiry,omitempty"`
 	ExpiresAt    int64     `json:"expires_at,omitempty"`
 	ClientID     string    `json:"client_id,omitempty"`
+	// LoginID stays with one login through its renewals and is never sent to
+	// Spotify: a renewed token keeps it, a new login starts without one. Spotify's
+	// token names no account, so this is how a login installed from elsewhere
+	// (deck share) is known again later.
+	LoginID string `json:"login_id,omitempty"`
 }
 type Spotify struct {
 	BaseURL, AccountsURL, ClientID, TokenPath string
@@ -171,6 +176,10 @@ func (s *Spotify) doTokenRequest(ctx context.Context, clientID string, prev Toke
 	}
 	if t.AccessToken == "" {
 		return Token{}, errors.New("spotify: token response missing access token")
+	}
+	t.LoginID = ""
+	if v.Get("grant_type") == "refresh_token" {
+		t.LoginID = prev.LoginID // the same login, renewed
 	}
 	if t.RefreshToken == "" {
 		t.RefreshToken = prev.RefreshToken

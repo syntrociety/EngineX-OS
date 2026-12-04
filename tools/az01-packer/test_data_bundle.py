@@ -14,7 +14,6 @@ import tempfile
 import unittest
 import zipfile
 from unittest import mock
-from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('build_data_bundle', HERE / 'build-data-bundle.py')
@@ -33,6 +32,12 @@ def fake_elf(machine, tag):
     return b'\x7fELF' + bytes(14) + machine.to_bytes(2, 'little') + tag
 
 
+
+def fake_engine_build_id(build_id, offset=0x1f0):
+    """An Engine head with the little-endian GNU BuildID note where the real 5.4.0 ELFs keep it."""
+    head = bytearray(b'\x7fELF' + b'\x00' * (offset - 4))
+    return bytes(head) + bytes.fromhex('040000001400000003000000474e5500' + build_id) + b'\x00' * 64
+
 class DataBundleTest(unittest.TestCase):
     def test_no_partial_iw_applet_over_stock(self):
         self.assertNotIn('iw', bdb.APPLETS)  # #309: stock iw supports more than power_save.
@@ -47,8 +52,12 @@ class DataBundleTest(unittest.TestCase):
             shim = shim_bin / name
             shim.write_text('#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$HOST_COMMAND_LOG"\nexit 0\n')
             shim.chmod(0o755)
+        # boot-activate.sh fails closed without a readable 5.4.0 Engine; hand every test a fake SC LIVE 4 one.
+        self.engine_540 = self.tmp / 'Engine-540'
+        self.engine_540.write_bytes(fake_engine_build_id('1e672e735deaef5f96f66a89bd0c22fc7942f47a'))
         self.env = {'PATH': f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-                    'HOST_COMMAND_LOG': str(self.host_commands)}
+                    'HOST_COMMAND_LOG': str(self.host_commands),
+                    'ENGINEX_ENGINE_BIN': str(self.engine_540)}
         self.suite = self.tmp / 'enginex-suite'
         self.suite_bytes = fake_elf(bdb.EM_ARM, b'suite')
         self.suite.write_bytes(self.suite_bytes)
@@ -298,6 +307,36 @@ class DataBundleTest(unittest.TestCase):
                            env=bad_env, capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('LKLFUSE', r.stderr)
+    def test_aacenc_is_packaged_for_every_gen2_model(self):
+        # The live stream's SHOUTcast mode runs bin/enginex-aacenc next to the suite (tools/aacenc).
+        enc = self.tmp / 'enginex-aacenc'
+        enc.write_bytes(fake_elf(bdb.EM_ARM, b'aacenc'))
+        for prefix in ('SCLIVE4', 'SCLIVE2', 'PRIME4PLUS', 'PRIMEGOPLUS', 'MIXSTREAMPROPLUS', 'MIXSTREAMPROGO'):
+            with self.subTest(prefix=prefix):
+                src = self.extract(self.build(f'out-aac-{prefix}', prefix=prefix))
+                self.assertEqual((src / 'bin/enginex-aacenc').read_bytes(), enc.read_bytes())
+                self.assertTrue((src / 'bin/enginex-aacenc').stat().st_mode & 0o100)
+                self.assertIn('bin/enginex-aacenc', (src / 'SHA256SUMS').read_text())
+        h64_dir = self.tmp / 'h64-aac'
+        h64_dir.mkdir()
+        suite64, hook64 = h64_dir / 'suite64', h64_dir / 'libengine-ui-hook.so'
+        suite64.write_bytes(fake_elf(bdb.EM_AARCH64, b'suite'))
+        hook64.write_bytes(fake_elf(bdb.EM_AARCH64, b'hook'))
+        (h64_dir / 'enginex-aacenc').write_bytes(fake_elf(bdb.EM_AARCH64, b'aac64'))
+        for prefix in ('PRIME4G2', 'SYSTEMONE'):
+            with self.subTest(prefix=prefix):
+                src = self.extract(self.build(f'out-aac-{prefix}', prefix=prefix, suite=suite64, hook=hook64))
+                self.assertEqual((src / 'bin/enginex-aacenc').read_bytes(), (h64_dir / 'enginex-aacenc').read_bytes())
+        # A 32-bit encoder in a 64-bit bundle (or the reverse) is refused.
+        with self.assertRaises(SystemExit):
+            self.build('out-aac-wrong', prefix='PRIME4G2', suite=suite64, hook=hook64, aacenc=enc)
+        with self.assertRaises(SystemExit):
+            self.build('out-aac-missing', prefix='SCLIVE4', aacenc=self.tmp / 'nonexistent')
+        release_sh = (bdb.Path(__file__).resolve().parent / 'build-release.sh').read_text()
+        self.assertIn('--aacenc "$WORK/hooks32/enginex-aacenc"', release_sh)
+        self.assertIn('--aacenc "$WORK/hooks64/enginex-aacenc"', release_sh)
+        self.assertIn('"$STAGE/usr/local/lib/enginex/enginex-aacenc"', release_sh)
+
     def test_no_edisksd_hook_option_leaves_the_mount_hook_out(self):
         edisksd = self.tmp / 'libedisksd-hook.so'  # would be found next to --hook
         edisksd.write_bytes(fake_elf(bdb.EM_ARM, b'edisksd'))
@@ -1060,18 +1099,34 @@ exec REAL "$@"
                      (legacy.PROJECT), (legacy.BOOT_CONVERTED), (legacy.TZ_NEWER)):
             self.assertFalse(os.path.lexists(run_dir / gone), gone)
         self.assertEqual(sorted(p.name for p in units.glob('enginex-*.service')),
-                         ['enginex-deemixd.service', 'enginex-rb-bridge.service', 'enginex-stream-sync.service'])
-        self.assertIn(f'ExecStart={dest}/bundle/bin/enginex-deemixd ', (units / 'enginex-deemixd.service').read_text())
-        self.assertNotIn('ExecStart=old', (units / 'enginex-stream-sync.service').read_text())
+                         ['enginex-data-grow.service', 'enginex-power-profile.service',
+                          'enginex-stream-sync.service'])
+        ss_text = (units / 'enginex-stream-sync.service').read_text()
+        self.assertIn('Environment=GOMEMLIMIT=48MiB', ss_text)
+        self.assertIn('Environment=GOGC=50', ss_text)
+        self.assertNotIn('enginex-deemixd.service', ss_text)
+        self.assertNotIn('ExecStart=old', ss_text)
         self.assertEqual([p.name for p in (units / 'engine.service.d').iterdir()], ['99-enginex.conf'])
         self.assertEqual((units / 'foreign.service').read_text(), 'not ours\n')
         self.assertTrue((run_dir / 'enginex-boot-converted').exists() and (run_dir / 'enginex-tz-newer').exists())
         self.assertIn(('stop ' + legacy.DEEMIX_UNIT), cmds)
         self.assertIn(('reset-failed ' + legacy.DEEMIX_UNIT), cmds)
-        self.assertIn('restart --no-block enginex-stream-sync.service enginex-rb-bridge.service enginex-deemixd.service', cmds)
+        self.assertIn('stop enginex-rb-bridge.service enginex-deemixd.service', cmds)
+        self.assertIn('restart --no-block enginex-stream-sync.service engine-guardian.service', cmds)
+        self.assertLess(
+            cmds.index('stop enginex-rb-bridge.service enginex-deemixd.service'),
+            cmds.index('restart --no-block enginex-stream-sync.service engine-guardian.service'),
+        )
         drop = (units / 'engine.service.d/99-enginex.conf').read_text()
         self.assertNotIn((legacy.PROJECT), drop.replace((legacy.DATA_DIR), ''))
-        self.assertIn('Wants=enginex-stream-sync.service enginex-rb-bridge.service enginex-deemixd.service', drop)
+        self.assertIn('Wants=enginex-stream-sync.service engine-guardian.service', drop)
+        for var, prog in (
+            ('ENGINEX_ENGINE_GUARDIAN', 'engine-guardian'),
+            ('ENGINEX_RB_BRIDGE', 'rb-bridge'),
+            ('ENGINEX_STREAM_SYNC', 'stream-sync'),
+            ('ENGINEX_PERF_TUNE', 'enginex-perf-tune'),
+        ):
+            self.assertIn(f'Environment="{var}={dest}/bundle/bin/{prog}"', drop)
         # Downgrade restoration is retired; no leave script is emitted.
         self.assertFalse((run_dir / 'enginex/leave.sh').exists())
         # A second run (the next boot) has nothing old left to stop.
@@ -1208,6 +1263,72 @@ pkill() { printf 'pkill %s\\n' "$*" >> "$KILLED"; }
         src = self.extract(self.build())
         self.assertNotIn('/run/enginex/leave.sh.new', (src / 'boot-activate.sh').read_text())
 
+    def test_244_data_grows_to_its_partition_at_boot_and_before_a_deck_install(self):
+        """#244: EngineX-Installer's mode C writes a 64 MiB /data to PRIME 4 G2 / SYSTEM ONE and the
+        stock boot never grows it, so the deck refused every update for lack of space. The boot run
+        hands the growing to the suite's data-grow applet in its own unit, in the background, at the
+        lowest priorities; install.sh on a deck grows /data before it stages the second copy."""
+        src = self.extract(self.build())
+        root = self.tmp / 'grow'
+        dest = root / 'enginex'
+        res = subprocess.run(['sh', str(src / 'install.sh')], env={**self.env, 'ENGINEX_CUSTOM': str(dest),
+                             'ENGINEX_ALSA_OVERLAY': str(root / 'alsa')}, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        run_dir = self.tmp / 'run-grow'
+        (run_dir / 'systemd/system').mkdir(parents=True)
+        ba = self.tmp / 'boot-activate-grow.sh'
+        ba.write_text((src / 'boot-activate.sh').read_text().replace('/run/', str(run_dir) + '/')
+                      .replace('/usr/Engine/Scripts/engine', str(self.tmp / 'no-engine-script')))
+        env = dict(self.env, ENGINEX_CUSTOM=str(dest), ENGINEX_TIMESTAMP_FILE=str(self.tmp / 'no-ts'),
+                   ENGINEX_CONFIG_DIR=str(root / '.config'), ENGINEX_PID1_COMM=str(self.pid1_systemd()),
+                   ENGINEX_STREAMING_ACCOUNTS=str(self.tmp / 'StreamingAccounts.json'))
+        res = subprocess.run(['sh', str(ba)], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cmds = self.host_commands.read_text().splitlines()
+        self.host_commands.write_text('')
+        unit = (run_dir / 'systemd/system/enginex-data-grow.service').read_text()
+        for line in ('Type=oneshot', f'ExecStart={dest}/bundle/bin/enginex-suite data-grow /data', 'Nice=19',
+                     'IOSchedulingClass=best-effort', 'IOSchedulingPriority=7'):
+            self.assertIn(line + '\n', unit)
+        # Started once the units are loaded, without waiting; nothing waits for it, Engine included.
+        start = [i for i, c in enumerate(cmds) if c.endswith('systemctl start --no-block enginex-data-grow.service')]
+        reload = [i for i, c in enumerate(cmds) if c.endswith('systemctl daemon-reload')]
+        self.assertEqual(len(start), 1, cmds)
+        self.assertTrue(reload and reload[0] < start[0], cmds)
+        self.assertNotIn('[Install]', unit)
+        drop = (run_dir / 'systemd/system/engine.service.d/99-enginex.conf').read_text()
+        self.assertNotIn('data-grow', drop)
+        # install.sh: only a deck's own /data/enginex grows /data, before the copy is staged.
+        inst = (src / 'install.sh').read_text()
+        line = '[ "$dest" != /data/enginex ] || "$src/bin/enginex-suite" data-grow /data || :'
+        self.assertIn(line, inst)
+        self.assertLess(inst.index('bundle is for $(cat model)'), inst.index(line))
+        self.assertLess(inst.index(line), inst.index('stage=$(mktemp -d "$dest/.bundle.XXXXXX")'))
+        # On a deck (an inmusic board and its CPU) installing anywhere but /data/enginex, the suite is
+        # never run: in the unpacked bundle, a stand-in suite whose 19th byte is the ARM ELF machine
+        # (all install.sh reads of it) records any call.
+        calls = self.tmp / 'suite.calls'
+        compat = self.tmp / 'compatible'
+        compat.write_bytes(b'inmusic,jp21\0rockchip,rk3288\0')
+        engine = self.tmp / 'Engine'
+        engine.write_bytes(fake_elf(bdb.EM_ARM, b'engine'))
+        src2 = self.extract(self.build(out='grow-deck', prefix='SCLIVE4'))
+        stand_in = src2 / 'bin/enginex-suite'
+        stand_in.write_text('#!/bin/sh\n#abcdefg(\nprintf "%s\\n" "$*" >> ' + str(calls) + '\n')
+        stand_in.chmod(0o755)
+        digest = hashlib.sha256(stand_in.read_bytes()).hexdigest()
+        sums = [digest + '  bin/enginex-suite' if l.endswith('  bin/enginex-suite') else l
+                for l in (src2 / 'SHA256SUMS').read_text().splitlines()]
+        self.assertIn(digest + '  bin/enginex-suite', sums)
+        (src2 / 'SHA256SUMS').write_text('\n'.join(sums) + '\n')
+        res = subprocess.run(['sh', str(src2 / 'install.sh')], env={
+            **self.env, 'ENGINEX_COMPATIBLE': str(compat), 'ENGINEX_SYSTEM_ELF': str(engine),
+            'ENGINEX_CUSTOM': str(root / 'deck'), 'ENGINEX_ALSA_OVERLAY': str(root / 'deck-alsa')},
+            capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((root / 'deck/bundle/bin/enginex-suite').is_file())
+        self.assertFalse(calls.exists(), calls.read_text() if calls.exists() else '')
+
     def pid1_systemd(self):
         comm = self.tmp / 'pid1-comm'
         comm.write_text('systemd\n')
@@ -1314,9 +1435,9 @@ pkill() { printf 'pkill %s\\n' "$*" >> "$KILLED"; }
         self.host_commands.write_text('')
 
     def test_service_features_off_in_hook_disable_conf(self):
-        """hook-disable.conf naming rb-bridge or deemixd: boot-activate.sh writes no unit for it,
-        removes one an earlier run left, and restarts only the services that are on. deemixd
-        also stays out when gateway, which it needs, is off."""
+        """With 3-in-1 consolidation, boot-activate.sh runs only enginex-stream-sync.service
+        and engine-guardian.service, removes/stops legacy enginex-rb-bridge/enginex-deemixd
+        units across upgrades, and leaves CLI wrappers in bin/."""
         src = self.extract(self.build())
         root = self.tmp / 'gen2-services'
         dest = root / 'enginex'
@@ -1351,30 +1472,26 @@ pkill() { printf 'pkill %s\\n' "$*" >> "$KILLED"; }
             self.assertEqual(len(restart), 1, self.host_commands.read_text())
             return restart[0]
 
-        line = boot('# all on\n')
-        self.assertTrue(bridge.exists() and deemix.exists())
-        self.assertIn('enginex-rb-bridge.service', line)
-        self.assertIn('enginex-deemixd.service', line)
-
-        line = boot('rb-bridge # no Pro DJ Link\n')
-        self.assertFalse(bridge.exists(), 'rb-bridge off must remove its unit')
-        self.assertTrue(deemix.exists())
-        self.assertNotIn('enginex-rb-bridge.service', line)
-        self.assertIn('enginex-deemixd.service', line)
-
-        line = boot('deemixd\n')
-        self.assertTrue(bridge.exists())
-        self.assertFalse(deemix.exists(), 'deemixd off must remove its unit')
-        self.assertNotIn('deemixd', line)
-
-        wants = (units / 'engine.service.d/99-enginex.conf').read_text()
-        self.assertNotIn('deemixd', wants)
-        self.assertIn('enginex-rb-bridge.service', wants)
-
-        # The console's Deezer jobs use deemixd without the gateway.
-        line = boot('gateway\n')
-        self.assertTrue(deemix.exists(), 'gateway off must not take deemixd along')
-        self.assertIn('enginex-deemixd.service', line)
+        units.mkdir(parents=True, exist_ok=True)
+        bridge.write_text('[Unit]\n')
+        deemix.write_text('[Unit]\n')
+        for conf in ('# all on\n', 'rb-bridge # no Pro DJ Link\n', 'deemixd\n', 'gateway\n'):
+            line = boot(conf)
+            self.assertFalse(bridge.exists(), f'legacy bridge unit kept under {conf!r}')
+            self.assertFalse(deemix.exists(), f'legacy deemixd unit kept under {conf!r}')
+            self.assertEqual(' '.join([os.path.basename(line.split()[0]), *line.split()[1:]]),
+                             'systemctl restart --no-block enginex-stream-sync.service engine-guardian.service')
+            log = self.host_commands.read_text()
+            self.assertIn('stop enginex-rb-bridge.service enginex-deemixd.service', log)
+            self.assertNotIn('stop --no-block enginex-rb-bridge.service enginex-deemixd.service', log)
+            self.assertLess(
+                log.index('stop enginex-rb-bridge.service enginex-deemixd.service'),
+                log.index('restart --no-block enginex-stream-sync.service engine-guardian.service'),
+                log,
+            )
+            wants = (units / 'engine.service.d/99-enginex.conf').read_text()
+            self.assertIn('Wants=enginex-stream-sync.service engine-guardian.service', wants)
+        self.assertTrue((dest / 'bundle/bin/rb-bridge').exists() and (dest / 'bundle/bin/enginex-deemixd').exists())
         self.host_commands.write_text('')
 
     def test_boot_activate_follows_console_ssh_settings(self):
@@ -1579,11 +1696,11 @@ pkill() { printf 'pkill %s\\n' "$*" >> "$KILLED"; }
         self.assertIn('/usr/sbin/az01-update preload hook missing', res.stderr)
         self.host_commands.write_text('')
 
-    def test_release_scripts_emit_28_artifacts_and_sha256sums(self):
+    def test_release_scripts_emit_20_artifacts_and_sha256sums(self):
         rel_sh = (HERE / 'build-release.sh').read_text()
-        self.assertIn('-Data-Bundle.tar.gz"', rel_sh)
+        self.assertNotIn('-Data-Bundle.tar.gz"', rel_sh)
         # RELEASE-TAG.txt (#239) is listed too: it is how the signed list names its release tag.
-        self.assertIn('sha256sum *-Update.img *-Data-Bundle.tar.gz RELEASE-TAG.txt > SHA256SUMS.txt', rel_sh)
+        self.assertIn('sha256sum *-Update.img RELEASE-TAG.txt > SHA256SUMS.txt', rel_sh)
 
         out_dir = self.tmp / 'release-out'
         out_dir.mkdir()
@@ -1598,11 +1715,10 @@ pkill() { printf 'pkill %s\\n' "$*" >> "$KILLED"; }
             ('MIXSTREAMPRO', 'Numark-Mixstream-Pro-NH08'),
         )
         for pfx, model in gen1:
-            (out_dir / f'{pfx}-5.3.0.4-EngineX-OS-{model}-Update.img').write_bytes(f'gen1-{pfx}'.encode())
+            (out_dir / f'{pfx}-5.4.0.1-EngineX-OS-{model}-Update.img').write_bytes(f'gen1-{pfx}'.encode())
         for pfx, model in bdb.MODEL_NAMES.items():
-            (out_dir / f'{pfx}-5.3.0.4-EngineX-OS-{model}-Update.img').write_bytes(f'gen2-img-{pfx}'.encode())
-            (out_dir / f'{pfx}-5.3.0.4-EngineX-OS-Data-Bundle.tar.gz').write_bytes(f'gen2-bundle-{pfx}'.encode())
-        (out_dir / 'RELEASE-TAG.txt').write_text('v5.3.0.4\n')
+            (out_dir / f'{pfx}-5.4.0.1-EngineX-OS-{model}-Update.img').write_bytes(f'gen2-img-{pfx}'.encode())
+        (out_dir / 'RELEASE-TAG.txt').write_text('v5.4.0.1\n')
 
         fake_bin = self.tmp / 'fake-go-bin'
         fake_bin.mkdir()
@@ -1615,19 +1731,93 @@ pkill() { printf 'pkill %s\\n' "$*" >> "$KILLED"; }
         fake_go.chmod(0o755)
         go_log = self.tmp / 'go-args'
         env = {**self.env, 'PATH': f"{fake_bin}:{self.env['PATH']}", 'GO_ARGS_LOG': str(go_log)}
-        res = subprocess.run(['sh', str(HERE / 'build-installer.sh'), '5.3.0.4', str(out_dir)],
+        res = subprocess.run(['sh', str(HERE / 'build-installer.sh'), '5.4.0.1', str(out_dir)],
                              env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(go_log.read_text().count('-X main.installerVersion=5.3.0.4'), 4)
+        self.assertEqual(go_log.read_text().count('-X main.installerVersion=5.4.0.1'), 4)
         self.assertEqual(len(list(out_dir.glob('*-Update.img'))), 16)
-        self.assertEqual(len(list(out_dir.glob('*-Data-Bundle.tar.gz'))), 8)
-        self.assertEqual(len(list(out_dir.glob('EngineX-Installer-5.3.0.4-*'))), 4)
+        self.assertEqual(len(list(out_dir.glob('*-Data-Bundle.tar.gz'))), 0)
+        self.assertEqual(len(list(out_dir.glob('EngineX-Installer-5.4.0.1-*'))), 4)
         lines = (out_dir / 'SHA256SUMS.txt').read_text().splitlines()
-        self.assertEqual(len(lines), 29, lines)  # the 28 artifacts and RELEASE-TAG.txt
+        self.assertEqual(len(lines), 21, lines)  # the 20 artifacts and RELEASE-TAG.txt
         self.assertIn('RELEASE-TAG.txt', [line.split('  ')[1] for line in lines])
         for line in lines:
             digest, fname = line.split('  ')
             self.assertEqual(hashlib.sha256((out_dir / fname).read_bytes()).hexdigest(), digest, fname)
+
+    def test_boot_activate_skips_stock_530_build_id(self):
+        src = self.extract(self.build(prefix='SCLIVE4'))
+        boot_sh = (src / 'boot-activate.sh').read_text()
+        self.assertIn('cc223c8741b465a49a983619bae9fab0bc132958', boot_sh)
+        self.assertIn('1e672e735deaef5f96f66a89bd0c22fc7942f47a', boot_sh)
+        self.assertIn('aa7f6cc4b06396d69a498e5e0228649ad58f9729', boot_sh)
+        fake_engine = self.tmp / 'Engine-530'
+        fake_engine.write_bytes(fake_engine_build_id('be537e908121e76164ddbbf9730d472ba0b8f9d4'))
+        env = {**self.env, 'ENGINEX_LEAVE_LOCKED': '1', 'ENGINEX_ENGINE_BIN': str(fake_engine)}
+        res = subprocess.run(['sh', str(src / 'boot-activate.sh')], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('is not 5.4.0; skipping EngineX OS activation', res.stderr)
+
+    def boot_activate_gate(self, engine, path=None):
+        """Runs only the BuildID gate: the script relocated so that passing it writes a marker drop-in dir."""
+        if not hasattr(self, 'gate_src'):  # build() refuses a second run in the same test
+            self.gate_src = self.extract(self.build(prefix='SCLIVE4'))
+        src = self.gate_src
+        run_dir = self.tmp / f'gate-run-{len(list(self.tmp.glob("gate-run-*")))}'
+        run_dir.mkdir()
+        ba = run_dir / 'boot-activate.sh'
+        gate_end = 'mkdir -p /run/systemd/system/engine.service.d\n'
+        text = (src / 'boot-activate.sh').read_text()
+        self.assertEqual(text.count(gate_end), 1)
+        # Stop right after the gate: the rest of activation is covered elsewhere and touches /data.
+        ba.write_text(text.replace(gate_end, gate_end + 'exit 0\n').replace('/run/', str(run_dir) + '/'))
+        env = {**self.env, 'ENGINEX_LEAVE_LOCKED': '1', 'ENGINEX_ENGINE_BIN': str(engine),
+               'ENGINEX_CUSTOM': str(self.tmp / 'gate-dest')}
+        if path is not None:
+            env['PATH'] = path
+        res = subprocess.run(['sh', str(ba)], env=env, capture_output=True, text=True)
+        return res, (run_dir / 'systemd/system/engine.service.d').exists()
+
+    def test_boot_activate_fails_closed_without_readable_engine(self):
+        """P2-2: a missing or unreadable Engine let activation inject 5.4.0 QML unproven."""
+        res, activated = self.boot_activate_gate(self.tmp / 'no-such-Engine')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(activated)
+        self.assertIn('(unknown) is not 5.4.0; skipping', res.stderr)
+        if os.geteuid() != 0:  # root reads mode-000 files, so the unreadable case only holds for non-root
+            locked = self.tmp / 'Engine-locked'
+            locked.write_bytes(self.engine_540.read_bytes())
+            locked.chmod(0)
+            res, activated = self.boot_activate_gate(locked)
+            self.assertFalse(activated)
+            self.assertIn('skipping EngineX OS activation', res.stderr)
+
+    def test_boot_activate_reads_build_id_without_od_A(self):
+        """P0: BusyBox 1.36.1 od rejects -A, so every Gen-2 deck skipped activation. hexdump must be used,
+        and the od fallback must still work where hexdump is missing."""
+        for build_id in ('1e672e735deaef5f96f66a89bd0c22fc7942f47a', 'aa7f6cc4b06396d69a498e5e0228649ad58f9729'):
+            engine = self.tmp / f'Engine-{build_id[:8]}'
+            engine.write_bytes(fake_engine_build_id(build_id, offset=0x2d0))
+            for tool in ('hexdump', 'od'):
+                bin_dir = self.tmp / f'gate-bin-{build_id[:8]}-{tool}'
+                bin_dir.mkdir()
+                if tool == 'hexdump':
+                    if not shutil.which('hexdump'):
+                        continue
+                    # BusyBox 1.36.1's od: hexdump must win over it.
+                    (bin_dir / 'od').write_text("#!/bin/sh\necho \"od: invalid option -- 'A'\" >&2\nexit 1\n")
+                    (bin_dir / 'od').chmod(0o755)
+                    path = f"{bin_dir}:{self.env['PATH']}"
+                else:
+                    # A host without hexdump: every tool on PATH except it, so the od fallback runs.
+                    for d in self.env['PATH'].split(':'):
+                        for exe in (Path(d).iterdir() if Path(d).is_dir() else ()):
+                            if exe.name != 'hexdump' and not os.path.lexists(bin_dir / exe.name):
+                                (bin_dir / exe.name).symlink_to(exe)
+                    path = str(bin_dir)
+                res, activated = self.boot_activate_gate(engine, path=path)
+                self.assertNotIn('is not 5.4.0', res.stderr, (build_id, tool))
+                self.assertTrue(activated, (build_id, tool, res.stderr))
 
     def test_installer_launchers_pass_their_arguments_on(self):
         """BH-G2-8: the macOS and Windows launchers started the installer without arguments, so
@@ -1684,6 +1874,281 @@ pkill() { printf 'pkill %s\\n' "$*" >> "$KILLED"; }
                 self.assertIn(member, z.namelist())
         self.assertIn('\r\nenginex-installer.exe %*\r\n', bat)
         self.assertIn('\r\nenginex-installer.exe --restore-stock %*\r\n', restore_bat)
+
+    def test_236_gen2_background_slice_affinity_and_uninstall(self):
+        src = self.extract(self.build())
+        root = self.tmp / 'gen2-iso'
+        dest = root / 'enginex'
+        res = subprocess.run(['sh', str(src / 'install.sh')],
+                             env={**self.env, 'ENGINEX_CUSTOM': str(dest),
+                                  'ENGINEX_ALSA_OVERLAY': str(root / 'alsa')},
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        run_dir = self.tmp / 'run-gen2-iso'
+        units = run_dir / 'systemd/system'
+        ba = self.tmp / 'ba-236.sh'
+        ba.write_text((src / 'boot-activate.sh').read_text().replace('/run/', str(run_dir) + '/')
+                      .replace('/usr/Engine/Scripts/engine', str(self.tmp / 'no-engine-script')))
+        env = dict(self.env, ENGINEX_CUSTOM=str(dest), ENGINEX_TIMESTAMP_FILE=str(self.tmp / 'no-ts'),
+                   ENGINEX_CONFIG_DIR=str(root / '.config'), ENGINEX_PID1_COMM=str(self.pid1_systemd()),
+                   ENGINEX_STREAMING_ACCOUNTS=str(self.tmp / 'StreamingAccounts.json'),
+                   ENGINEX_PRODUCT_CODE_FILE=str(self.tmp / 'no-product-code'))
+        res = subprocess.run(['sh', str(ba)], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.host_commands.write_text('')
+
+        self.assertTrue((src / 'bin/enginex-perf-tune').exists())
+        self.assertTrue((src / 'bin/enginex-perf-tune').stat().st_mode & 0o100)
+
+        slice_text = (units / 'enginex-background.slice').read_text()
+        for line in ('AllowedCPUs=3', 'CPUWeight=10', 'IOWeight=10'):
+            self.assertIn(line, slice_text)
+
+        guardian_text = (units / 'engine-guardian.service').read_text()
+        for line in (f'Environment="ENGINEX_PERF_TUNE={dest}/bundle/bin/enginex-perf-tune"',
+                     'CPUAffinity=3', 'CPUSchedulingPolicy=other', 'Nice=10',
+                     'IOSchedulingClass=best-effort', 'IOSchedulingPriority=7'):
+            self.assertIn(line, guardian_text)
+
+        power_text = (units / 'enginex-power-profile.service').read_text()
+        for line in (f'ExecStart={dest}/bundle/bin/enginex-perf-tune --if-changed',
+                     f'Environment="ENGINEX_UI_DIR={dest}/ui"',
+                     'CPUAffinity=3', 'Nice=10'):
+            self.assertIn(line, power_text)
+
+        udev_rule = run_dir / 'udev/rules.d/65-enginex-power.rules'
+        self.assertTrue(udev_rule.exists())
+        self.assertIn('SUBSYSTEM=="power_supply", ACTION=="change", TAG+="systemd", ENV{SYSTEMD_WANTS}+="enginex-power-profile.service"',
+                      udev_rule.read_text())
+
+        for svc in ('enginex-stream-sync.service',):
+            txt = (units / svc).read_text()
+            for line in ('Slice=enginex-background.slice', 'CPUAffinity=3', 'Nice=19', 'IOSchedulingClass=idle'):
+                self.assertIn(line, txt, f'{svc} missing {line}')
+
+        uninst = self.tmp / 'uninstall-236.sh'
+        uninst_text = (src / 'uninstall.sh').read_text()
+        uninst_text = (uninst_text
+                       .replace('/run/', str(run_dir) + '/')
+                       .replace('/data/enginex', str(dest))
+                       .replace('/data/', str(root) + '/'))
+        uninst.write_text(uninst_text)
+        uninst_env = {k: v for k, v in env.items() if k != 'ENGINEX_CUSTOM'}
+        uninst_env.update({'ENGINEX_ALSA_OVERLAY': str(root / 'alsa'),
+                           'ENGINEX_ENGINE_DATA_DIR': str(root / 'engine-data')})
+        res = subprocess.run(['sh', str(uninst)],
+                             env=uninst_env,
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cmds = self.host_commands.read_text()
+        self.assertIn('stop enginex-background.slice', cmds)
+        self.assertIn('stop enginex-power-profile.service', cmds)
+        self.host_commands.write_text('')
+        self.assertFalse((units / 'enginex-background.slice').exists())
+        self.assertFalse((units / 'engine-guardian.service').exists())
+        self.assertFalse((units / 'enginex-power-profile.service').exists())
+        self.assertFalse(udev_rule.exists())
+
+    def test_gen2_boot_units_decouple_network_and_skip_stamped_mp3_grids(self):
+        src = self.extract(self.build())
+        root = self.tmp / 'gen2-fast'
+        dest = root / 'enginex'
+        (dest / 'bundle/bin').mkdir(parents=True)
+        (dest / 'state').mkdir()
+        (dest / 'ui').mkdir()
+        gcalls = self.tmp / 'g-fast.calls'
+        guardian = dest / 'bundle/bin/engine-guardian'
+        guardian.write_text(f'#!/bin/sh\necho "$*" >> {gcalls}\n')
+        guardian.chmod(0o755)
+        stream = dest / 'bundle/bin/stream-sync'
+        stream.write_text('#!/bin/sh\nexit 0\n')
+        stream.chmod(0o755)
+        deemix = dest / 'bundle/bin/enginex-deemixd'
+        deemix.write_text('#!/bin/sh\nexit 0\n')
+        deemix.chmod(0o755)
+        media = self.tmp / 'media-fast'
+        (media / 'STAMPED/Engine Library/Database2').mkdir(parents=True)
+        hdr1 = bytearray(100)
+        hdr1[:16] = b'SQLite format 3\x00'
+        (media / 'STAMPED/Engine Library/Database2/m.db').write_bytes(hdr1)
+        (media / 'STAMPED/Engine Library/Database2/.enginex-mp3-grid-stamp').write_text('v1 candidates=0 corrected=0 unchanged=0 skipped=0\n')
+        (media / 'UNSTAMPED/Engine Library/Database2').mkdir(parents=True)
+        (media / 'UNSTAMPED/Engine Library/Database2/m.db').write_bytes(hdr1)
+        run_dir = self.tmp / 'run-fast'
+        ba = self.tmp / 'ba-fast.sh'
+        ba.write_text((src / 'boot-activate.sh').read_text().replace('/run/', str(run_dir) + '/'))
+        env = dict(self.env, ENGINEX_CUSTOM=str(dest), ENGINEX_MEDIA_ROOT=str(media),
+                   ENGINEX_CONVERT_MARK=str(run_dir / 'boot-converted'),
+                   ENGINEX_PID1_COMM=str(self.pid1_systemd()),
+                   ENGINEX_CONFIG_DIR=str(root / '.config'),
+                   ENGINEX_TIMESYNC_LIB_DIR=str(root / 'timesync'),
+                   ENGINEX_STREAMING_ACCOUNTS=str(root / 'StreamingAccounts.json'),
+                   ENGINEX_PRODUCT_CODE_FILE=str(self.tmp / 'no-product-code'),
+                   ENGINEX_TZ_NEWER_MARKER=str(run_dir / 'tz-newer'))
+        res = subprocess.run(['sh', str(ba)], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.host_commands.write_text('')
+        units = run_dir / 'systemd/system'
+        self.assertNotIn('network.target', (units / 'enginex-stream-sync.service').read_text())
+        self.assertFalse((units / 'enginex-deemixd.service').exists())
+        self.assertFalse((units / 'enginex-rb-bridge.service').exists())
+        # First --convert-mounted binds STAMPED's m.db identity into state/mp3-grid-mounts.fp.
+        res = subprocess.run(['sh', str(ba), '--convert-mounted'], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(gcalls.read_text().splitlines()), sorted([
+            f'--heal-mount {media}/STAMPED --fix-mp3-grids --timeout 5s',
+            f'--heal-mount {media}/UNSTAMPED --fix-mp3-grids --timeout 5s',
+        ]))
+        self.assertTrue((dest / 'state/mp3-grid-mounts.fp').is_file())
+        # Next boot with unchanged STAMPED DB skips STAMPED while still checking UNSTAMPED.
+        gcalls.write_text('')
+        (run_dir / 'boot-converted').unlink(missing_ok=True)
+        res = subprocess.run(['sh', str(ba), '--convert-mounted'], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(gcalls.read_text().splitlines(),
+                         [f'--heal-mount {media}/UNSTAMPED --fix-mp3-grids --timeout 5s'])
+        # Replacing STAMPED/m.db with an OLDER mtime while keeping v1 stamp forces engine-guardian to re-run (P1 #2).
+        gcalls.write_text('')
+        (run_dir / 'boot-converted').unlink(missing_ok=True)
+        hdr2 = bytearray(hdr1)
+        hdr2[24] = 9
+        stamped_db = media / 'STAMPED/Engine Library/Database2/m.db'
+        stamped_db.write_bytes(hdr2)
+        os.utime(stamped_db, (1_577_836_800, 1_577_836_800))
+        res = subprocess.run(['sh', str(ba), '--convert-mounted'], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(gcalls.read_text().splitlines()), sorted([
+            f'--heal-mount {media}/STAMPED --fix-mp3-grids --timeout 5s',
+            f'--heal-mount {media}/UNSTAMPED --fix-mp3-grids --timeout 5s',
+        ]))
+
+    def test_all_gen2_and_az04_models_boot_activate_matrix(self):
+        model_meta = {
+            'SCLIVE4': ('JP21', 'inmusic,jp21', 'rk3288'),
+            'SCLIVE2': ('JP20', 'inmusic,jp20', 'rk3288'),
+            'PRIME4PLUS': ('JC11S', 'inmusic,jc11s', 'rk3288'),
+            'PRIMEGOPLUS': ('JP11S', 'inmusic,jp11s', 'rk3288'),
+            'MIXSTREAMPROPLUS': ('NH08S', 'inmusic,nh08s', 'rk3288'),
+            'MIXSTREAMPROGO': ('NH10', 'inmusic,nh10', 'rk3288'),
+            'PRIME4G2': ('JP24', 'inmusic,jp24', 'rk3588'),
+            'SYSTEMONE': ('RMZ2', 'inmusic,rmz2', 'rk3588'),
+        }
+        self.assertEqual(set(model_meta), set(bdb.PREFIXES))
+        suite64 = self.tmp / 'suite64'
+        hook64 = self.tmp / 'hook64'
+        suite64.write_bytes(fake_elf(bdb.EM_AARCH64, b'suite64'))
+        hook64.write_bytes(fake_elf(bdb.EM_AARCH64, b'hook64'))
+        hdr1 = bytearray(100)
+        hdr1[:16] = b'SQLite format 3\x00'
+        hdr2 = bytearray(hdr1)
+        hdr2[24] = 9
+
+        for prefix in bdb.PREFIXES:
+            code, compat, soc = model_meta[prefix]
+            self.assertTrue(bdb.MODEL_NAMES[prefix].endswith('-' + code))
+            with self.subTest(prefix=prefix, code=code):
+                is_az04 = prefix in bdb.AZ04
+                res = self.build(
+                    out=f'out-{prefix}',
+                    prefix=prefix,
+                    suite=suite64 if is_az04 else self.suite,
+                    hook=hook64 if is_az04 else self.hook,
+                )
+                src = self.extract(res)
+                root = self.tmp / f'root-{prefix}'
+                dest = root / 'enginex'
+                (dest / 'bundle/bin').mkdir(parents=True)
+                (dest / 'state').mkdir()
+                (dest / 'ui').mkdir()
+                gcalls = self.tmp / f'g-{prefix}.calls'
+                guardian = dest / 'bundle/bin/engine-guardian'
+                guardian.write_text(f'#!/bin/sh\necho "$*" >> {gcalls}\n')
+                guardian.chmod(0o755)
+                for exe in ('stream-sync', 'enginex-deemixd'):
+                    p = dest / 'bundle/bin' / exe
+                    p.write_text('#!/bin/sh\nexit 0\n')
+                    p.chmod(0o755)
+                media = self.tmp / f'media-{prefix}'
+                stamped_db2 = media / 'STAMPED/Engine Library/Database2'
+                stamped_db2.mkdir(parents=True)
+                stamped_db = stamped_db2 / 'm.db'
+                stamped_db.write_bytes(hdr1)
+                (stamped_db2 / '.enginex-mp3-grid-stamp').write_text('v1\n')
+                run_dir = self.tmp / f'run-{prefix}'
+                pcode = self.tmp / f'pcode-{prefix}'
+                pcode.write_text(code + '\n')
+                compat_file = self.tmp / f'compat-{prefix}'
+                compat_file.write_bytes(f'{compat}\0rockchip,{soc}\0'.encode())
+                ba = self.tmp / f'ba-{prefix}.sh'
+                ba.write_text((src / 'boot-activate.sh').read_text().replace('/run/', str(run_dir) + '/'))
+                env = dict(
+                    self.env,
+                    ENGINEX_CUSTOM=str(dest),
+                    ENGINEX_MEDIA_ROOT=str(media),
+                    ENGINEX_CONVERT_MARK=str(run_dir / 'boot-converted'),
+                    ENGINEX_PID1_COMM=str(self.pid1_systemd()),
+                    ENGINEX_CONFIG_DIR=str(root / '.config'),
+                    ENGINEX_TIMESYNC_LIB_DIR=str(root / 'timesync'),
+                    ENGINEX_STREAMING_ACCOUNTS=str(root / 'StreamingAccounts.json'),
+                    ENGINEX_PRODUCT_CODE_FILE=str(pcode),
+                    ENGINEX_TZ_NEWER_MARKER=str(run_dir / 'tz-newer'),
+                )
+                r0 = subprocess.run(['sh', str(ba)], env=env, capture_output=True, text=True)
+                self.assertEqual(r0.returncode, 0, r0.stderr)
+                self.host_commands.write_text('')
+                units = run_dir / 'systemd/system'
+                self.assertNotIn('network.target', (units / 'enginex-stream-sync.service').read_text())
+                self.assertFalse((units / 'enginex-deemixd.service').exists())
+                self.assertFalse((units / 'enginex-rb-bridge.service').exists())
+                eng_conf = (units / 'engine.service.d/99-enginex.conf').read_text()
+                for pre in ('enginex-sd-highspeed boot', '--restore-tz', 'engine-ui-guard pre', '--convert-mounted'):
+                    self.assertIn(pre, eng_conf)
+
+                # First --convert-mounted binds m.db identity; second skips; older-mtime mutated m.db re-runs.
+                r1 = subprocess.run(['sh', str(ba), '--convert-mounted'], env=env, capture_output=True, text=True)
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                self.assertEqual(gcalls.read_text().splitlines(), [f'--heal-mount {media}/STAMPED --fix-mp3-grids --timeout 5s'])
+                gcalls.write_text('')
+                (run_dir / 'boot-converted').unlink(missing_ok=True)
+                r2 = subprocess.run(['sh', str(ba), '--convert-mounted'], env=env, capture_output=True, text=True)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertEqual(gcalls.read_text(), '')
+                stamped_db.write_bytes(hdr2)
+                os.utime(stamped_db, (1_577_836_800, 1_577_836_800))
+                (run_dir / 'boot-converted').unlink(missing_ok=True)
+                r3 = subprocess.run(['sh', str(ba), '--convert-mounted'], env=env, capture_output=True, text=True)
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertEqual(gcalls.read_text().splitlines(), [f'--heal-mount {media}/STAMPED --fix-mp3-grids --timeout 5s'])
+
+                # Bundled enginex-sd-highspeed boot handles each model SoC deterministically.
+                sd_run = self.tmp / f'sdrun-{prefix}'
+                sd_sys = self.tmp / f'sdsys-{prefix}'
+                sd_dbg = self.tmp / f'sddbg-{prefix}'
+                (sd_sys / 'class/mmc_host/mmc1/device/of_node').mkdir(parents=True)
+                (sd_sys / 'class/mmc_host/mmc1/device/of_node/cd-gpios').write_bytes(b'')
+                (sd_dbg / 'mmc1').mkdir(parents=True)
+                (sd_dbg / 'mmc1/caps').write_text('0x80000001\n')
+                (sd_dbg / 'mmc1/ios').write_text('timing spec:\t0 (legacy)\n')
+                dmesg = self.tmp / f'dmesg-{prefix}'
+                dmesg.write_text('#!/bin/sh\nexit 0\n')
+                dmesg.chmod(0o755)
+                sd_env = dict(
+                    self.env,
+                    ENGINEX_RUN_ROOT=str(sd_run),
+                    ENGINEX_SYS_ROOT=str(sd_sys),
+                    ENGINEX_DEBUGFS_ROOT=str(sd_dbg),
+                    ENGINEX_UI_DIR=str(dest / 'ui'),
+                    ENGINEX_DT_COMPAT=str(compat_file),
+                    ENGINEX_DMESG_CMD=str(dmesg),
+                    ENGINEX_MMC_AUTOSUSPEND_WAIT='0',
+                    ENGINEX_MMC_SETTLE_WAIT='0',
+                )
+                rsd = subprocess.run(['sh', str(src / 'bin/enginex-sd-highspeed'), 'boot'],
+                                     env=sd_env, capture_output=True, text=True)
+                self.assertEqual(rsd.returncode, 0, rsd.stderr)
+                want_state = 'skip' if is_az04 else 'off'
+                self.assertEqual((sd_run / 'sd-highspeed.state').read_text().strip(), want_state)
+                self.assertTrue((sd_run / 'sd-highspeed.boot-done').is_file())
 
 if __name__ == '__main__':
     unittest.main()

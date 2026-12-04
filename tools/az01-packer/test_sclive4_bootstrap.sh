@@ -5,7 +5,7 @@ legacy_data_name=${legacy_data##*/}
 export legacy_data legacy_data_name
 # End-to-end sandbox verification for SC LIVE 4 (inmusic,jp21) (#61).
 # Verifies Method A (host-side ext4 debugfs injection), Method B (on-device install.sh),
-# ALSA-to-LD_PRELOAD one-shot boot hook, and Engine 5.3.0-sclive4 full hook application.
+# ALSA-to-LD_PRELOAD one-shot boot hook, and Engine 5.4.0-sclive4 full hook application.
 set -euo pipefail
 
 # AZ04=1: PRIME 4 G2 / SYSTEM ONE (#76), 64-bit Engine, /var/lib bound from /data/system/var-lib.
@@ -18,16 +18,16 @@ if [ "$AZ04" != 1 ] && [ -n "$JC11S_ROOTFS" ] && [ ! -d "$JC11S_ROOTFS" ]; then
 fi
 if [ "$BOOTSTRAP_MODEL" = PRIME4PLUS ]; then
     ROOTFS="${JC11S_ROOTFS:?set JC11S_ROOTFS to the unpacked official PRIME4PLUS rootfs}"
-    # JC11S uses the same Engine/edit table as SC LIVE 4, including #166 SweepFX.
-    PREFIX=PRIME4PLUS VARLIB=data/system/var/overlay/lib PROFILE=5.3.0-sclive4 EDITS=29
+    # JC11S uses the same Engine/edit table as SC LIVE 4, including #166 SweepFX and #336 S17 InstantDouble (#381 Beat FX is NH08/NH08S/NH10-only).
+    PREFIX=PRIME4PLUS VARLIB=data/system/var/overlay/lib PROFILE=5.4.0-sclive4 EDITS=31
 elif [ "$AZ04" = 1 ]; then
     ROOTFS="${ROOTFS:-${ENGINEX_LAB}/systemone-analysis/rootfs}"
-    PREFIX=PRIME4G2 VARLIB=data/system/var-lib PROFILE=5.3.0-az04 EDITS=26
+    PREFIX=PRIME4G2 VARLIB=data/system/var-lib PROFILE=5.4.0-az04 EDITS=28
 else
     ROOTFS="${ROOTFS:-${ENGINEX_LAB}/sclive4-rea61-followup/rootfs}"  # or another unpacked gen2 rootfs
-    PREFIX=SCLIVE4 VARLIB=data/system/var/overlay/lib PROFILE=5.3.0-sclive4 EDITS=29
+    PREFIX=SCLIVE4 VARLIB=data/system/var/overlay/lib PROFILE=5.4.0-sclive4 EDITS=31
 fi
-QRC="${QRC:-${ENGINEX_LAB}/5.3.0/qrc}"  # AZ04's QML is byte-identical to it
+QRC="${QRC:-${ENGINEX_LAB}/5.4.0/qrc}"  # AZ04's QML is byte-identical to it
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
@@ -98,14 +98,14 @@ cp -a "$TMP/packs_raw/en" "$TMP/packs_raw/zh-Hans" "$TMP/packs_raw/zh-Hant" "$TM
 cp -a "$TMP/packs_raw/icons" "$TMP/ui_bundle/"
 tar -C "$TMP/ui_bundle" -czf "$TMP/ui-packs.tar.gz" packs icons
 
-python3 "$REPO/tools/az01-packer/build-data-bundle.py" 5.3.0.5 \
+python3 "$REPO/tools/az01-packer/build-data-bundle.py" 5.4.0.1 \
     --suite "$SUITE" \
     --hook "$HOOK" \
     --ui-packs "$TMP/ui-packs.tar.gz" \
     --prefix "$PREFIX" \
     --out "$TMP/bundle_out" >/dev/null
 
-BUNDLE="$TMP/bundle_out/$PREFIX-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz"
+BUNDLE="$TMP/bundle_out/$PREFIX-5.4.0.1-EngineX-OS-Data-Bundle.tar.gz"
 test -f "$BUNDLE"
 echo "  Data bundle: $BUNDLE"
 
@@ -130,7 +130,7 @@ debugfs -R "stat /${VARLIB#data/}/alsa/conf.d/99-enginex.conf" "$IMG" 2>&1 | gre
 debugfs -R "stat /enginex/bundle/lib/libengine-ui-hook.so" "$IMG" 2>&1 | grep -q "regular"
 debugfs -R "stat /enginex/bundle/lib/libedisksd-hook.so" "$IMG" 2>&1 | grep -q "regular"
 debugfs -R "stat /enginex/bundle/boot-activate.sh" "$IMG" 2>&1 | grep -q "regular"
-test "$(debugfs -R "cat /enginex/version.txt" "$IMG" 2>/dev/null | tr -d '\r\n')" = "5.3.0.5"
+test "$(debugfs -R "cat /enginex/version.txt" "$IMG" 2>/dev/null | tr -d '\r\n')" = "5.4.0.1"
 # The current bundle is reachable only by its current data path.
 ! debugfs -R "stat /$legacy_data_name" "$IMG" 2>&1 | grep -q 'Inode:'
 debugfs -R "stat /enginex/authorized_keys" "$IMG" 2>&1 | grep -q "Mode:  0600"
@@ -181,7 +181,7 @@ chroot '$TARGET' /tmp/Engine / > '$TMP/stage1.log' 2>&1 || true
 
 # Allow up to 15 seconds for background boot-activate.sh under build-host load.
 for i in \$(seq 1 150); do
-    if [ -f '$TARGET/run/systemd/system/enginex-deemixd.service' ]; then
+    if [ -f '$TARGET/run/systemd/system/enginex-stream-sync.service' ]; then
         break
     fi
     sleep 0.1
@@ -214,15 +214,21 @@ grep -q 'ExecStartPre=/bin/mkdir -p -m 0700 /tmp/enginex-engine-home' \
     '$TARGET/run/systemd/system/engine.service.d/99-enginex.conf'
 grep -q 'EnvironmentFile=-/data/enginex/ui-scale.env' \
     '$TARGET/run/systemd/system/engine.service.d/99-enginex.conf'
-grep -q 'Wants=enginex-stream-sync.service' \
+grep -q 'Wants=enginex-stream-sync.service engine-guardian.service' \
     '$TARGET/run/systemd/system/engine.service.d/99-enginex.conf'
 test -f '$TARGET/run/systemd/system/enginex-stream-sync.service'
+grep -q 'Environment=GOMEMLIMIT=48MiB' \
+    '$TARGET/run/systemd/system/enginex-stream-sync.service'
+grep -q 'Environment=GOGC=50' \
+    '$TARGET/run/systemd/system/enginex-stream-sync.service'
 grep -q 'ExecStart=/data/enginex/bundle/bin/stream-sync' \
     '$TARGET/run/systemd/system/enginex-stream-sync.service'
-test -f '$TARGET/run/systemd/system/enginex-rb-bridge.service'
+test ! -f '$TARGET/run/systemd/system/enginex-rb-bridge.service'
 # rekordbox sticks are converted inside the mount, as on the 1st-gen images.
 grep -q 'LD_PRELOAD=/data/enginex/bundle/lib/libedisksd-hook.so' '$TARGET/run/systemd/system/edisksd.service.d/99-enginex.conf'
-test -f '$TARGET/run/systemd/system/enginex-deemixd.service'
+test ! -f '$TARGET/run/systemd/system/enginex-deemixd.service'
+test -x '$TARGET/data/enginex/bundle/bin/rb-bridge'
+test -x '$TARGET/data/enginex/bundle/bin/enginex-deemixd'
 # #116: KillMode=process left the hook-less Engine running after the restart.
 if grep -q KillMode '$TARGET/run/systemd/system/engine.service.d/99-enginex.conf'; then exit 1; fi
 # --ssh-key: the read-only stock authorized_keys is replaced by a bind mount, and sshd starts.
@@ -266,9 +272,10 @@ grep -q 'engine-ui-hook: Engine $PROFILE' '$TMP/stage2.log'
 test \$(grep -c 'engine-ui-hook: applied 0x' '$TMP/stage2.log') -eq $EDITS
 grep -Eq 'engine-ui-hook: .*packs/en: [1-9][0-9]* files' '$TMP/stage2.log'
 if [ '$AZ04' = 1 ]; then
-    # AArch64 DSP guards: 14 of the 21 sites (the 7 event guards need an unverified event layout).
-    grep -q 'engine-ui-hook: 14 DSP guards/transitions installed' '$TMP/stage2.log'
+    grep -q 'engine-ui-hook: 21 DSP guards/transitions installed' '$TMP/stage2.log'
     grep -q 'engine-ui-hook: SQLite open/open_v2 hooks installed' '$TMP/stage2.log'
+    grep -q 'engine-ui-hook: Color FX channel knobs installed' '$TMP/stage2.log'
+    test \"\$(cat '$TARGET/run/enginex-colorfx.ready')\" = 'armhf-cfx-v1'
 else
     grep -q 'engine-ui-hook: 21 DSP guards/transitions installed' '$TMP/stage2.log'
     grep -q 'engine-ui-hook: SQLite open/open_v2 hooks installed' '$TMP/stage2.log'
@@ -293,7 +300,7 @@ mount -t sysfs sysfs '$TARGET/sys'
 
 mkdir -p '$TARGET/tmp/installer'
 tar -xzf '$BUNDLE' -C '$TARGET/tmp/installer'
-chroot '$TARGET' /bin/sh /tmp/installer/$PREFIX-5.3.0.5-EngineX-OS-Data-Bundle/install.sh >/dev/null
+chroot '$TARGET' /bin/sh /tmp/installer/$PREFIX-5.4.0.1-EngineX-OS-Data-Bundle/install.sh >/dev/null
 
 test -f '$TARGET/$VARLIB/alsa/conf.d/99-enginex.conf'
 test -f '$TARGET/data/enginex/version.txt'
@@ -303,14 +310,16 @@ test ! -L '$TARGET$legacy_data'
 # Run boot-activate.sh to verify service unit creation and subsequent cleanup
 chroot '$TARGET' /bin/sh /data/enginex/bundle/boot-activate.sh >/dev/null 2>&1 || true
 test -f '$TARGET/run/systemd/system/enginex-stream-sync.service'
-test -f '$TARGET/run/systemd/system/enginex-rb-bridge.service'
-test -f '$TARGET/run/systemd/system/enginex-deemixd.service'
+test -f '$TARGET/run/systemd/system/engine-guardian.service'
+test ! -f '$TARGET/run/systemd/system/enginex-rb-bridge.service'
+test ! -f '$TARGET/run/systemd/system/enginex-deemixd.service'
 test -f '$TARGET/run/systemd/system/engine.service.d/99-enginex.conf'
 for i in \$(seq 1 20); do
     chroot '$TARGET' pgrep -x enginex-suite >/dev/null 2>&1 && break
     sleep 0.1
 done
 chroot '$TARGET' pgrep -x enginex-suite >/dev/null 2>&1
+test \$(chroot '$TARGET' pgrep -cx enginex-suite) -eq 1
 
 chroot '$TARGET' /bin/sh /data/enginex/bundle/uninstall.sh >/dev/null
 
@@ -350,7 +359,7 @@ echo keep > '$TARGET$legacy_data/Stream/song.flac'
 echo ssh-key > '$TARGET$legacy_data/authorized_keys'
 mkdir -p '$TARGET/tmp/installer'
 tar -xzf '$BUNDLE' -C '$TARGET/tmp/installer'
-chroot '$TARGET' /bin/sh /tmp/installer/$PREFIX-5.3.0.5-EngineX-OS-Data-Bundle/install.sh >/dev/null
+chroot '$TARGET' /bin/sh /tmp/installer/$PREFIX-5.4.0.1-EngineX-OS-Data-Bundle/install.sh >/dev/null
 
 test ! -e '$TARGET$legacy_data'
 test ! -L '$TARGET$legacy_data'
@@ -366,14 +375,14 @@ if [ "$AZ04" = 1 ]; then
     UPDATE_PREFIX=SYSTEMONE
 fi
 echo "[5c] Testing Gen-2 *-Update.img via preloaded /usr/sbin/az01-update ($UPDATE_PREFIX)..."
-python3 "$REPO/tools/az01-packer/build-data-bundle.py" 5.3.0.6 \
+python3 "$REPO/tools/az01-packer/build-data-bundle.py" 5.4.0.2 \
     --suite "$SUITE" \
     --hook "$HOOK" \
     --ui-packs "$TMP/ui-packs.tar.gz" \
     --prefix "$UPDATE_PREFIX" \
-    --release-tag v5.3.0.6-r3 \
-    --out "$TMP/bundle_out_5302" >/dev/null
-NEXT_IMG=$(ls "$TMP/bundle_out_5302/$UPDATE_PREFIX-5.3.0.6-EngineX-OS-"*-Update.img)
+    --release-tag v5.4.0.2-r3 \
+    --out "$TMP/bundle_out_5402" >/dev/null
+NEXT_IMG=$(ls "$TMP/bundle_out_5402/$UPDATE_PREFIX-5.4.0.2-EngineX-OS-"*-Update.img)
 BAD_IMG="$TMP/corrupt-$UPDATE_PREFIX-Update.img"
 python3 -c '
 import pathlib, sys
@@ -420,7 +429,7 @@ if grep -q 'intercepted az01_apply_image' "$TMP/az01-bad.log"; then
     echo 'FAIL: corrupted Gen-2 Update.img passed SHA-256 check' >&2
     exit 1
 fi
-test "$(tr -d '\r\n' < "$TARGET/data/enginex/version.txt")" = '5.3.0.5'
+test "$(tr -d '\r\n' < "$TARGET/data/enginex/version.txt")" = '5.4.0.1'
 test ! -s "$TARGET/tmp/systemctl-shim.log"
 
 IMG_BASE=$(basename "$NEXT_IMG")
@@ -429,9 +438,9 @@ chroot "$TARGET" /usr/bin/env LD_PRELOAD=/data/enginex/bundle/lib/libengine-ui-h
     /usr/sbin/az01-update --file "/tmp/$IMG_BASE" > "$TMP/az01-good.log" 2>&1 || true
 
 grep -q 'engine-ui-hook: intercepted az01_apply_image with an EngineX data bundle image' "$TMP/az01-good.log"
-test "$(tr -d '\r\n' < "$TARGET/data/enginex/version.txt")" = '5.3.0.6'
-test "$(tr -d '\r\n' < "$TARGET/data/enginex/bundle/version.txt")" = '5.3.0.6'
-test "$(tr -d '\r\n' < "$TARGET/data/enginex/bundle/release-tag")" = 'v5.3.0.6-r3'
+test "$(tr -d '\r\n' < "$TARGET/data/enginex/version.txt")" = '5.4.0.2'
+test "$(tr -d '\r\n' < "$TARGET/data/enginex/bundle/version.txt")" = '5.4.0.2'
+test "$(tr -d '\r\n' < "$TARGET/data/enginex/bundle/release-tag")" = 'v5.4.0.2-r3'
 test "$(tr -d '\r\n' < "$TARGET/data/enginex/gen2-unlocked")" = '1'
 grep -q '^reboot$' "$TARGET/tmp/systemctl-shim.log"
 EOF
@@ -441,7 +450,7 @@ echo ""
 echo "=== All $PREFIX verification checks PASSED ==="
 
 # Include the separate official JC11S rootfs when its fixture is supplied. Set
-# JC11S_ROOTFS to an unpacked PRIME4PLUS-5.3.0 image (never a live deck).
+# JC11S_ROOTFS to an unpacked PRIME4PLUS-5.4.0 image (never a live deck).
 if [ "$AZ04" != 1 ] && [ "$BOOTSTRAP_MODEL" = SCLIVE4 ]; then
     if [ -n "$JC11S_ROOTFS" ]; then
         BOOTSTRAP_MODEL=PRIME4PLUS JC11S_ROOTFS="$JC11S_ROOTFS" bash "$0"

@@ -30,6 +30,7 @@
     X(SSO, "sso") \
     X(APPLE_MUSIC, "apple-music") \
     X(STEMS, "stems") \
+    X(STEMS_ENCODE, "stems-encode") \
     X(BLUETOOTH, "bluetooth") \
     X(FILESYSTEMS, "filesystems") \
     X(READONLY_STICKS, "readonly-sticks") \
@@ -40,8 +41,9 @@
     X(REC_STREAMING, "rec-streaming") \
     X(AUX_INPUT, "aux-input") \
     X(FOUR_DECK, "four-deck") \
+    X(INSTANT_DOUBLE, "instant-double") \
     X(DSP_GUARDS, "dsp-guards") \
-    X(HIFI_OUTPUT, "hifi-output") \
+    X(PHONO_OUT, "phono-out") \
     X(REVERB_TAIL, "reverb-tail") \
     X(SQLITE_TUNING, "sqlite-tuning") \
     X(TELEMETRY_BLOCK, "telemetry-block") \
@@ -53,7 +55,8 @@
     X(MOUNT_HOOK, "mount-hook") \
     X(RB_BRIDGE, "rb-bridge") \
     X(DEEMIXD, "deemixd") \
-    X(INTERNAL_HEAL, "internal-heal")
+    X(INTERNAL_HEAL, "internal-heal") \
+    X(DRIVE_PROTECT, "drive-protect")
 
 enum {
     HF_ALWAYS = 0,
@@ -62,7 +65,7 @@ enum {
 #undef HF_ENUM
     HF_COUNT
 };
-_Static_assert(HF_COUNT <= 32, "hook features must fit one 32-bit mask");
+_Static_assert(HF_COUNT <= 64, "hook features must fit one 64-bit mask");
 
 static const char *const hf_names[HF_COUNT] = {
     [HF_ALWAYS] = "",
@@ -75,6 +78,7 @@ static const char *const hf_names[HF_COUNT] = {
 #define HF_CONFIG(feature, word) (hf_on(feature) ? (uint32_t)(word) : UINT32_C(0xe320f000))
 #define HF_CONFIG_COPY(feature, dst, src, size) do { if (hf_on(feature)) memcpy(dst, src, size); } while (0)
 #define HF_INTERPOSE(feature) _Static_assert((feature) >= HF_ALWAYS && (feature) < HF_COUNT, "missing hook feature");
+#define AZ04_EXEMPT(reason)
 
 #ifndef ENGINEX_HOOK_DISABLE
 #define ENGINEX_HOOK_DISABLE ""
@@ -92,8 +96,8 @@ static int hf_lookup(const char *name, size_t size) {
 }
 
 /* The mask of the named features; *unknown counts names that are not features. */
-static uint32_t hf_parse(const char *text, size_t size, unsigned *unknown) {
-    uint32_t mask = 0;
+static uint64_t hf_parse(const char *text, size_t size, unsigned *unknown) {
+    uint64_t mask = 0;
     size_t i = 0;
     while (i < size && text[i]) {
         if (text[i] == '#') {
@@ -104,7 +108,7 @@ static uint32_t hf_parse(const char *text, size_t size, unsigned *unknown) {
             size_t start = i;
             while (i < size && text[i] && !hf_separator(text[i]) && text[i] != '#') i++;
             int f = hf_lookup(text + start, i - start);
-            if (f) mask |= 1u << f;
+            if (f) mask |= UINT64_C(1) << f;
             else if (unknown) (*unknown)++;
         }
     }
@@ -116,7 +120,7 @@ static void hf_log(const char *text);
 /* Only the first reader gets here (hf_state), so one static buffer is enough. A file
  * larger than it would lose names at its end: refuse it whole and say so. */
 static char hf_text[64 * 1024];
-static uint32_t hf_read(const char *path, unsigned *unknown) {
+static uint64_t hf_read(const char *path, unsigned *unknown) {
     long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     size_t got = 0;
@@ -134,24 +138,24 @@ static uint32_t hf_read(const char *path, unsigned *unknown) {
 }
 
 static const char *hf_path = HOOK_DISABLE_PATH; /* tests point it elsewhere */
-static uint32_t hf_mask;
+static uint64_t hf_mask;
 static int hf_state; /* 0 not read, 1 being read, 2 read */
 
 static void hf_log(const char *text) {
     if (text[0]) syscall(SYS_write, STDERR_FILENO, text, strlen(text));
 }
 
-static uint32_t hf_with_needs(uint32_t mask) {
-    if (mask & (1u << HF_SSO)) mask |= 1u << HF_GATEWAY;
-    if (mask & (1u << HF_DSP_GUARDS)) mask |= 1u << HF_HIFI_OUTPUT;
+static uint64_t hf_with_needs(uint64_t mask) {
+    if (mask & (UINT64_C(1) << HF_SSO)) mask |= UINT64_C(1) << HF_GATEWAY;
+    if (mask & (UINT64_C(1) << HF_DSP_GUARDS)) mask |= UINT64_C(1) << HF_PHONO_OUT;
     return mask;
 }
 
 /* Build and deck mask, read once. A caller racing the first read gets the build mask. */
-static uint32_t hf_disabled(void) {
+static uint64_t hf_disabled(void) {
     if (__atomic_load_n(&hf_state, __ATOMIC_ACQUIRE) == 2) return hf_mask;
     unsigned unknown = 0;
-    uint32_t mask = hf_with_needs(hf_parse(ENGINEX_HOOK_DISABLE, sizeof ENGINEX_HOOK_DISABLE - 1, NULL));
+    uint64_t mask = hf_with_needs(hf_parse(ENGINEX_HOOK_DISABLE, sizeof ENGINEX_HOOK_DISABLE - 1, NULL));
     int expected = 0;
     if (!__atomic_compare_exchange_n(&hf_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return expected == 2 ? __atomic_load_n(&hf_mask, __ATOMIC_ACQUIRE) : mask;
@@ -163,7 +167,7 @@ static uint32_t hf_disabled(void) {
 }
 
 /* Forget the cached mask (tests, after changing hf_path or the file). */
-static uint32_t hf_unavailable, hf_unproven;
+static uint64_t hf_unavailable, hf_unproven;
 __attribute__((unused)) static void hf_reload(void) {
     __atomic_store_n(&hf_unavailable, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&hf_unproven, 0, __ATOMIC_RELEASE);
@@ -172,7 +176,7 @@ __attribute__((unused)) static void hf_reload(void) {
 }
 
 static int hf_on(int feature) {
-    return feature <= HF_ALWAYS || feature >= HF_COUNT || !(hf_disabled() & (1u << feature));
+    return feature <= HF_ALWAYS || feature >= HF_COUNT || !(hf_disabled() & (UINT64_C(1) << feature));
 }
 
 /* A feature this process turned out not to have (an Engine build without a verified
@@ -181,16 +185,16 @@ static int hf_on(int feature) {
 __attribute__((unused)) static void hf_runtime_off(int feature) {
     if (feature <= HF_ALWAYS || feature >= HF_COUNT) return;
     hf_disabled();
-    __atomic_or_fetch(&hf_unavailable, 1u << feature, __ATOMIC_RELEASE);
-    __atomic_or_fetch(&hf_mask, 1u << feature, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&hf_unavailable, UINT64_C(1) << feature, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&hf_mask, UINT64_C(1) << feature, __ATOMIC_RELEASE);
 }
 
 /* "gateway,stems" for a mask; "" when it names nothing. */
-static void hf_names_of(uint32_t mask, char *out, size_t size) {
+static void hf_names_of(uint64_t mask, char *out, size_t size) {
     size_t used = 0;
     if (size) out[0] = 0;
     for (int f = 1; f < HF_COUNT && size; f++) {
-        if (!(mask & (1u << f))) continue;
+        if (!(mask & (UINT64_C(1) << f))) continue;
         size_t n = strlen(hf_names[f]);
         if (used + (used ? 1 : 0) + n + 1 > size) break;
         if (used) out[used++] = ',';
@@ -221,7 +225,7 @@ static void hf_publish(void) {
     hf_names_of(hf_with_needs(hf_parse(ENGINEX_HOOK_DISABLE, sizeof ENGINEX_HOOK_DISABLE - 1, NULL)) | hf_unavailable, build_off, sizeof build_off);
     hf_names_of(hf_disabled(), off, sizeof off);
     int n = snprintf(text, sizeof text, "pid=%d\nbuild=%s\noff=%s\n%s", (int)getpid(), build_off, off,
-                     hf_on(HF_SHADOW_PAUSED_FOLLOW) && !(__atomic_load_n(&hf_unproven, __ATOMIC_ACQUIRE) & (1u << HF_SHADOW_PAUSED_FOLLOW)) ? "on=shadow-paused-follow\n" : "");
+                     hf_on(HF_SHADOW_PAUSED_FOLLOW) && !(__atomic_load_n(&hf_unproven, __ATOMIC_ACQUIRE) & (UINT64_C(1) << HF_SHADOW_PAUSED_FOLLOW)) ? "on=shadow-paused-follow\n" : "");
     if (n < 0 || (size_t)n >= sizeof text) return;
     if ((size_t)snprintf(dir, sizeof dir, "%s", hf_state_path) >= sizeof dir) return;
     char *slash = strrchr(dir, '/');
@@ -241,10 +245,10 @@ static void hf_publish(void) {
  * process: hf_publish() does not list it under on= between hf_await() and hf_proven().
  * hf_proven() publishes once, from the thread that saw it work. */
 __attribute__((unused)) static void hf_await(int feature) {
-    if (feature > HF_ALWAYS && feature < HF_COUNT) __atomic_or_fetch(&hf_unproven, 1u << feature, __ATOMIC_RELEASE);
+    if (feature > HF_ALWAYS && feature < HF_COUNT) __atomic_or_fetch(&hf_unproven, UINT64_C(1) << feature, __ATOMIC_RELEASE);
 }
 __attribute__((unused)) static void hf_proven(int feature) {
-    uint32_t bit = feature > HF_ALWAYS && feature < HF_COUNT ? 1u << feature : 0;
+    uint64_t bit = feature > HF_ALWAYS && feature < HF_COUNT ? UINT64_C(1) << feature : 0;
     if (!(__atomic_load_n(&hf_unproven, __ATOMIC_ACQUIRE) & bit)) return;
     if (__atomic_fetch_and(&hf_unproven, ~bit, __ATOMIC_ACQ_REL) & bit) hf_publish();
 }

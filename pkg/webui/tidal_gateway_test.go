@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -248,8 +249,20 @@ func TestTidalGatewayPlaylistStreamAndImport(t *testing.T) {
 	if su["url"] != stream || su["soundQuality"] != "LOSSLESS" {
 		t.Fatal(su)
 	}
-	if body := tidalGet(t, srv.URL, "/v1/stream/"+id+".flac", 200, nil); !bytes.Equal(body, audio) {
-		t.Fatal("stream body differs from download")
+	body := tidalGet(t, srv.URL, "/v1/stream/"+id+".flac", 200, nil)
+	onDisk, err := os.ReadFile(file)
+	if err != nil || !bytes.Equal(body, onDisk) {
+		t.Fatalf("stream body differs from cached file: err=%v len=%d want=%d", err, len(body), len(onDisk))
+	}
+	origAudio := filepath.Join(t.TempDir(), "orig.flac")
+	if err := os.WriteFile(origAudio, audio, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := deemixclient.SameAudio(origAudio, file); err != nil || !same {
+		t.Fatalf("tagged stream audio differs from original download: same=%v err=%v", same, err)
+	}
+	if tags := readBasicAudioTags(file); tags.Title == "" || tags.Artist == "" {
+		t.Fatalf("downloaded FLAC missing embedded tags: %+v", tags)
 	}
 	// Engine imports a copy named after the track, in the track's own directory,
 	// not the cache's "42.flac": the library showed that number as the title.
@@ -573,6 +586,56 @@ func TestThumbnailsPickEachServicesSmallSize(t *testing.T) {
 		if got := thumbURL(c.in); got != c.want {
 			t.Fatalf("%s: %s", c.in.CoverURL, got)
 		}
+	}
+}
+
+// A list row the gateway answers 404 for is asked for again only when the gateway's count of covers
+// learnt moved (2026-11-30: the left deck asked for the same eight missing covers every few seconds while
+// the Stems list showed a render's progress; tools/ui-mod/test_row_art.py runs the list's side).
+func TestArtGenMovesOnlyWhenATitleGetsACover(t *testing.T) {
+	ui := New(Config{AccessToken: "c", UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	srv := httptest.NewServer(ui)
+	defer srv.Close()
+	gen := func() int64 {
+		t.Helper()
+		resp, err := http.Get(srv.URL + "/v1/enginex/art/gen")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var v struct {
+			Gen *int64 `json:"gen"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || resp.StatusCode != http.StatusOK || v.Gen == nil ||
+			resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("art/gen: %d %v %v %q", resp.StatusCode, err, v.Gen, resp.Header)
+		}
+		return *v.Gen
+	}
+	if g := gen(); g != 0 {
+		t.Fatalf("a new gateway's count: %d", g)
+	}
+	song := providers.Track{ID: "1", Title: "Næste", Artist: "Søren Ø", Provider: "deezer", CoverURL: "https://cdn.example/song-500x500.jpg"}
+	ui.tidal.addTrack(trackRef{track: song})
+	learnt := gen()
+	if learnt == 0 {
+		t.Fatal("a title with a new cover did not move the count")
+	}
+	// The same listing again (a list refreshing, Engine asking once more): nothing new.
+	ui.tidal.addTrack(trackRef{track: song})
+	if g := gen(); g != learnt {
+		t.Fatalf("an unchanged listing moved the count: %d -> %d", learnt, g)
+	}
+	// A row without a cover: nothing new for any row that had none.
+	ui.tidal.addTrack(trackRef{track: providers.Track{ID: "2", Title: "Plain", Artist: "A", Provider: "deezer"}})
+	if g := gen(); g != learnt {
+		t.Fatalf("a row without a cover moved the count: %d -> %d", learnt, g)
+	}
+	// The same title with another cover: the rows that asked may get it now.
+	song.CoverURL = "https://cdn.example/song-2-500x500.jpg"
+	ui.tidal.addTrack(trackRef{track: song})
+	if g := gen(); g <= learnt {
+		t.Fatalf("a changed cover did not move the count: %d -> %d", learnt, g)
 	}
 }
 
@@ -1036,8 +1099,24 @@ func TestAlbumArtIsStagedNotWrittenIntoEnginesDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.stageAlbumArt(context.Background(), 7, tr)
-	g.stageAlbumArt(context.Background(), 8, tr)
+	if !g.stageAlbumArt(context.Background(), 7, tr) {
+		t.Fatal("stageAlbumArt(7) returned false, want true")
+	}
+	if !g.stageAlbumArt(context.Background(), 8, tr) {
+		t.Fatal("stageAlbumArt(8) returned false, want true")
+	}
+	// Idempotent repeat still returns true and keeps .cover-loading fresh.
+	coverMark := filepath.Join(rbxAnalysisDir, ".cover-loading")
+	past := time.Now().Add(-10 * time.Second)
+	if err := os.Chtimes(coverMark, past, past); err != nil {
+		t.Fatalf(".cover-loading missing after stageAlbumArt: %v", err)
+	}
+	if !g.stageAlbumArt(context.Background(), 7, tr) {
+		t.Fatal("repeat stageAlbumArt(7) returned false, want true")
+	}
+	if st, err := os.Stat(coverMark); err != nil || !st.ModTime().After(past) {
+		t.Fatalf(".cover-loading not touched on repeat stage: err=%v mtime=%v", err, st)
+	}
 	sum := sha1.Sum(jpg)
 	if after, err := os.ReadFile(stm); err != nil || !bytes.Equal(after, before) {
 		t.Fatalf("stm.db was written: %v", err)
@@ -1069,7 +1148,9 @@ func TestAlbumArtIsStagedNotWrittenIntoEnginesDatabase(t *testing.T) {
 	// a sidecar is created, so it cannot be retried forever on every bind.
 	big := append([]byte{0xff, 0xd8, 0xff}, make([]byte, maxStagedArtBytes)...)
 	g.artCache["https://img.example/large.jpg"] = big
-	g.stageAlbumArt(context.Background(), 9, providers.Track{CoverURL: "https://img.example/large.jpg"})
+	if g.stageAlbumArt(context.Background(), 9, providers.Track{CoverURL: "https://img.example/large.jpg"}) {
+		t.Fatal("oversized stageAlbumArt(9) returned true, want false")
+	}
 	if _, err := os.Stat(filepath.Join(rbxAnalysisDir, "9.cover")); !os.IsNotExist(err) {
 		t.Fatalf("oversized sidecar: %v", err)
 	}
@@ -1139,10 +1220,12 @@ func TestTidalRealLoginSurvivesScopeSwitch(t *testing.T) {
 					t.Error("upstream did not receive saved real refresh token")
 				}
 				refreshes.Add(1)
+				io.WriteString(w, `{"access_token":"rotated-access","refresh_token":"rotated-refresh"}`)
+				return
 			}
 			io.WriteString(w, `{"access_token":"test-real-access","refresh_token":"test-real-refresh","expires_in":3600,"user":{"userId":42,"countryCode":"DE"}}`)
 		case "/v1/sessions":
-			if r.Header.Get("Authorization") != "Bearer test-real-access" {
+			if r.Header.Get("Authorization") != "Bearer rotated-access" {
 				t.Error("upstream did not receive saved access token")
 			}
 			io.WriteString(w, `{"userId":42,"countryCode":"DE"}`)
@@ -1196,15 +1279,18 @@ func TestTidalRealLoginSurvivesScopeSwitch(t *testing.T) {
 		t.Error("Spotify needs the local token")
 	}
 	// Reconstruct the gateway, as after a reboot; real auth must survive on disk.
+	srv.Close()
+	s.Close()
 	s2 := New(s.cfg, nil)
-	srv2 := httptest.NewServer(s2)
-	defer srv2.Close()
+	defer s2.Close()
+	srv = httptest.NewServer(s2)
+	defer srv.Close()
 	uiPost(t, srv.URL, "scope=tidal")
 	post("/au//oauth2/token", "grant_type=refresh_token&refresh_token=enginex-refresh")
 	if refreshes.Load() != 1 {
 		t.Error("saved real refresh token was not used")
 	}
-	r, _ := http.NewRequest("GET", srv2.URL+"/v1/sessions", nil)
+	r, _ := http.NewRequest("GET", srv.URL+"/v1/sessions", nil)
 	r.Header.Set("Authorization", "Bearer enginex")
 	resp, err := http.DefaultClient.Do(r)
 	if err != nil {
@@ -1244,8 +1330,8 @@ func TestTidalCaptureBeforeSyntheticReplyAndInvalidGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 400 {
-		t.Errorf("invalid grant response=%d", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("invalid grant response=%d, want 401", resp.StatusCode)
 	}
 	tidalGet(t, srv.URL, "/v1/enginex/ui", 200, &v)
 	if v["tidalLoggedIn"] != false {
@@ -1505,4 +1591,224 @@ func TestTidalCapturesMissingRefreshWithoutReplacingStoredAccess(t *testing.T) {
 	if json.Unmarshal(b, &saved) != nil || saved.AccessToken != "stored-real-access" || saved.RefreshToken != "engine-real-refresh" {
 		t.Error("missing real refresh was not captured, or stored bearer was replaced")
 	}
+}
+
+func TestStageAlbumArtSyncFirstLoad(t *testing.T) {
+	oldDir := rbxAnalysisDir
+	rbxAnalysisDir = t.TempDir()
+	t.Cleanup(func() { rbxAnalysisDir = oldDir })
+
+	data := t.TempDir()
+	oldShadow := shadowDataRoot
+	shadowDataRoot = data
+	t.Cleanup(func() { shadowDataRoot = oldShadow })
+
+	lib := filepath.Join(data, "AppDataUser/AIR Music Technology/Engine/Engine Library")
+	if err := os.MkdirAll(filepath.Join(lib, "Database2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stmDB, err := sql.Open("sqlite", filepath.Join(lib, "Database2", "stm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmDB.Exec(`CREATE TABLE Track (id INTEGER PRIMARY KEY, uri TEXT, albumArtId INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	stmDB.Close()
+
+	s := New(Config{AccessToken: "code", UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	defer s.Close()
+	g := s.tidal
+
+	jpg := []byte{0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33}
+	sum := sha1.Sum(jpg)
+	wantStaged := append(append([]byte("RBXC1"), sum[:]...), jpg...)
+	artFile := filepath.Join(lib, "Artwork", base64.RawURLEncoding.EncodeToString(sum[:])+".jpg")
+	coverMark := filepath.Join(rbxAnalysisDir, ".cover-loading")
+
+	// 1. playbackInfo stages cover synchronously before responding (first load).
+	g.artCache["https://img.example/first-manifest.jpg"] = jpg
+	id1 := g.addTrack(trackRef{
+		track: providers.Track{
+			ID:       "tr-1",
+			Provider: "deezer",
+			Title:    "First Manifest",
+			Artist:   "DJ One",
+			CoverURL: "https://img.example/first-manifest.jpg",
+		},
+	})
+	if id1 <= 0 {
+		t.Fatalf("expected positive gateway id1, got %d", id1)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/v1/tracks/"+strconv.FormatInt(id1, 10)+"/playbackinfopostpaywall", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("playbackInfo: %d %s", w.Code, w.Body.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(rbxAnalysisDir, strconv.FormatInt(id1, 10)+".cover")); err != nil || !bytes.Equal(got, wantStaged) {
+		t.Fatalf("playbackInfo did not stage cover before responding: err=%v len=%d", err, len(got))
+	}
+	if _, err := os.Stat(artFile); err != nil {
+		t.Fatalf("Artwork file missing after playbackInfo: %v", err)
+	}
+	if _, err := os.Stat(coverMark); err != nil {
+		t.Fatalf(".cover-loading missing after playbackInfo: %v", err)
+	}
+
+	// 2. streamURL also stages cover synchronously before responding.
+	g.artCache["https://img.example/first-streamurl.jpg"] = jpg
+	id2 := g.addTrack(trackRef{
+		track: providers.Track{
+			ID:       "tr-2",
+			Provider: "spotify",
+			Title:    "First StreamURL",
+			Artist:   "DJ Two",
+			CoverURL: "https://img.example/first-streamurl.jpg",
+		},
+	})
+	if id2 <= 0 {
+		t.Fatalf("expected positive gateway id2, got %d", id2)
+	}
+	w2 := httptest.NewRecorder()
+	r2 := httptest.NewRequest("GET", "/v1/tracks/"+strconv.FormatInt(id2, 10)+"/streamurl", nil)
+	r2.RemoteAddr = "127.0.0.1:1234"
+	s.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("streamURL: %d %s", w2.Code, w2.Body.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(rbxAnalysisDir, strconv.FormatInt(id2, 10)+".cover")); err != nil || !bytes.Equal(got, wantStaged) {
+		t.Fatalf("streamURL did not stage cover before responding: err=%v len=%d", err, len(got))
+	}
+
+	// 3. Rekordbox computer cover (ref.file != "" with rekordbox-art://) is NOT fetched synchronously in playbackInfo.
+	localAudio := filepath.Join(t.TempDir(), "rbx.mp3")
+	if err := os.WriteFile(localAudio, []byte("MP3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idRbx := g.addTrack(trackRef{
+		file: localAudio,
+		track: providers.Track{
+			ID:       "rbx-1",
+			Provider: rekordboxScope,
+			Title:    "RBX Track",
+			CoverURL: rbxCoverScheme + "192.0.2.5/42",
+		},
+	})
+	if idRbx <= 0 {
+		t.Fatalf("expected positive gateway idRbx, got %d", idRbx)
+	}
+	if g.shouldStageAlbumArtSync(trackRef{file: localAudio, track: providers.Track{CoverURL: rbxCoverScheme + "192.0.2.5/42"}}) {
+		t.Fatal("shouldStageAlbumArtSync must be false for rekordbox-art:// covers")
+	}
+	if _, err := os.Stat(filepath.Join(rbxAnalysisDir, strconv.FormatInt(idRbx, 10)+".cover")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected rbx cover sidecar: %v", err)
+	}
+
+	// 4. Cold timeout in stageAlbumArtSync returns false within budget and falls back to stageAlbumArtLater.
+	var calls atomic.Int32
+	slowArt := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(jpg)
+	}))
+	defer slowArt.Close()
+	oldClient := artClient
+	artClient = slowArt.Client()
+	t.Cleanup(func() { artClient = oldClient })
+
+	id3 := g.addTrack(trackRef{
+		track: providers.Track{
+			ID:       "tr-3",
+			Provider: "deezer",
+			Title:    "Cold Cover",
+			CoverURL: slowArt.URL + "/cover.jpg",
+		},
+	})
+	if g.stageAlbumArtSync(context.Background(), id3, providers.Track{CoverURL: slowArt.URL + "/cover.jpg"}, 40*time.Millisecond) {
+		t.Fatal("expected cold timeout to return false")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	cover3 := filepath.Join(rbxAnalysisDir, strconv.FormatInt(id3, 10)+".cover")
+	for time.Now().Before(deadline) {
+		if got, err := os.ReadFile(cover3); err == nil && bytes.Equal(got, wantStaged) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, err := os.ReadFile(cover3); err != nil || !bytes.Equal(got, wantStaged) {
+		t.Fatalf("stageAlbumArtLater fallback did not stage cover: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestStageAlbumArtSyncCoalescesRetries(t *testing.T) {
+	oldDir := rbxAnalysisDir
+	rbxAnalysisDir = t.TempDir()
+	defer func() { rbxAnalysisDir = oldDir }()
+	data := t.TempDir()
+	oldData := shadowDataRoot
+	shadowDataRoot = data
+	defer func() { shadowDataRoot = oldData }()
+	lib := filepath.Join(data, "AppDataUser/AIR Music Technology/Engine/Engine Library")
+	if err := os.MkdirAll(filepath.Join(lib, "Database2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lib, "Database2", "stm.db"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var inFlight, maxInFlight atomic.Int32
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	closeGate := func() { gateOnce.Do(func() { close(gate) }) }
+	failArt := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failArt.Close()
+	defer closeGate()
+	oldClient := artClient
+	artClient = failArt.Client()
+	t.Cleanup(func() { artClient = oldClient })
+
+	s := New(Config{AccessToken: "c", UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	t.Cleanup(func() { s.Close() })
+	g := newTidalGateway(s)
+	tr := providers.Track{CoverURL: failArt.URL + "/slow.jpg"}
+
+	// Call stageAlbumArtLater repeatedly for the same track ID (simulating
+	// repeated cold playbackInfo + streamURL fallbacks).
+	for i := 0; i < 8; i++ {
+		g.stageAlbumArtLater(42, tr)
+	}
+	time.Sleep(80 * time.Millisecond)
+	g.coverRetryMu.Lock()
+	active := len(g.coverRetrying)
+	g.coverRetryMu.Unlock()
+	if active != 1 {
+		t.Fatalf("expected 1 coalesced retry entry for id 42, got %d", active)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("expected max 1 in-flight retry request for id 42, got %d", got)
+	}
+	s.Close()
+	closeGate()
 }

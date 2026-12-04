@@ -14,13 +14,16 @@ type CopyReport struct {
 	Missing int    `json:"missing"`
 }
 
-// CheckCopy checks a library the mount hook copied to dir, a folder in a drive's root that is
-// renamed "Engine Library" next if this passes. This is the carry-over of the library Engine built
-// in /data for an HFS+ stick while it was read-only. m.db must pass integrity_check. Every local
-// track's path, which Engine keeps relative to its library folder ("../Music/a.mp3", see
-// relocate.go), must name a place on this drive, the way findMissing resolves it. A library with
-// local tracks of which none is found here is refused too: its paths were not made for this drive.
-// A missing file alone is no reason to refuse, because it was just as missing in the read-only view.
+// CheckCopy checks a library the mount hook copied to dir, a folder in a drive's root. This is the
+// carry-over of the library Engine kept in /data for an HFS+ stick while it was read-only: if this
+// passes, dir is renamed "Engine Library" (the drive has none), or its Database2 replaces the one in
+// the drive's own Engine Library (the deck's copy of that library). m.db must pass integrity_check.
+// Every local track's path must name a place on this drive, resolved as Engine will resolve it once
+// the copy is in place: relative to the folder its Database2 is in then. That is the drive's own
+// Engine Library when it has one, where Engine DJ Desktop keeps the audio ("Music/Artist/a.mp3"),
+// and else dir itself ("../Music/a.mp3", see relocate.go). A library with local tracks of which none
+// is found here is refused too: its paths were not made for this drive. A missing file alone is no
+// reason to refuse, because it was just as missing in the read-only view.
 func CheckCopy(dir string) (CopyReport, error) {
 	r := CopyReport{Dir: dir}
 	db, err := Open(filepath.Join(dir, "Database2", "m.db"), false) // writable: a WAL copied along is replayed into the copy
@@ -41,12 +44,16 @@ func CheckCopy(dir string) (CopyReport, error) {
 	}
 	defer rows.Close()
 	root := filepath.Dir(dir)
+	base := dir
+	if st, e := os.Lstat(filepath.Join(root, "Engine Library")); e == nil && st.IsDir() {
+		base = filepath.Join(root, "Engine Library")
+	}
 	for rows.Next() {
 		var p string
 		if err = rows.Scan(&p); err != nil {
 			return r, err
 		}
-		file := filepath.Join(dir, filepath.FromSlash(p))
+		file := filepath.Join(base, filepath.FromSlash(p))
 		rel, e := filepath.Rel(root, file)
 		if filepath.IsAbs(p) || e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return r, fmt.Errorf("track path %q is not on this drive", p)

@@ -30,9 +30,13 @@ func LargeTrackPath(i int) string {
 
 // LargePDB builds independent DeviceSQL wire pages, including multi-page Track
 // and playlist-entry chains. Existing five-track fixtures are left unchanged.
-func LargePDB(n int) []byte {
-	if n < 1 {
-		panic("LargePDB requires a positive track count")
+func LargePDB(n int) []byte { return LargePDBLists(n, 1) }
+
+// LargePDBLists is LargePDB with lists playlists, each holding all n tracks: a small library with
+// many list entries (a DJ's sets share their tracks). With one list it is LargePDB's export.
+func LargePDBLists(n, lists int) []byte {
+	if n < 1 || lists < 1 {
+		panic("LargePDB requires a positive track and list count")
 	}
 	types := []uint32{0, 7, 8}
 	rows := make([][][]byte, len(types))
@@ -61,6 +65,12 @@ func LargePDB(n int) []byte {
 		rows[2] = append(rows[2], entry(uint32(i), uint32(i), 1))
 	}
 	rows[1] = [][]byte{playlist(1, 0, 1, "Large Set", false)}
+	for l := 2; l <= lists; l++ {
+		rows[1] = append(rows[1], playlist(uint32(l), 0, uint32(l), fmt.Sprintf("Large Set %d", l), false))
+		for i := 1; i <= n; i++ {
+			rows[2] = append(rows[2], entry(uint32(i), uint32(i), uint32(l)))
+		}
+	}
 	out := make([]byte, PageSize)
 	le.PutUint32(out[4:], PageSize)
 	le.PutUint32(out[8:], uint32(len(types)))

@@ -48,23 +48,28 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('0 FAIL', result.stdout)
 
+    def suite_commands(self, files=None):
+        """The release gate's own SUITE_CMDS scan, over files written to a fresh repo (None: this repo)."""
+        repo = Path(__file__).resolve().parents[2]
+        if files is not None:
+            repo = Path(self.tmp.name) / 'repo'
+            for rel, text in files.items():
+                path = repo / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+        gate = Path(__file__).with_name('release-gate.sh').read_text()
+        scan = next(line for line in gate.splitlines() if line.startswith('SUITE_CMDS='))
+        return subprocess.check_output(
+            ['bash', '-c', scan + '\nprintf "%s\\n" "$SUITE_CMDS"'],
+            env=dict(os.environ, REPO=str(repo)), text=True).split()
+
     def test_suite_command_scan_excludes_shared_test_fixtures(self):
-        repo = Path(self.tmp.name) / 'repo'
-        files = {
+        commands = self.suite_commands({
             'cmd/enginex-suite/main.go': 'exec.Command("runtime-needed")',
             'cmd/enginex-installer/main.go': 'exec.Command("installer-only")',
             'internal/testsmb/server.go': 'exec.Command("smbpasswd")',
             'pkg/example/source_test.go': 'exec.Command("test-only")',
-        }
-        for rel, text in files.items():
-            path = repo / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
-        gate = Path(__file__).with_name('release-gate.sh').read_text()
-        scan = next(line for line in gate.splitlines() if line.startswith('SUITE_CMDS='))
-        commands = subprocess.check_output(
-            ['bash', '-c', scan + '\nprintf "%s\\n" "$SUITE_CMDS"'],
-            env=dict(os.environ, REPO=str(repo)), text=True).split()
+        })
         self.assertEqual(commands, ['runtime-needed'])
         ok, audit = self.audit(commands)
         self.assertFalse(ok)
@@ -72,6 +77,20 @@ class AuditTests(unittest.TestCase):
         (self.root / 'usr/bin/runtime-needed').write_text('')
         ok, audit = self.audit(commands)
         self.assertTrue(ok, audit.fails)
+
+    def test_suite_command_scan_skips_files_built_only_for_another_os(self):
+        # r2 gate: "FAIL the suite runs vm_stat, not in this rootfs". A Mac renderer's vm_stat (memory_darwin.go) and a
+        # Windows-only tool never reach the deck's Linux suite; a Linux-only file still does.
+        commands = self.suite_commands({
+            'internal/stems/memory_darwin.go': 'exec.Command("vm_stat")',
+            'internal/stems/memory_linux.go': 'exec.Command("linux-needed")',
+            'pkg/example/driver_windows.go': 'exec.Command("pnputil")',
+        })
+        self.assertEqual(commands, ['linux-needed'])
+        (self.root / 'usr/bin/linux-needed').write_text('')
+        ok, audit = self.audit(commands)
+        self.assertTrue(ok, audit.fails)
+        self.assertNotIn('vm_stat', self.suite_commands())  # and this repo's suite does not need it either
 
     def test_migration_prefixes_pass_but_a_missing_command_still_fails(self):
         source = Path(__file__).resolve().parents[2] / 'rootfs-overlay/usr/libexec/enginex-migration'

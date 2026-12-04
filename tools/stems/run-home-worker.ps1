@@ -37,6 +37,9 @@ if (-not (Test-Path $py)) {
 }
 & $py -c 'import numpy, scipy' 2>$null
 if ($LASTEXITCODE) { Invoke-Checked $py -m pip install -q numpy scipy }
+# #197: PyAV lets this computer also encode the stems for the deck; without it the deck encodes them as before.
+& $py -c 'import av' 2>$null
+if ($LASTEXITCODE) { & $py -m pip install -q av; if ($LASTEXITCODE) { Write-Warning 'EngineX OS: PyAV unavailable; the deck encodes the stems itself' } }
 $worker = Join-Path $here 'worker.py'
 $smi = (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue).Source
 if (-not $smi -and (Test-Path (Join-Path $env:SystemRoot 'System32\nvidia-smi.exe'))) { $smi = Join-Path $env:SystemRoot 'System32\nvidia-smi.exe' }

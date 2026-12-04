@@ -14,53 +14,6 @@ static uint32_t copy_input(void *h, void *c, int ic, const float *const *in,
     for (int ch = 0; ch < oc; ++ch) memcpy(out[ch], in[ch], (size_t)frames * sizeof(float));
     return 7;
 }
-static void test_clicks(void) {
-    for (int mode = 1; mode <= 4; ++mode) {
-        if (!sc_ms_effect(mode)) continue;
-        memset(master_pfx, 0, sizeof master_pfx);
-        memset(master_ms, 0, sizeof master_ms); sc_ms_prepare(&master_ms[0]);
-        pioneer_fx_mode = mode;
-        float previous = 0, maximum = 0;
-        for (unsigned n = 0; n < 6 * 96000; ++n) {
-            pfx_time_ms = n < 96000 ? 0 : (n < 3 * 96000 ? 10 : (n < 5 * 96000 ? 4000 : 0));
-            float dry = 0.2f * sinf((float)(n % 96000) * (2.0f * 3.14159265358979323846f * 997.0f / 96000.0f));
-            float l, r; const float *in[] = {&dry, &dry}; float *out[] = {&l, &r};
-            hook_master_output(NULL, NULL, 2, in, 2, out, 1);
-            float step = fabsf(l - previous); if (step > maximum) maximum = step;
-            assert(isfinite(l) && isfinite(r)); previous = l;
-        }
-        assert(maximum < 0.08f);
-        printf("master mode=%d switching max-step=%.6f (<0.08) PASS\n", mode, maximum);
-    }
-}
-static void test_style_drains(void) {
-    const unsigned phases[] = {0, 233, 987, 1597, 4181};
-    const int targets[] = {0, 3, 5};
-    for (int mode = 1; mode <= 4; ++mode) {
-        if (!sc_ms_effect(mode)) continue;
-        for (unsigned t = 0; t < 3; ++t) {
-            float maximum = 0;
-            for (unsigned phase = 0; phase < sizeof phases / sizeof *phases; ++phase) {
-                memset(master_pfx, 0, sizeof master_pfx);
-                memset(master_ms, 0, sizeof master_ms); sc_ms_prepare(&master_ms[0]);
-                pfx_time_ms = 500;
-                unsigned change = 2 * 96000 + phases[phase];
-                float previous = 0;
-                for (unsigned n = 0; n < change + 400; ++n) {
-                    pioneer_fx_mode = n < change ? mode : targets[t];
-                    float dry = 0.2f * sinf((float)(n % 96000) * (2.0f * 3.14159265358979323846f * 997.0f / 96000.0f));
-                    float l, r; const float *in[] = {&dry, &dry}; float *out[] = {&l, &r};
-                    hook_master_output(NULL, NULL, 2, in, 2, out, 1);
-                    if (n >= change && fabsf(l - previous) > maximum) maximum = fabsf(l - previous);
-                    previous = l;
-                }
-            }
-            printf("master drain %d->%d max-step=%.6f (<0.08)\n", mode, targets[t], maximum);
-            fflush(stdout);
-            assert(maximum < 0.08f);
-        }
-    }
-}
 static void write_file(const char *path, const char *text) {
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -70,23 +23,7 @@ static void write_file(const char *path, const char *text) {
     assert(!fclose(f));
     assert(!rename(tmp, path));
 }
-static float run_echo_tail(void) {
-    memset(master_echo, 0, sizeof master_echo);
-    for (unsigned n = 0; n < 57600; ++n) {
-        float loud = 0.25f, l, r;
-        const float *in[] = {&loud, &loud}; float *out[] = {&l, &r};
-        hook_master_output(NULL, NULL, 2, in, 2, out, 1);
-    }
-    float peak = 0;
-    for (unsigned n = 0; n < 1024; ++n) {
-        float silent = 0, l, r;
-        const float *in[] = {&silent, &silent}; float *out[] = {&l, &r};
-        hook_master_output(NULL, NULL, 2, in, 2, out, 1);
-        if (fabsf(l) > peak) peak = fabsf(l);
-    }
-    return peak;
-}
-static void test_hidden_means_off(void) {
+static void test_master_inert_for_fx_settings(void) {
     char dir[] = "/tmp/fx-declutter-XXXXXX";
     assert(mkdtemp(dir));
     char board_path[PATH_MAX], conf_path[PATH_MAX];
@@ -102,112 +39,46 @@ static void test_hidden_means_off(void) {
         snprintf(conf_path, sizeof conf_path, "%s/settings.conf", dir);
         four_deck_settings = conf_path;
     }
-    pioneer_fx_mode = 0; // the DSP tests above leave a style set; settings.conf no longer resets it
     write_file(board_path, "JP07\n");
-    write_file(conf_path, "upfader_echo=1\npioneer_fx=off\nfx_time_mode=ms\nfx_time_ms=250\n");
+    write_file(conf_path, "upfader_echo=1\npioneer_fx=off\nfx_time_mode=ms\nfx_time_ms=250\nhifi_output=1\n");
     lim_start_poll();
     usleep(180000);
 
-    // 1. Standalone players keep upfader_echo=1 stored in settings.conf, but hidden Echo Out behaves as Off.
-    static const char *const players[] = {"JP07\n", "JP08\n", "JP13\n", "JP14\n"};
-    for (unsigned p = 0; p < sizeof players / sizeof *players; ++p) {
-        write_file(board_path, players[p]);
-        write_file(conf_path, "upfader_echo=1\npioneer_fx=off\nfx_time_mode=ms\nfx_time_ms=250\n");
-        usleep(180000);
-        FILE *f = fopen(conf_path, "r"); assert(f);
-        char saved[256] = {0}; assert(fread(saved, 1, sizeof saved - 1, f) > 0); fclose(f);
-        assert(strstr(saved, "upfader_echo=1") && strstr(saved, "fx_time_mode=ms") && strstr(saved, "fx_time_ms=250"));
-        assert(run_echo_tail() == 0.0f);
-    }
-
-    // #258: all 5.3.0 consoles use native per-channel Transition FX, never master PCM echo.
-    static const char *const consoles[] = {
-        "JC16", "JC11", "JC11S", "JP11", "JP11S", "JP20", "JP21",
-        "NH08", "NH08S", "NH09", "NH10", "JP24", "RMZ2"
-    };
-    for (unsigned b = 0; b < sizeof engine_builds / sizeof *engine_builds; ++b) {
-        if (!strcmp(engine_builds[b].name, "5.0.4")) continue;
-        select_build(&engine_builds[b]);
-        for (unsigned c = 0; c < sizeof consoles / sizeof *consoles; ++c) {
-            write_file(board_path, consoles[c]);
-            write_file(conf_path, "upfader_echo=1\npioneer_fx=off\nfx_time_mode=ms\nfx_time_ms=250\n");
-            usleep(180000);
-            float tail = run_echo_tail();
-            printf("master native Transition FX %s %s tail=%.6f\n", build->name, consoles[c], tail);
-            fflush(stdout);
-            assert(tail == 0.0f);
-        }
-    }
-    write_file(board_path, "JC16\n");
-    usleep(180000);
-
-#if !defined(__aarch64__)
-    // The old 5.0.4 base keeps its legacy master Echo Out.
-    select_build(&engine_builds[0]);
-    assert(run_echo_tail() > 0.05f);
-    select_build(&engine_builds[1]);
-#endif
-
-    // 2. A stored Color FX style is inert on every board: it used to play on the main output at a fixed mix with
-    //    nothing to turn it down (PRIME GO report, 5.3.0.5). The output stays the dry signal, bit for bit, whatever
-    //    board and style are stored; the 250 ms kept for PX is still read.
+    // Every 5.4.0 build and board uses native per-channel Transition FX and per-channel Color FX,
+    // never legacy master-bus Echo Out, Pioneer FX, or Hi-Fi shelf: master output stays dry bit-for-bit,
+    // while fx_time_ms is still parsed for PRIME 4 PX Beat FX.
     static const char *const boards[] = {"JP07\n", "JP08\n", "JP13\n", "JP14\n", "JC16\n", "JC11\n", "JC11S\n",
-                                         "JP11\n", "JP20\n", "JP21\n", "NH08\n", "JP24\n"};
-    static const char *const styles[] = {"spiral", "pitch_echo", "slip_roll", "dub_echo", "space"};
-    for (unsigned b = 0; b < sizeof boards / sizeof *boards; ++b) {
-        for (unsigned st = 0; st < sizeof styles / sizeof *styles; ++st) {
-            char text[128];
-            snprintf(text, sizeof text, "pioneer_fx=%s\nfx_time_mode=ms\nfx_time_ms=250\n", styles[st]);
-            write_file(board_path, boards[b]);
-            write_file(conf_path, text);
-            usleep(180000);
-            assert(__atomic_load_n(&pfx_time_ms, __ATOMIC_ACQUIRE) == 250);
-            assert(__atomic_load_n(&pioneer_fx_mode, __ATOMIC_RELAXED) == 0);
-            memset(master_pfx, 0, sizeof master_pfx);
-            memset(master_ms, 0, sizeof master_ms); sc_ms_prepare(&master_ms[0]);
-            for (unsigned n = 0; n < 512; ++n) {
-                float dry = 0.2f * sinf((float)n * 0.07f), l, r;
-                const float *in[] = {&dry, &dry}; float *out[] = {&l, &r};
-                hook_master_output(NULL, NULL, 2, in, 2, out, 1);
-                assert(l == dry && r == dry);
+                                         "JP11\n", "JP20\n", "JP21\n", "NH08\n", "JP24\n", "RMZ2\n"};
+    static const char *const styles[] = {"off", "spiral", "pitch_echo", "slip_roll", "dub_echo", "space"};
+    for (unsigned e = 0; e < sizeof engine_builds / sizeof *engine_builds; ++e) {
+        select_build(&engine_builds[e]);
+        for (unsigned b = 0; b < sizeof boards / sizeof *boards; ++b) {
+            for (unsigned st = 0; st < sizeof styles / sizeof *styles; ++st) {
+                char text[160];
+                snprintf(text, sizeof text,
+                         "upfader_echo=1\npioneer_fx=%s\nfx_time_mode=ms\nfx_time_ms=250\nhifi_output=1\n",
+                         styles[st]);
+                write_file(board_path, boards[b]);
+                write_file(conf_path, text);
+                lim_poll_once();
+                assert(__atomic_load_n(&pfx_time_ms, __ATOMIC_ACQUIRE) == 250);
+                for (unsigned n = 0; n < 256; ++n) {
+                    float dry = 0.2f * sinf((float)n * 0.07f), l, r;
+                    const float *in[] = {&dry, &dry}; float *out[] = {&l, &r};
+                    assert(hook_master_output(NULL, NULL, 2, in, 2, out, 1) == 7);
+                    assert(l == dry && r == dry);
+                }
             }
         }
     }
     unlink(board_path);
     unlink(conf_path);
     rmdir(dir);
-    puts("master hidden-means-off PASS");
+    puts("master inert for upfader_echo/pioneer_fx/hifi_output across all 5.4.0 builds & boards: PASS");
 }
 int main(void) {
     dsp_originals[DSP_MASTER] = (void *)copy_input;
-    pioneer_fx_mode = 4;
-    for (int channels = 1; channels <= 2; ++channels) {
-        memset(master_pfx, 0, sizeof master_pfx);
-        memset(master_ms, 0, sizeof master_ms);
-        sc_ms_prepare(&master_ms[0]);
-        pfx_time_ms = 4000;
-        unsigned first = UINT32_MAX;
-        for (unsigned n = 0; n <= 4000 * 96; ++n) {
-            float dry = n == 0 ? 0.5f : 0, quiet = 0, l, r;
-            const float *in[] = {&dry, &quiet}; float *out[] = {&l, &r};
-            assert(hook_master_output(NULL, NULL, channels, in, channels, out, 1) == 7);
-            /* The fading baseline has its first echo after the 20 ms fade.
-             * It must contribute nothing before the requested 4 second delay. */
-            if (n && fabsf(l) > 1e-5f && first == UINT32_MAX) first = n;
-            if (channels == 2) assert(r == 0);
-        }
-        assert(first == 4000 * 96);
-        printf("master ms channels=%d 4000 ms = %u frames PASS\n", channels, first);
-        pfx_time_ms = 0;
-        for (unsigned n = 0; n < SC_MS_FADE + 2; ++n) {
-            float dry = 0, l, r; const float *in[] = {&dry, &dry}; float *out[] = {&l, &r};
-            hook_master_output(NULL, NULL, channels, in, channels, out, 1);
-        }
-        assert(master_ms[0].blend == 0);
-    }
-    test_clicks();
-    test_style_drains();
-    test_hidden_means_off();
+    test_master_inert_for_fx_settings();
     puts("test_ms_master_hook PASS");
     return 0;
 }

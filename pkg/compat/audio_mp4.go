@@ -127,6 +127,9 @@ func mp4AudioHeader(r io.ReaderAt, start, end int64) (AudioInfo, error) {
 		// compares it with the decoder's duration; priming only shifts the
 		// grid/cue positions through EncodePerformance.
 		prime := mp4AudioPriming(r, moov)
+		if prime == 0 {
+			prime = mp4EditListPriming(r, trak, scale, rate)
+		}
 		if samples <= uint64(prime) {
 			continue
 		}
@@ -170,4 +173,75 @@ func mp4AudioPriming(r io.ReaderAt, moov mp4AudioBox) int {
 		}
 	}
 	return 0
+}
+
+// mp4ElstMaxEmpty bounds the leading empty edits mp4EditListPriming steps over.
+const mp4ElstMaxEmpty = 8
+
+// mp4EditListPriming is the priming an edit list hides: the media_time of its first edit that is
+// not empty, the samples libavformat (Engine's decoder) skips before the first one it plays. A
+// leading empty edit (media_time -1, an encoder's or an editor's lead-in) only moves the stream's
+// timestamps; mov_fix_index steps over it and trims the next edit's media_time all the same, so
+// it is stepped over here too (#318). rekordbox reads no edit list and plays those samples. 0: no
+// edit list, an edit list of empty edits only, a first edit at media_time 0 (a remux), a rate
+// other than 1.0, a malformed box, or a priming of 16384 samples or more.
+func mp4EditListPriming(r io.ReaderAt, trak mp4AudioBox, scale, rate uint64) int {
+	elst := mp4AudioFind(r, mp4AudioFind(r, trak, "edts"), "elst")
+	var h [8]byte
+	if !mp4AudioRead(r, elst, 0, h[:]) {
+		return 0
+	}
+	version := h[0]
+	count := binary.BigEndian.Uint32(h[4:8])
+	if count == 0 || scale == 0 || rate == 0 {
+		return 0
+	}
+	var entrySize int64
+	switch version {
+	case 0:
+		entrySize = 12
+	case 1:
+		entrySize = 20
+	default:
+		return 0
+	}
+	payload := elst.end - elst.data - 8
+	if payload < 0 || uint64(count) > uint64(payload)/uint64(entrySize) {
+		return 0
+	}
+	var mt int64
+	var rateInt, rateFrac int16
+	for i := int64(0); ; i++ {
+		if i >= int64(count) || i > mp4ElstMaxEmpty {
+			return 0 // empty edits only, or more of them than any encoder writes
+		}
+		var e [20]byte
+		if !mp4AudioRead(r, elst, 8+i*entrySize, e[:entrySize]) {
+			return 0
+		}
+		if version == 0 {
+			mt = int64(int32(binary.BigEndian.Uint32(e[4:8])))
+			rateInt = int16(binary.BigEndian.Uint16(e[8:10]))
+			rateFrac = int16(binary.BigEndian.Uint16(e[10:12]))
+		} else {
+			mt = int64(binary.BigEndian.Uint64(e[8:16]))
+			rateInt = int16(binary.BigEndian.Uint16(e[16:18]))
+			rateFrac = int16(binary.BigEndian.Uint16(e[18:20]))
+		}
+		if mt != -1 {
+			break
+		}
+	}
+	if mt <= 0 || rateInt != 1 || rateFrac != 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(mt), rate)
+	if hi >= scale {
+		return 0
+	}
+	priming, _ := bits.Div64(hi, lo, scale)
+	if priming == 0 || priming >= 16384 {
+		return 0
+	}
+	return int(priming)
 }

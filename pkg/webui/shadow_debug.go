@@ -35,7 +35,7 @@ type shadowDebug struct {
 	mu   sync.Mutex
 	f    *os.File
 	size int64
-	ring [400]string
+	ring []string
 	n    int // lines so far
 }
 
@@ -49,6 +49,8 @@ func (d *shadowDebug) set(on bool) bool {
 			d.f.Close()
 			d.f = nil
 		}
+		d.ring = nil
+		d.n = 0
 		d.mu.Unlock()
 	}
 	return on
@@ -66,6 +68,9 @@ func (d *shadowDebug) event(ev string, fields map[string]any) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.ring == nil {
+		d.ring = make([]string, 400)
+	}
 	d.ring[d.n%len(d.ring)] = string(b)
 	d.n++
 	if d.f != nil && d.size+int64(len(b))+1 > shadowDebugMax {
@@ -90,6 +95,9 @@ func (d *shadowDebug) lines() []json.RawMessage {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := []json.RawMessage{}
+	if len(d.ring) == 0 {
+		return out
+	}
 	for i := max(0, d.n-len(d.ring)); i < d.n; i++ {
 		out = append(out, json.RawMessage(d.ring[i%len(d.ring)]))
 	}
@@ -126,6 +134,10 @@ func (s *Server) shadowDebugGet(w http.ResponseWriter, r *http.Request) {
 	slices.SortFunc(decks, func(a, b peer) int { return a.Deck - b.Deck })
 	out := map[string]any{"enabled": sh.dbg.on.Load(), "ver": sh.ver, "own": slices.Clone(sh.own), "ownAgeMs": now.Sub(sh.ownAt).Milliseconds(),
 		"peers": peers, "peerDecks": decks, "peerSeq": maps.Clone(sh.peerSeq), "files": maps.Clone(sh.files), "running": sh.running}
+	// Console linking, stage 2: a console's listener and who asks; a player's row and the console decks it holds.
+	// shares: a player's row Share Decks in the Stock layout (#329), the same listener and askers the other way round.
+	out["console"] = map[string]any{"hears": sh.hears.Load(), "listening": sh.askConn != nil, "asked": sh.askedNow(now), "askers": len(sh.askers),
+		"row": sh.askConsole.Load(), "decks": len(sh.consoleDecks), "shares": sh.shares.Load()}
 	sh.mu.Unlock()
 	sh.display.mu.Lock()
 	ready, busy, detail := 0, 0, 0

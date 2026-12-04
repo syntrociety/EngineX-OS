@@ -104,6 +104,24 @@ func TestShadowDeckFromPeer(t *testing.T) {
 	defer func() { shadowDataRoot, shadowBeaconOn = "/data", true }()
 	os.MkdirAll(filepath.Join(data, migration.DataName+"/Stream"), 0o755)
 	os.WriteFile(filepath.Join(data, migration.DataName+"/Stream/a.mp3"), []byte("AUDIO"), 0o644)
+	// Seed analysed Engine library entry for a.mp3 so A serves valid analysis
+	// (shadow copies never publish bare audio for OfflineAnalyzer).
+	dbDir := filepath.Join(data, "AppDataUser/AIR Music Technology/Engine/Engine Library/Database2")
+	os.MkdirAll(dbDir, 0o755)
+	dbFile, _, seedDB := testlibrary.Create(t)
+	track, beats, overview := validTestPerformanceBlobs(128.0)
+	qc := func(b []byte) []byte { c, _ := enginedb.QCompress(b); return c }
+	if _, err := seedDB.Exec(`INSERT INTO Track (path, filename, bpmAnalyzed, isAnalyzed) VALUES ('../../../../` + migration.DataName + `/Stream/a.mp3', 'a.mp3', 128.0, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seedDB.Exec(`UPDATE PerformanceData SET trackData=?, overviewWaveFormData=?, beatData=?`, qc(track), qc(overview), qc(beats)); err != nil {
+		t.Fatal(err)
+	}
+	if dbBytes, err := os.ReadFile(dbFile); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(filepath.Join(dbDir, "m.db"), dbBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	a := httptest.NewServer(New(Config{UIDir: t.TempDir(), StateDir: t.TempDir()}, nil))
 	defer a.Close()
@@ -127,8 +145,9 @@ func TestShadowDeckFromPeer(t *testing.T) {
 	bs.shadow.dataRoot = t.TempDir()
 	b := httptest.NewServer(bs)
 	defer b.Close()
+	roleBefore := fourDeckRolePath
 	fourDeckRolePath = filepath.Join(t.TempDir(), "role")
-	defer func() { fourDeckRolePath = "/run/enginex-assignments/role" }()
+	defer func() { fourDeckRolePath = roleBefore }()
 	os.WriteFile(fourDeckRolePath, []byte("13\n"), 0o644)
 	if role, decks := shadowGetJSON(t, b.URL+"/v1/enginex/shadow"); role != "" || len(decks) != 0 {
 		t.Fatalf("shadow without the 4-deck layout: %q %+v", role, decks)
@@ -136,8 +155,11 @@ func TestShadowDeckFromPeer(t *testing.T) {
 	os.MkdirAll(filepath.Join(dirB, "ui"), 0o755)
 	uiPost(t, b.URL, "fourDeckWaveform=1&shadowMode=engine")
 	u, _ := url.Parse(a.URL)
+	// Under the lock: the ui reply above started deck share's background peer refresh, which reads both.
+	bs.shadow.mu.Lock()
 	bs.shadow.peerPort, _ = strconv.Atoi(u.Port())
 	bs.shadow.peers["127.0.0.1"] = time.Now()
+	bs.shadow.mu.Unlock()
 	bs.shadowPollPeers()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -168,17 +190,17 @@ func TestShadowPerfFromPeer(t *testing.T) {
 	_, root, src := testlibrary.Create(t)
 	os.MkdirAll(filepath.Join(root, "Contents"), 0o755)
 	os.WriteFile(filepath.Join(root, "Contents", "it's.mp3"), []byte("AUDIO"), 0o644)
+	os.WriteFile(filepath.Join(root, "plain.mp3"), []byte("AUDIO"), 0o644)
 	os.WriteFile(filepath.Join(root, "Contents", "raw.mp3"), []byte("AUDIO"), 0o644)
-	// A 5.0.4-style 44-byte trackData (zero peaks) and a one-entry overview.
-	track := bytes.Repeat([]byte{0}, 44)
-	binary.BigEndian.PutUint64(track, 0x40e5888000000000) // 44100.0
-	overview := append(bytes.Repeat([]byte{0}, 24), 100, 50, 25, 7, 7, 7)
-	beats := []byte("GRID")
+	// A 5.0.4-style 44-byte trackData (zero peaks), a valid beat grid, and a one-entry overview.
+	track, beats, overview := validTestPerformanceBlobs(130.5)
+	overview[24], overview[25], overview[26] = 100, 50, 25
+	overview[27], overview[28], overview[29] = 7, 7, 7
 	qc := func(b []byte) []byte { c, _ := enginedb.QCompress(b); return c }
-	if _, err := src.Exec(`INSERT INTO Track (path, filename, bpmAnalyzed, isAnalyzed) VALUES ('../Contents/it''s.mp3', 'it''s.mp3', 130.5, 1), ('../Contents/raw.mp3', 'raw.mp3', 120, 0)`); err != nil {
+	if _, err := src.Exec(`INSERT INTO Track (path, filename, bpmAnalyzed, isAnalyzed) VALUES ('../Contents/it''s.mp3', 'it''s.mp3', 130.5, 1), ('../plain.mp3', 'plain.mp3', 124.0, 1), ('../Contents/raw.mp3', 'raw.mp3', 120, 0)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := src.Exec(`UPDATE PerformanceData SET trackData=?, overviewWaveFormData=?, beatData=? WHERE trackId=(SELECT min(id) FROM Track)`, qc(track), qc(overview), qc(beats)); err != nil {
+	if _, err := src.Exec(`UPDATE PerformanceData SET trackData=?, overviewWaveFormData=?, beatData=? WHERE trackId IN (SELECT id FROM Track WHERE isAnalyzed=1)`, qc(track), qc(overview), qc(beats)); err != nil {
 		t.Fatal(err)
 	}
 	as := New(Config{UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
@@ -186,12 +208,12 @@ func TestShadowPerfFromPeer(t *testing.T) {
 	a := httptest.NewServer(as)
 	defer a.Close()
 	vol := filepath.Base(root)
-	body := `[{"deck":2,"net":"net://u/` + vol + `/Contents/it's.mp3","playing":true},{"deck":4,"net":"net://u/` + vol + `/Contents/raw.mp3"}]`
+	body := `[{"deck":2,"net":"net://u/` + vol + `/Contents/it's.mp3","playing":true},{"deck":3,"net":"net://u/` + vol + `/plain.mp3"},{"deck":4,"net":"net://u/` + vol + `/Contents/raw.mp3"}]`
 	if resp, err := http.Post(a.URL+"/v1/enginex/decks", "application/json", strings.NewReader(body)); err != nil || resp.StatusCode != 200 {
 		t.Fatalf("post: %v %v", resp, err)
 	}
 	as.shadow.mu.Lock()
-	key, rawKey := as.shadow.own[0].Key, as.shadow.own[1].Key
+	key, plainKey, rawKey := as.shadow.own[0].Key, as.shadow.own[1].Key, as.shadow.own[2].Key
 	as.shadow.mu.Unlock()
 	if r, _ := http.Get(a.URL + "/peer/decks/2/perf?key=wrong"); r.StatusCode != http.StatusConflict {
 		t.Fatalf("wrong key served: %d", r.StatusCode)
@@ -238,13 +260,28 @@ func TestShadowPerfFromPeer(t *testing.T) {
 	if !bytes.Equal(got, want.Bytes()) || len(peaks) != 68 {
 		t.Fatalf("perf %x\nwant %x", got, want.Bytes())
 	}
-	// An unanalysed source track: no .perf, so Engine analyses the copy.
-	raw := fetched(peerDeck{deckState: deckState{Deck: 4, Key: rawKey, Ext: ".mp3", Name: "raw.mp3"}, ip: "127.0.0.1"})
-	if filepath.Base(filepath.Dir(raw)) == "Contents" {
-		t.Fatalf("copy of a track outside an export under Contents/: %s", raw)
+	plain := fetched(peerDeck{deckState: deckState{Deck: 3, Key: plainKey, Ext: ".mp3", Name: "plain.mp3"}, ip: "127.0.0.1"})
+	if filepath.Base(filepath.Dir(plain)) == "Contents" {
+		t.Fatalf("copy of a track outside an export under Contents/: %s", plain)
 	}
-	if _, err := os.Stat(raw + ".perf"); !os.IsNotExist(err) {
-		t.Fatalf("perf for an unanalysed track: %v", err)
+	// An unanalysed source track must NOT be published bare for OfflineAnalyzer.
+	rawDeck := peerDeck{deckState: deckState{Deck: 4, Key: rawKey, Ext: ".mp3", Name: "raw.mp3"}, ip: "127.0.0.1"}
+	bs.shadow.mu.Lock()
+	bs.shadowFetchPeer("peer:"+rawKey, rawDeck)
+	bs.shadow.mu.Unlock()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		bs.shadow.mu.Lock()
+		busy, gotPath, cp := bs.shadow.busy["peer:"+rawKey], bs.shadow.files["peer:"+rawKey], bs.shadow.copies["peer:"+rawKey]
+		bs.shadow.mu.Unlock()
+		if !busy {
+			if gotPath != "" {
+				t.Fatalf("unanalysed track was published bare: %s", gotPath)
+			}
+			if cp == nil || cp.err != "no analysis" {
+				t.Fatalf("unanalysed copy err=%v, want \"no analysis\"", cp)
+			}
+			break
+		}
 	}
 }
 
@@ -257,8 +294,9 @@ func TestShadowSharedUSBAndEngineCache(t *testing.T) {
 	b.shadow.dataRoot, b.shadow.mediaRoot = t.TempDir(), t.TempDir()
 	server := httptest.NewServer(b)
 	defer server.Close()
+	roleBefore := fourDeckRolePath
 	fourDeckRolePath = filepath.Join(t.TempDir(), "role")
-	defer func() { fourDeckRolePath = "/run/enginex-assignments/role" }()
+	defer func() { fourDeckRolePath = roleBefore }()
 	if err := os.WriteFile(fourDeckRolePath, []byte("24\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -321,8 +359,9 @@ func TestShadowDeckFromCDJ(t *testing.T) {
 	s := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
 	srv := httptest.NewServer(s)
 	defer srv.Close()
+	roleBefore := fourDeckRolePath
 	fourDeckRolePath = filepath.Join(t.TempDir(), "role")
-	defer func() { fourDeckRolePath = "/run/enginex-assignments/role" }()
+	defer func() { fourDeckRolePath = roleBefore }()
 	os.WriteFile(fourDeckRolePath, []byte("24\n"), 0o644)
 	uiPost(t, srv.URL, "fourDeckWaveform=1&shadowMode=engine")
 	dev := `{"address":"127.0.0.1","name":"CDJ-3000","number":3,"playing":true,"play_position_ms":5000,"pitch":-1.5,"master":true,"sync":true}`
@@ -596,8 +635,9 @@ func TestShadowUDPPushWakesLongPoll(t *testing.T) {
 	bs := New(Config{UIDir: filepath.Join(dirB, "ui"), StateDir: t.TempDir()}, nil)
 	b := httptest.NewServer(bs)
 	defer b.Close()
+	roleBefore := fourDeckRolePath
 	fourDeckRolePath = filepath.Join(t.TempDir(), "role")
-	defer func() { fourDeckRolePath = "/run/enginex-assignments/role" }()
+	defer func() { fourDeckRolePath = roleBefore }()
 	os.WriteFile(fourDeckRolePath, []byte("13\n"), 0o644)
 	os.MkdirAll(filepath.Join(dirB, "ui"), 0o755)
 	uiPost(t, b.URL, "fourDeckWaveform=1&shadowMode=engine")
@@ -749,6 +789,145 @@ func TestTakePeerClearsEjectedDecksAndResetsSeq(t *testing.T) {
 	sh.takePeer("192.0.2.7", []deckState{{Deck: 2, Seq: 500, Key: "n"}}, now.Add(time.Minute))
 	if sh.peerDecks[2].Key != "n" {
 		t.Fatalf("restarted peer dropped: %+v", sh.peerDecks)
+	}
+}
+
+func TestShadowGhostPeerDroppedWithoutGoodbye(t *testing.T) {
+	oldRole := fourDeckRolePath
+	fourDeckRolePath = filepath.Join(t.TempDir(), "role")
+	defer func() { fourDeckRolePath = oldRole }()
+	if err := os.WriteFile(fourDeckRolePath, []byte("12"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	defer s.Close()
+	s.uiMu.Lock()
+	v := s.loadUI()
+	v.FourDeckWaveform = true
+	v.ShadowMode = "engine"
+	if err := s.saveUI(v); err != nil {
+		s.uiMu.Unlock()
+		t.Fatal(err)
+	}
+	s.uiMu.Unlock()
+
+	sh := s.shadow
+	now := time.Now()
+	sh.mu.Lock()
+	sh.peers["192.0.2.7"] = now
+	sh.takePeer("192.0.2.7", []deckState{{Deck: 3, Link: "peer", Key: "a", Playing: true, Seq: 1}}, now)
+	ver := sh.ver
+	sh.mu.Unlock()
+
+	get := func(q string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.shadowGet(w, httptest.NewRequest("GET", "/v1/enginex/shadow"+q, nil))
+		return w
+	}
+
+	w := get(fmt.Sprintf("?role=12&ver=%d&idle=1", ver))
+	if w.Header().Get("X-Shadow-Unchanged") != "" {
+		t.Fatalf("initial active peer returned unchanged: %s", w.Body.String())
+	}
+
+	// Simulate power loss / unplugged cable: 7 s with no updates and no goodbye.
+	staleAt := now.Add(-7 * time.Second)
+	sh.mu.Lock()
+	sh.peers["192.0.2.7"] = staleAt
+	sh.peerTaken["peer"] = staleAt
+	p := sh.peerDecks[3]
+	p.at = staleAt
+	sh.peerDecks[3] = p
+	sh.mu.Unlock()
+
+	w = get(fmt.Sprintf("?role=12&ver=%d&idle=1", ver))
+	if w.Header().Get("X-Shadow-Unchanged") == "1" {
+		t.Fatalf("ghost peer returned X-Shadow-Unchanged instead of unloading: %s", w.Body.String())
+	}
+	var body struct {
+		Decks []deckState `json:"decks"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Decks) != 0 {
+		t.Fatalf("expected empty decks after peer timeout, got %+v", body.Decks)
+	}
+	sh.mu.Lock()
+	_, hasDeck := sh.peerDecks[3]
+	_, hasPeer := sh.peers["192.0.2.7"]
+	newVer := sh.ver
+	sh.mu.Unlock()
+	if hasDeck || hasPeer || newVer == ver {
+		t.Fatalf("ghost peer not pruned: hasDeck=%v hasPeer=%v ver=%d->%d", hasDeck, hasPeer, ver, newVer)
+	}
+}
+
+func TestShadowLivingPeerNotDroppedWhileIdlePausedOrPlaying(t *testing.T) {
+	s := New(Config{UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	defer s.Close()
+
+	// Peer state cycled through idle (no decks), paused, and playing.
+	var peerDecks []deckState
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peer/decks" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"decks": peerDecks})
+	}))
+	defer peerSrv.Close()
+
+	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(peerSrv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := s.shadow
+	sh.mu.Lock()
+	sh.peerPort = port
+	sh.mu.Unlock()
+
+	// Initial discovery via UDP beacon.
+	sh.receive([]byte("EngineX-shadow 1"), host, time.Now())
+
+	// 1. Idle (no decks loaded): HTTP poll keeps peer alive.
+	peerDecks = nil
+	s.shadowPollPeers()
+	sh.mu.Lock()
+	_, idlePeerAlive := sh.peers[host]
+	sh.mu.Unlock()
+	if !idlePeerAlive {
+		t.Fatalf("idle living peer was dropped")
+	}
+
+	// 2. Paused (track loaded, Playing=false): even with a 3s gap between UDP beacons, HTTP poll keeps deck alive.
+	peerDecks = []deckState{{Deck: 3, Link: "peer", Key: "paused-track", Playing: false, Seq: 10}}
+	s.shadowPollPeers()
+	sh.mu.Lock()
+	sh.peers[host] = time.Now().Add(-3 * time.Second) // simulate missed UDP beacon
+	sh.mu.Unlock()
+	s.shadowPollPeers()
+	sh.mu.Lock()
+	pausedDeck, hasPaused := sh.peerDecks[3]
+	_, pausedPeerAlive := sh.peers[host]
+	sh.mu.Unlock()
+	if !hasPaused || pausedDeck.Key != "paused-track" || !pausedPeerAlive {
+		t.Fatalf("paused living peer was dropped: hasPaused=%v peerAlive=%v deck=%+v", hasPaused, pausedPeerAlive, pausedDeck)
+	}
+
+	// 3. Playing (track playing): HTTP poll keeps deck alive.
+	peerDecks = []deckState{{Deck: 3, Link: "peer", Key: "playing-track", Playing: true, Seq: 11}}
+	s.shadowPollPeers()
+	sh.mu.Lock()
+	playingDeck, hasPlaying := sh.peerDecks[3]
+	_, playingPeerAlive := sh.peers[host]
+	sh.mu.Unlock()
+	if !hasPlaying || playingDeck.Key != "playing-track" || !playingPeerAlive {
+		t.Fatalf("playing living peer was dropped: hasPlaying=%v peerAlive=%v deck=%+v", hasPlaying, playingPeerAlive, playingDeck)
 	}
 }
 
@@ -920,5 +1099,203 @@ func TestDisplayFileNameKeepsAnExtensionTheTitleHas(t *testing.T) {
 		if got := displayFileName(c.artist, c.title, c.ext); got != c.want {
 			t.Errorf("displayFileName(%q, %q, %q) = %q, want %q", c.artist, c.title, c.ext, got, c.want)
 		}
+	}
+}
+
+func TestUIDebugTelemetryExposure(t *testing.T) {
+	dir := t.TempDir()
+	uiDir := filepath.Join(dir, "ui")
+	flagFile := filepath.Join(dir, "debug-flag")
+	missingFlag := filepath.Join(dir, "debug-missing")
+	oldLog, oldFlags := shadowDebugLog, shadowDebugFlags
+	shadowDebugLog = filepath.Join(dir, "shadow-debug.log")
+	shadowDebugFlags = [2]string{flagFile, missingFlag}
+	defer func() {
+		shadowDebugLog = oldLog
+		shadowDebugFlags = oldFlags
+	}()
+
+	s := New(Config{UIDir: uiDir, StateDir: t.TempDir()}, nil)
+	defer s.Close()
+
+	getUI := func() uiSettings {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/enginex/ui", nil)
+		req.RemoteAddr = "127.0.0.1:4000"
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/enginex/ui = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var out uiSettings
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Off by default: GET /v1/enginex/ui reports false and debug events write nothing.
+	if got := getUI(); got.DebugTelemetry || s.shadow.dbg.on.Load() {
+		t.Fatalf("telemetry enabled by default: ui=%v dbg=%v", got.DebugTelemetry, s.shadow.dbg.on.Load())
+	}
+	s.shadow.dbg.event("regrid", map[string]any{"deck": 1, "gen": "abc", "id": 1, "sent": true})
+	if _, err := os.Stat(shadowDebugLog); err == nil || len(s.shadow.dbg.lines()) != 0 {
+		t.Fatal("debug event wrote telemetry while off")
+	}
+
+	// Touching the debug flag turns GET /v1/enginex/ui and shadow dbg on without persisting to settings.conf.
+	if err := os.WriteFile(flagFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := getUI(); !got.DebugTelemetry || !s.shadow.dbg.on.Load() {
+		t.Fatalf("flag file did not enable /v1/enginex/ui debugTelemetry: ui=%v dbg=%v", got.DebugTelemetry, s.shadow.dbg.on.Load())
+	}
+	s.uiMu.Lock()
+	persisted := s.loadUI().DebugTelemetry
+	s.uiMu.Unlock()
+	if persisted {
+		t.Fatal("flag file leaked into persisted settings.conf DebugTelemetry")
+	}
+
+	// Removing the flag turns it off; settings.conf debug_telemetry=1 turns it back on.
+	_ = os.Remove(flagFile)
+	if got := getUI(); got.DebugTelemetry || s.shadow.dbg.on.Load() {
+		t.Fatalf("removing flag did not disable telemetry: ui=%v dbg=%v", got.DebugTelemetry, s.shadow.dbg.on.Load())
+	}
+	if err := os.MkdirAll(uiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(uiDir, "settings.conf"), []byte("debug_telemetry=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := getUI(); !got.DebugTelemetry || !s.shadow.dbg.on.Load() {
+		t.Fatalf("settings.conf debug_telemetry=1 did not enable telemetry: ui=%v dbg=%v", got.DebugTelemetry, s.shadow.dbg.on.Load())
+	}
+}
+
+func TestShadowPeerRoleConflict(t *testing.T) {
+	roleBefore := fourDeckRolePath
+	fourDeckRolePath = filepath.Join(t.TempDir(), "role")
+	defer func() { fourDeckRolePath = roleBefore }()
+
+	uiDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(uiDir, "settings.conf"), []byte("four_deck_waveform=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{UIDir: uiDir, StateDir: t.TempDir()}, nil)
+	defer s.Close()
+	s.shadow.model = "SC5000"
+
+	setRole := func(role string) {
+		if err := os.WriteFile(fourDeckRolePath, []byte(role), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPeers := func(peers ...peerDeck) {
+		s.shadow.mu.Lock()
+		defer s.shadow.mu.Unlock()
+		s.shadow.peerDecks = map[int]peerDeck{}
+		for _, p := range peers {
+			s.shadow.peerDecks[p.Deck] = p
+		}
+		s.shadow.ver++
+	}
+	poll := func() (string, struct {
+		Role        string      `json:"role"`
+		Decks       []deckState `json:"decks"`
+		DisplayOnly bool        `json:"displayOnly"`
+		Conflict    []int       `json:"conflict"`
+	}) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/enginex/shadow", nil)
+		req.RemoteAddr = "127.0.0.1:4000"
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/enginex/shadow = %d: %s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Role        string      `json:"role"`
+			Decks       []deckState `json:"decks"`
+			DisplayOnly bool        `json:"displayOnly"`
+			Conflict    []int       `json:"conflict"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Header().Get("X-Shadow-State"), body
+	}
+
+	now := time.Now()
+	cases := []struct {
+		name string
+		role string
+		peer []peerDeck
+		want []int
+	}{
+		{name: "auto_no_conflict_13_vs_24", role: "13", peer: []peerDeck{{deckState: deckState{Deck: 2, Link: "peerB", Key: "k2"}, ip: "192.0.2.2", at: now}, {deckState: deckState{Deck: 4, Link: "peerB"}, ip: "192.0.2.2", at: now}}, want: nil},
+		{name: "left2_right1_no_conflict", role: "2", peer: []peerDeck{{deckState: deckState{Deck: 1, Link: "peerR", Key: "k1"}, ip: "192.0.2.2", at: now}}, want: nil},
+		{name: "right1_left2_no_conflict", role: "1", peer: []peerDeck{{deckState: deckState{Deck: 2, Link: "peerL", Key: "k2"}, ip: "192.0.2.2", at: now}}, want: nil},
+		{name: "role24_vs_role1_no_conflict", role: "24", peer: []peerDeck{{deckState: deckState{Deck: 1, Link: "peerR", Key: "k1"}, ip: "192.0.2.2", at: now}}, want: nil},
+		{name: "both_1", role: "1", peer: []peerDeck{{deckState: deckState{Deck: 1, Link: "peer1", Key: "k1"}, ip: "192.0.2.2", at: now}}, want: []int{1}},
+		{name: "auto_13_sees_peer_1", role: "13", peer: []peerDeck{{deckState: deckState{Deck: 1, Link: "peer1", Key: "k1"}, ip: "192.0.2.2", at: now}}, want: []int{1}},
+		{name: "both_auto_13", role: "13", peer: []peerDeck{{deckState: deckState{Deck: 1, Link: "peer1", Key: "k1"}, ip: "192.0.2.2", at: now}, {deckState: deckState{Deck: 3, Link: "peer1"}, ip: "192.0.2.2", at: now}}, want: []int{1, 3}},
+		{name: "both_2", role: "2", peer: []peerDeck{{deckState: deckState{Deck: 2, Link: "peer2", Key: "k2"}, ip: "192.0.2.2", at: now}}, want: []int{2}},
+		{name: "auto_24_sees_peer_2", role: "24", peer: []peerDeck{{deckState: deckState{Deck: 2, Link: "peer2", Key: "k2"}, ip: "192.0.2.2", at: now}}, want: []int{2}},
+		{name: "both_auto_24", role: "24", peer: []peerDeck{{deckState: deckState{Deck: 2, Link: "peer2", Key: "k2"}, ip: "192.0.2.2", at: now}, {deckState: deckState{Deck: 4, Link: "peer2"}, ip: "192.0.2.2", at: now}}, want: []int{2, 4}},
+		{name: "console_peer_ignored", role: "13", peer: []peerDeck{{deckState: deckState{Deck: 1, Model: "PRIME4", Link: "con1", Key: "k1"}, ip: "192.0.2.3", at: now}}, want: nil},
+	}
+
+	for _, mode := range []string{"cdj", "auto"} {
+		if err := os.WriteFile(filepath.Join(uiDir, "settings.conf"), []byte("four_deck_waveform=1\nshadow_mode="+mode+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				setRole(tc.role)
+				setPeers(tc.peer...)
+				hdr, body := poll()
+				if fmt.Sprint(body.Conflict) != fmt.Sprint(tc.want) {
+					t.Fatalf("role=%s mode=%s conflict=%v, want %v (decks=%+v)", tc.role, mode, body.Conflict, tc.want, body.Decks)
+				}
+				if tc.want != nil {
+					if len(body.Decks) == 0 || body.Decks[0].Src != tc.want[0] {
+						t.Fatalf("role=%s mode=%s remapped deck missing Src=%d: %+v", tc.role, mode, tc.want[0], body.Decks)
+					}
+				}
+				if mode == "cdj" && hdr == "" {
+					t.Fatalf("missing X-Shadow-State header in cdj mode")
+				}
+			})
+		}
+	}
+
+	// X-Shadow-State digest changes when conflict clears (stale/expired peer pruned), and consoles never report conflict.
+	if err := os.WriteFile(filepath.Join(uiDir, "settings.conf"), []byte("four_deck_waveform=1\nshadow_mode=cdj\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setRole("1")
+	setPeers(peerDeck{deckState: deckState{Deck: 1, Link: "peer1", Key: "k1"}, ip: "192.0.2.2", at: time.Now()})
+	hdrConflict, bodyConflict := poll()
+	if len(bodyConflict.Conflict) != 1 || bodyConflict.Conflict[0] != 1 {
+		t.Fatalf("expected conflict [1], got %v", bodyConflict.Conflict)
+	}
+	s.shadow.mu.Lock()
+	p := s.shadow.peerDecks[1]
+	p.at = time.Now().Add(-(shadowPeerDeckTimeout + time.Second))
+	s.shadow.peerDecks[1] = p
+	s.shadow.mu.Unlock()
+	hdrCleared, bodyCleared := poll()
+	if len(bodyCleared.Conflict) != 0 {
+		t.Fatalf("expected expired conflict cleared, got %v", bodyCleared.Conflict)
+	}
+	if hdrCleared == hdrConflict {
+		t.Fatalf("X-Shadow-State did not change when conflict cleared: %s", hdrCleared)
+	}
+
+	s.shadow.model = "PRIME4"
+	setRole("12")
+	setPeers(peerDeck{deckState: deckState{Deck: 1, Link: "peer1", Key: "k1"}, ip: "192.0.2.2", at: time.Now()})
+	_, consoleBody := poll()
+	if len(consoleBody.Conflict) != 0 {
+		t.Fatalf("console must never report peer conflict, got %v", consoleBody.Conflict)
 	}
 }

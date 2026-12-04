@@ -107,6 +107,11 @@ func bundleInstallScript(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	script = bytes.ReplaceAll(script, []byte("@LEGACY_SHELL@"), legacyShell)
+	space := regexp.MustCompile(`(?s)\nSPACE_HELPERS = r"""(.*?)"""`).FindSubmatch(src)
+	if space == nil {
+		t.Fatal("SPACE_HELPERS not found in build-data-bundle.py")
+	}
+	script = bytes.ReplaceAll(script, []byte("@SPACE_HELPERS@"), space[1])
 	// @SWAP_UNDO@ is the real rollback of an interrupted install (BH-G2-4).
 	undo := regexp.MustCompile(`(?s)\nSWAP_UNDO = r"""(.*?)"""`).FindSubmatch(src)
 	if undo == nil {

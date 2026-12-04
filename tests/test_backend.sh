@@ -2,7 +2,13 @@
 # Deployment tests run with private mounts; no host service is changed.
 set -euo pipefail
 if [[ ${1:-} != --private ]]; then
-  exec unshare -m -n --propagation private bash "$0" --private
+  ENGINEX_OUTER_MNTNS=$(readlink /proc/self/ns/mnt) exec unshare -m -n --propagation private bash "$0" --private
+fi
+# --private is the re-exec above. Passed by hand it skips the unshare, and the mounts below would cover
+# /etc, /var/lib and /opt of the host itself: refuse unless the mount namespace really changed.
+if [[ -z ${ENGINEX_OUTER_MNTNS:-} || $(readlink /proc/self/ns/mnt) == "$ENGINEX_OUTER_MNTNS" ]]; then
+  echo "test_backend.sh: --private is this script's own re-exec flag; run the script without arguments" >&2
+  exit 2
 fi
 repo=$(cd "$(dirname "$0")/.." && pwd)
 ip link set lo up
@@ -101,6 +107,7 @@ exit 0
 STUB
 cat > /data/bin/go <<'STUB'
 #!/bin/sh
+printf '%s\n' "$*" >> /data/go-calls
 if [ "$1" = version ]; then echo 'go version go1.27.1 linux/amd64'; exit; fi
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -o ]; then cp /data/relay "$2"; chmod +x "$2"; exit; fi
@@ -123,41 +130,149 @@ reject_stems
 reject_stems --public
 bash "$repo/deploy/one-click-backend.sh" --help > /data/help
 grep -Fq -- '--stems hpss|demucs|auto' /data/help
-mkdir -p /etc/"$legacy_unit-stems" /opt/"$legacy_unit-stems"
-printf 'existing-renderer-token\n' > /etc/"$legacy_unit-stems/token"
-printf '[Service]\n' > "/etc/systemd/system/$legacy_stemsd.service"
-# A baseline deploy/ copy can be supplied when remote-build omits Git history.
-if [[ -n ${BASELINE_BACKEND:-} ]]; then
-  bash "$BASELINE_BACKEND/deploy/one-click-backend.sh" --relay-bin /data/relay > /data/baseline-summary
-  mkdir /data/baseline
-  cp -a /etc /opt /usr/local/bin /var/lib /data/baseline
-fi
-bash "$repo/deploy/one-click-backend.sh" --relay-bin /data/relay > /data/summary
-grep -q 'enginex-relay' /data/summary
-grep -q 'enable --now enginex-stemsd.service' /data/service-calls
-test -f /etc/enginex-stems/token
-grep -q existing-renderer-token /etc/enginex-stems/token
-sha256sum /etc/enginex-stems/token > /data/token-before
-dropin=/etc/systemd/system/enginex-stemsd.service.d/50-demucs.conf
-test ! -e "$dropin"
-test ! -e /opt/enginex-stems/venv
-grep -qx 'Stems backend: hpss' /data/summary
+grep -Fq -- '--stems hpss|demucs|auto|none' /data/help
+grep -Fq 'Default: --stems auto' /data/help
 
-if [[ -n ${BASELINE_BACKEND:-} ]]; then
-  for path in /etc /opt /usr/local/bin /var/lib; do
-    diff --no-dereference -r "/data/baseline/${path##*/}" "$path"
-  done
-  echo 'Default deployment files match baseline byte for byte'
+# Verify Go bootstrap tarfile extraction works both when filter='data' is supported
+# (Python 3.11.4+ / Debian 13+) and when it raises TypeError (Debian 12 Python 3.11.2).
+/usr/bin/python3 - "$repo/deploy/one-click-backend.sh" <<'PYTEST'
+import hashlib, inspect, io, json, pathlib, re, sys, tarfile, tempfile, urllib.request
+
+script = pathlib.Path(sys.argv[1]).read_text()
+match = re.search(r"<<'PYGO'\n(.*?)\nPYGO\b", script, re.S)
+assert match, "PYGO Go bootstrap block not found in one-click-backend.sh"
+pygo_code = match.group(1)
+
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    payload = b"#!/bin/sh\necho go-ok\n"
+    info = tarfile.TarInfo("go/bin/go")
+    info.size = len(payload)
+    info.mode = 0o755
+    tf.addfile(info, io.BytesIO(payload))
+archive_bytes = buf.getvalue()
+archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+releases_bytes = json.dumps([{
+    "stable": True,
+    "files": [{
+        "os": "linux",
+        "arch": "arm64",
+        "kind": "archive",
+        "filename": "go-test.linux-arm64.tar.gz",
+        "sha256": archive_sha,
+    }],
+}]).encode()
+
+def fake_urlopen(url, timeout=None):
+    if url == "https://go.dev/dl/?mode=json":
+        return io.BytesIO(releases_bytes)
+    if url == "https://go.dev/dl/go-test.linux-arm64.tar.gz":
+        return io.BytesIO(archive_bytes)
+    raise AssertionError(f"unexpected URL: {url}")
+
+orig_urlopen = urllib.request.urlopen
+orig_extractall = tarfile.TarFile.extractall
+supports_filter = "filter" in inspect.signature(orig_extractall).parameters
+
+def run_bootstrap(extractall_impl):
+    with tempfile.TemporaryDirectory() as td:
+        old_argv = sys.argv
+        urllib.request.urlopen = fake_urlopen
+        tarfile.TarFile.extractall = extractall_impl
+        try:
+            sys.argv = ["pygo", td, "arm64"]
+            exec(compile(pygo_code, "PYGO", "exec"), {"__name__": "__main__"})
+        finally:
+            sys.argv = old_argv
+            urllib.request.urlopen = orig_urlopen
+            tarfile.TarFile.extractall = orig_extractall
+        extracted = pathlib.Path(td) / "go" / "bin" / "go"
+        assert extracted.read_bytes() == b"#!/bin/sh\necho go-ok\n", "go binary not extracted"
+
+calls = []
+def accept_filter(self, path=".", members=None, *, numeric_owner=False, filter=None):
+    calls.append(filter)
+    if supports_filter:
+        return orig_extractall(self, path, members=members, numeric_owner=numeric_owner, filter=filter)
+    return orig_extractall(self, path, members=members, numeric_owner=numeric_owner)
+
+run_bootstrap(accept_filter)
+assert calls == ["data"], f"expected ['data'], got {calls}"
+
+calls = []
+def reject_filter(self, path=".", members=None, *, numeric_owner=False, **kwargs):
+    if "filter" in kwargs:
+        calls.append(("filter", kwargs["filter"]))
+        raise TypeError("TarFile.extractall() got an unexpected keyword argument 'filter'")
+    calls.append(("plain", None))
+    return orig_extractall(self, path, members=members, numeric_owner=numeric_owner)
+
+run_bootstrap(reject_filter)
+assert calls == [("filter", "data"), ("plain", None)], f"expected fallback sequence, got {calls}"
+PYTEST
+
+# Verify the Go version bootstrap regex covers Go <= 1.20 (including dotless minor versions)
+# and excludes Go >= 1.21 (which uses GOTOOLCHAIN=auto).
+re=$(sed -nE 's/.*\[\[ \$\(go version\) =~ (go1\\\..+) ]].*/\1/p' "$repo/deploy/one-click-backend.sh")
+if [[ -z $re || $re == *$'\n'* ]]; then
+  echo 'Go version bootstrap regex not found in one-click-backend.sh' >&2; exit 1
+fi
+for v in \
+  'go version go1.20.14 linux/amd64' \
+  'go version go1.20 linux/amd64' \
+  'go version go1.20rc2 linux/arm64' \
+  'go version go1.19 linux/amd64' \
+  'go version go1.19.13 linux/amd64' \
+  'go version go1.9.7 linux/amd64' \
+  'go version go1.0 linux/amd64'; do
+  if ! [[ $v =~ $re ]]; then
+    echo "Go bootstrap regex failed to match: $v" >&2; exit 1
+  fi
+done
+for v in \
+  'go version go1.21.0 linux/amd64' \
+  'go version go1.21 linux/amd64' \
+  'go version go1.26.1 linux/amd64' \
+  'go version go1.27.1 linux/arm64' \
+  'go version go1.200.0 linux/amd64'; do
+  if [[ $v =~ $re ]]; then
+    echo "Go bootstrap regex unexpectedly matched: $v" >&2; exit 1
+  fi
+done
+
+# Split mode (--stems none): the relay alone. A home computer's worker on the decks' network, or the deck
+# itself, renders Stems; this server builds, installs and starts no renderer and gives the relay no token.
+none_has_no_stems() {
+  test ! -e /etc/systemd/system/enginex-relay.service.d/50-stems.conf
+  grep -qx 'restart enginex-relay.service' /data/service-calls
+  grep -qx 'is-active --quiet enginex-relay.service' /data/service-calls
+  if awk '/stemsd/ && $0 != "disable --now enginex-stemsd.service" {bad = 1} END {exit !bad}' /data/service-calls ||
+    grep -qs 'cmd/enginex-stemsd' /data/go-calls; then
+    echo '--stems none built, installed or started enginex-stemsd' >&2; exit 1
+  fi
+  grep -qx 'Stems: none on this server (--stems none); decks use a Stems worker on their own network, else their own separator.' /data/summary
+  if grep -Eq '^Stems (backend|CUDA):|loopback port 6596' /data/summary; then
+    echo '--stems none reported a renderer' >&2; exit 1
+  fi
+}
+: > /data/service-calls
+bash "$repo/deploy/one-click-backend.sh" --relay-bin /data/relay --stems none > /data/summary
+none_has_no_stems
+if grep -q stemsd /data/service-calls || [ -e /etc/systemd/system/enginex-stemsd.service ] ||
+  [ -e /etc/enginex-stems ] || [ -e /opt/enginex-stems ]; then
+  echo 'a fresh --stems none server got renderer files or service calls' >&2; exit 1
 fi
 
+# Install venv/pip/GPU/journalctl stubs and a synthetic /proc/meminfo before the first
+# flagless run: the default is --stems auto, which would otherwise install PyTorch/Demucs on >= 8 GB hosts.
 cat > /data/bin/python3 <<'STUB'
 #!/bin/sh
 set -eu
-[ "$1 $2" = '-m venv' ] || exec /usr/bin/python3 "$@"
+[ "${1:-} ${2:-}" = '-m venv' ] || exec /usr/bin/python3 "$@"
 mkdir -p "$3/bin"
 cat > "$3/bin/python3" <<'PYTHON'
 #!/bin/sh
-[ "$1 $2" = '-m pip' ] || exit 2
+[ "${1:-} ${2:-}" = '-m pip' ] || exit 2
 shift 2
 exec pip "$@"
 PYTHON
@@ -174,7 +289,10 @@ case "$*" in
 esac
 case "$*" in
   *whl/cu126*) [ ! -f /data/reject-cu126 ] ;;
-  'install demucs') [ ! -f /data/reject-demucs ] ;;
+  'install demucs')
+    printf '%s\n' "${PIP_ONLY_BINARY:-}" >> /data/pip-only-binary
+    [ ! -f /data/reject-demucs ]
+    ;;
 esac
 STUB
 cat > /data/bin/nvidia-smi <<'STUB'
@@ -201,15 +319,56 @@ one_click_stems() {
 }
 printf 'MemTotal: 8388607 kB\n' > /data/meminfo
 mount --bind /data/meminfo /proc/meminfo
+
+mkdir -p /etc/"$legacy_unit-stems" /opt/"$legacy_unit-stems"
+printf 'existing-renderer-token\n' > /etc/"$legacy_unit-stems/token"
+printf '[Service]\n' > "/etc/systemd/system/$legacy_stemsd.service"
+# A baseline deploy/ copy can be supplied when remote-build omits Git history.
+if [[ -n ${BASELINE_BACKEND:-} ]]; then
+  bash "$BASELINE_BACKEND/deploy/one-click-backend.sh" --relay-bin /data/relay --stems hpss > /data/baseline-summary
+  mkdir /data/baseline
+  cp -a /etc /opt /usr/local/bin /var/lib /data/baseline
+fi
+# Flagless default (--stems auto) with < 8 GB RAM and no GPU resolves to HPSS.
+bash "$repo/deploy/one-click-backend.sh" --relay-bin /data/relay > /data/summary
+grep -q 'enginex-relay' /data/summary
+grep -q 'enable --now enginex-stemsd.service' /data/service-calls
+test -f /etc/enginex-stems/token
+grep -q existing-renderer-token /etc/enginex-stems/token
+sha256sum /etc/enginex-stems/token > /data/token-before
+dropin=/etc/systemd/system/enginex-stemsd.service.d/50-demucs.conf
+test ! -e "$dropin"
+test ! -e /opt/enginex-stems/venv
+test ! -e /data/pip-calls
+grep -qx 'Stems backend: hpss' /data/summary
+
+if [[ -n ${BASELINE_BACKEND:-} ]]; then
+  for path in /etc /opt /usr/local/bin /var/lib; do
+    diff --no-dereference -r "/data/baseline/${path##*/}" "$path"
+  done
+  echo 'Default (< 8 GB) deployment files match HPSS baseline byte for byte'
+fi
+
 one_click_stems auto
 test ! -e "$dropin"
 test ! -e /data/pip-calls
+grep -qx 'Stems backend: hpss' /data/summary
+
+# Flagless default (--stems auto) with >= 8 GB RAM installs HTDemucs without passing --stems.
 printf 'MemTotal: 8388608 kB\n' > /data/meminfo
-one_click_stems auto
+bash "$repo/deploy/one-click-backend.sh" --relay-bin /data/relay > /data/summary
+grep -qx 'install -q --upgrade pip' /data/pip-calls
 grep -Fq 'whl/cpu torch torchaudio' /data/pip-calls
 grep -qx 'install demucs' /data/pip-calls
+grep -qx 'install numpy scipy' /data/pip-calls
 grep -q -- '-python /opt/enginex-stems/venv/bin/python3 -backend demucs$' "$dropin"
 grep -qx 'Environment=TORCH_HOME=/var/lib/enginex-stems/cache' "$dropin"
+grep -qx 'Environment=HF_HOME=/var/lib/enginex-stems/cache' "$dropin"
+cpu_threads=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+case "$cpu_threads" in ''|*[!0-9]*) cpu_threads=1 ;; esac
+[ "$cpu_threads" -lt 1 ] && cpu_threads=1
+[ "$cpu_threads" -gt 8 ] && cpu_threads=8
+grep -qx "Environment=STEMS_TORCH_THREADS=$cpu_threads" "$dropin"
 grep -q 'get_model("htdemucs")' "$dropin"
 if grep -Eq '^(PrivateDevices|DeviceAllow|SupplementaryGroups)=' "$dropin"; then
   echo 'CPU drop-in changed GPU sandbox settings' >&2; exit 1
@@ -220,6 +379,7 @@ cp "$dropin" /data/cpu-dropin
 one_click_stems demucs
 cmp "$dropin" /data/cpu-dropin
 grep -qx 'install --index-url https://download.pytorch.org/whl/cpu torch torchaudio' /data/pip-calls
+grep -qx 'sphn' /data/pip-only-binary
 
 printf '12.0\n' > /data/compute-cap
 printf 'MemTotal: 8388607 kB\n' > /data/meminfo
@@ -275,6 +435,24 @@ test -f "${dropin%/*}/90-local.conf"
 test -x /opt/enginex-stems/venv/bin/python3
 sha256sum -c /data/token-before
 grep -qx 'Stems backend: hpss' /data/summary
+
+# --stems none on a server that had Stems: the renderer stops and the relay loses its token drop-in; the
+# renderer's files, token and operator drop-ins stay, and any other mode brings Stems back.
+: > /data/service-calls
+: > /data/go-calls
+bash "$repo/deploy/one-click-backend.sh" --relay-bin /data/relay --stems none > /data/summary
+grep -qx 'disable --now enginex-stemsd.service' /data/service-calls
+none_has_no_stems
+sha256sum -c /data/token-before
+test -x /opt/enginex-stems/enginex-stemsd
+test -f "${dropin%/*}/90-local.conf"
+grep -q -- '-public https://keep.example' /etc/systemd/system/enginex-relay.service
+one_click_stems hpss
+grep -q 'enable --now enginex-stemsd.service' /data/service-calls
+grep -q 'cmd/enginex-stemsd' /data/go-calls
+test -f /etc/systemd/system/enginex-relay.service.d/50-stems.conf
+grep -qx 'Stems backend: hpss' /data/summary
+sha256sum -c /data/token-before
 
 mkdir -p /opt/enginex-amd /opt/wrapper-lite
 touch /opt/enginex-amd/enginex-amd.py /opt/enginex-amd/enginex-am-login.py

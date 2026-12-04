@@ -33,7 +33,7 @@ def js_body(text, marker):
 class UiModBH2Test(unittest.TestCase):
     def test_spotify_root_categories_compact_both_stock_spellings_279(self):
         bp = load_build_packs()
-        for root in ("Skins/Embedded/", "Skins/EmbeddedCommon/"):
+        for root in ("Skins/Embedded/",):
             bp.ROOT = root
             edits = bp.edits(False)
             key = root + "Views/BrowseView/Components/BreadcrumbView/BreadcrumbStackView.qml"
@@ -89,7 +89,7 @@ row=null; tick(); assert.equal(pushed,1); assert.equal(stopped,1); assert.equal(
 
     def test_connected_accounts_dialog_suppressed_for_custom_services_bh2_a6_2(self):
         bp = load_build_packs()
-        for root in ("Skins/Embedded/", "Skins/EmbeddedCommon/"):
+        for root in ("Skins/Embedded/",):
             bp.ROOT = root
             edits = bp.edits(False)
             key = root + "Views/Streaming/StreamingConnectedAccountsDialog.qml"
@@ -118,7 +118,6 @@ row=null; tick(); assert.equal(pushed,1); assert.equal(stopped,1); assert.equal(
         bp = load_build_packs()
         for root, focus_node in (
             ("Skins/Embedded/", "Skins/Embedded/StateNodes/EmbeddedControlFocusNode.qml"),
-            ("Skins/EmbeddedCommon/", "Skins/EmbeddedCommon/StateNodes/EmbeddedCommonControlFocusNode.qml"),
         ):
             bp.ROOT = root
             edits = bp.edits(False)
@@ -179,7 +178,7 @@ assert.deepStrictEqual(opened, ["spotify"]);
 
     def test_breadcrumb_stack_view_bounds_encoder_above_hidden_rows_bh2_a6_6(self):
         bp = load_build_packs()
-        for root in ("Skins/Embedded/", "Skins/EmbeddedCommon/"):
+        for root in ("Skins/Embedded/",):
             bp.ROOT = root
             edits = bp.edits(False)
             stack_key = root + "Views/BrowseView/Components/BreadcrumbView/BreadcrumbStackView.qml"
@@ -195,7 +194,7 @@ assert.deepStrictEqual(opened, ["spotify"]);
 
     def test_connected_source_clears_sc_tidal_row_on_destruction_bh2_a6_7(self):
         bp = load_build_packs()
-        for root in ("Skins/Embedded/", "Skins/EmbeddedCommon/"):
+        for root in ("Skins/Embedded/",):
             bp.ROOT = root
             edits = bp.edits(False)
             key = root + "Views/BrowserSource/ConnectedSource.qml"
@@ -208,7 +207,8 @@ assert.deepStrictEqual(opened, ["spotify"]);
         edits = bp.edits(False)
         key = "Skins/EngineOS/UI/CompositeControls/Deck/DeckItem/AutoLoop.qml"
         joined = "\n".join(new for _old, new in edits[key])
-        self.assertIn("readonly property bool showText: Config.device.hasAutoLoop || scLoop", joined)
+        # 5.4.0's stock showText reads loopEnabled, which the patch binds to scLoop.
+        self.assertIn("readonly property bool loopEnabled: scLoop", joined)
 
     def test_jp07_sync_indicator_guards_null_controller_bh2_a6_11(self):
         bp = load_build_packs()
@@ -222,7 +222,7 @@ assert.deepStrictEqual(opened, ["spotify"]);
 
     def test_other_updates_hidden_to_prevent_stock_reflash_bh2_a6_12(self):
         bp = load_build_packs()
-        for root in ("Skins/Embedded/", "Skins/EmbeddedCommon/"):
+        for root in ("Skins/Embedded/",):
             bp.ROOT = root
             edits = bp.edits(False)
             key = root + "Views/ControlCenter/Tabs/Preferences/Entries/OtherUpdates.qml"
@@ -231,7 +231,7 @@ assert.deepStrictEqual(opened, ["spotify"]);
             self.assertIn("visible: false", joined)
             self.assertIn("model: []", joined)
 
-        for ver in ("5.0.4", "5.3.0"):
+        for ver in ("5.4.0",):
             qrc = LAB / ver / "qrc"
             if not qrc.is_dir():
                 continue

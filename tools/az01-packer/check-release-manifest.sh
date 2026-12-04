@@ -6,8 +6,7 @@
 # as complete and the deck or installer would refuse that artifact. Names are compared whole
 # (an entry for X-Update.img.bak is not an entry for X-Update.img), every file of an artifact
 # class in the directory must be listed, every entry must be an artifact the directory has, and the
-# counts must be those of the release. 5.3.0.4/5.3.0.5 have 16 images, 8 legacy data bundles and
-# 4 installers; later releases retire the bundles: ENGINEX_EXPECT_BUNDLES=0.
+# counts must be those of the release (16 images, 4 installers; legacy data bundles retired, #215).
 set -eu
 OUT=$(cd "${1:?release output directory}" && pwd)
 fail() { echo "check-release-manifest: $*" >&2; exit 1; }
@@ -45,6 +44,6 @@ for f in "$OUT"/*-Update.img "$OUT"/*-Data-Bundle.tar.gz "$OUT"/EngineX-Installe
 done
 count() { printf '%s\n' "$NAMES" | grep -c -- "$1" || true; }
 [ "$(count '-Update\.img$')" = "${ENGINEX_EXPECT_UPDATE_IMG:-16}" ] || fail "expected ${ENGINEX_EXPECT_UPDATE_IMG:-16} *-Update.img in SHA256SUMS.txt, found $(count '-Update\.img$')"
-[ "$(count '-Data-Bundle\.tar\.gz$')" = "${ENGINEX_EXPECT_BUNDLES:-8}" ] || fail "expected ${ENGINEX_EXPECT_BUNDLES:-8} *-Data-Bundle.tar.gz in SHA256SUMS.txt, found $(count '-Data-Bundle\.tar\.gz$')"
+[ "$(count '-Data-Bundle\.tar\.gz$')" = "${ENGINEX_EXPECT_BUNDLES:-0}" ] || fail "expected ${ENGINEX_EXPECT_BUNDLES:-0} *-Data-Bundle.tar.gz in SHA256SUMS.txt, found $(count '-Data-Bundle\.tar\.gz$')"
 [ "$(count '^EngineX-Installer-')" = "${ENGINEX_EXPECT_INSTALLERS:-4}" ] || fail "expected ${ENGINEX_EXPECT_INSTALLERS:-4} EngineX-Installer-* in SHA256SUMS.txt, found $(count '^EngineX-Installer-')"
 echo "check-release-manifest: $(printf '%s\n' "$NAMES" | grep -c .) entries for $TAG, complete"

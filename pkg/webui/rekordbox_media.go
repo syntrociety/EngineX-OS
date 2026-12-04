@@ -57,6 +57,10 @@ func (s *Server) rbxPlayers() []prolink.Device {
 	s.uiMu.Lock()
 	on := s.loadUI().ProlinkShare
 	s.uiMu.Unlock()
+	return s.rbxPlayersIf(on)
+}
+
+func (s *Server) rbxPlayersIf(on bool) []prolink.Device {
 	if !on {
 		return nil
 	}

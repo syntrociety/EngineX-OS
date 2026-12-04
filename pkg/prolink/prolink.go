@@ -568,6 +568,9 @@ func (d *Discovery) CachedAnalysis(dev Device) (*rekordbox.Analysis, string, str
 	host := net.ParseIP(dev.Address)
 	if dev.SourcePlayer != dev.Number {
 		host = d.hostIP(dev.SourcePlayer)
+		if host == nil && strings.HasPrefix(strings.ToUpper(dev.Name), "XDJ-") {
+			host = net.ParseIP(dev.Address)
+		}
 	}
 	if d.media != nil {
 		return d.media.CachedAnalysis(dev, host)
@@ -790,6 +793,9 @@ func (d *Discovery) Observe(device Device) Device {
 		host = net.ParseIP(device.Address)
 		if device.SourcePlayer != device.Number {
 			host = d.hostIP(device.SourcePlayer)
+			if host == nil && strings.HasPrefix(strings.ToUpper(device.Name), "XDJ-") {
+				host = net.ParseIP(device.Address)
+			}
 		}
 		cacheKey = fmt.Sprintf("%s:%d:%d:%d", host, device.SourcePlayer, device.SourceSlot, device.TrackID)
 		mediaOn := d.media.allowed()
@@ -844,6 +850,9 @@ func (d *Discovery) Observe(device Device) Device {
 				}
 				if len(device.Beats) == 0 {
 					device.Beats = cached.beats
+				}
+				if len(device.fullBeats) == 0 && cached.analysis != nil {
+					device.fullBeats = cached.analysis.Beats
 				}
 				if device.DurationMS == 0 {
 					device.DurationMS = cached.durationMS
@@ -998,13 +1007,9 @@ func (d *Discovery) Listen(ctx context.Context, address net.IP, notify func(Devi
 			defer wg.Done()
 			b := make([]byte, 2048)
 			for {
-				_ = c.SetReadDeadline(time.Now().Add(time.Second))
 				n, addr, e := c.ReadFromUDP(b)
 				if ctx.Err() != nil {
 					return
-				}
-				if ne, ok := e.(net.Error); ok && ne.Timeout() {
-					continue
 				}
 				if e != nil {
 					errs <- e

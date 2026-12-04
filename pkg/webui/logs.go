@@ -58,8 +58,9 @@ const (
 
 var (
 	// Drop the whole journal message, including multiline/escaped payloads, when
-	// it mentions credentials. This deliberately prefers privacy over detail.
-	sensitiveLog = regexp.MustCompile(`(?i)[a-z0-9_-]*(?:token|arl|password|passwd|passphrase|pwd|cookie|authorization|bearer|credential|signature|jwt|secret|api[ _-]?key|access[ _-]?code|psk|email)[a-z0-9_-]*|\b(?:music_u|session|sid)\b`)
+	// it carries a credential key-value/header or Bearer token. Non-secret prose
+	// ("early", "token refresh failed", "session expired") is preserved.
+	sensitiveLog = regexp.MustCompile(`(?i)(?:(?:[a-z0-9_-]*(?:token|password|passwd|passphrase|pwd|cookie|authorization|credential|signature|jwt|secret|api[ _-]?key|access[ _-]?code|psk|email)[a-z0-9_-]*|\b(?:[a-z0-9]+[_-])*(?:deezer)?arl(?:[_-][a-z0-9]+)*|\b(?:[a-z0-9]+[_-])*(?:music_u|session|sid)(?:[_-]?id)?)\b\\?["']?\s*[:=]\s*\S|\bbearer\s+\S+)`)
 	emailLog     = regexp.MustCompile(`(?i)\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b`)
 	encodedLog   = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
 	logQuery     = regexp.MustCompile(`([?&][a-zA-Z0-9_.%~-]+=)[^&\s<>"']*`)
@@ -168,7 +169,12 @@ func (s *Server) downloadLogs(w http.ResponseWriter, r *http.Request) {
 	defer s.logsMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	storage, storageLimited, err := readJournal(ctx, s.cfg.AccessToken, logStorageUnits, logStorageLines, logStorageLimit)
+	header := []byte(formatAudioXrunsHeader(readAudioXruns()))
+	storageLimit := logStorageLimit
+	if rem := logDownloadLimit - len(header); storageLimit > rem {
+		storageLimit = rem
+	}
+	storage, storageLimited, err := readJournal(ctx, s.cfg.AccessToken, logStorageUnits, logStorageLines, storageLimit)
 	if err != nil {
 		fail(w, 500, errors.New("could not read logs"))
 		return
@@ -176,7 +182,8 @@ func (s *Server) downloadLogs(w http.ResponseWriter, r *http.Request) {
 	if storageLimited && len(storage) > 0 {
 		storage = append(storage, logTruncated...)
 	}
-	body, limited, err := readJournal(ctx, s.cfg.AccessToken, logEngineUnits, "--lines=5000", logDownloadLimit-len(storage))
+	engineLimit := logDownloadLimit - len(header) - len(storage)
+	body, limited, err := readJournal(ctx, s.cfg.AccessToken, logEngineUnits, "--lines=5000", engineLimit)
 	if err != nil {
 		fail(w, 500, errors.New("could not read logs"))
 		return
@@ -184,17 +191,21 @@ func (s *Server) downloadLogs(w http.ResponseWriter, r *http.Request) {
 	if limited {
 		body = append(body, logTruncated...)
 	}
-	body = append(storage, body...)
+	out := make([]byte, 0, len(header)+len(storage)+len(body))
+	out = append(out, header...)
+	out = append(out, storage...)
+	out = append(out, body...)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="enginex-logs.txt"`)
-	w.Write(body)
+	w.Write(out)
 }
 
-// readJournal exports the last 30 minutes of units, newest first, within limit bytes.
+// readJournal exports the current boot's units, newest first, within limit bytes
+// (without wall-clock --since/--until filters that drop pre-NTP boot logs).
 func readJournal(ctx context.Context, accessCode string, units []string, lines string, limit int) ([]byte, bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	args := []string{"--no-pager", "--quiet", "--all", "--reverse", "--boot", "--since=-30min", "--until=now", lines, "--output=json"}
+	args := []string{"--no-pager", "--quiet", "--all", "--reverse", "--boot", lines, "--output=json"}
 	for _, u := range units {
 		args = append(args, "--unit="+u)
 	}

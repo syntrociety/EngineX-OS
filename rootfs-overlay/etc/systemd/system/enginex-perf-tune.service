@@ -1,6 +1,6 @@
 [Unit]
 Description=EngineX RK3288 dynamic clocks, storage read-ahead and USB power
-After=local-fs.target
+After=local-fs.target enginex-prepare.service
 
 [Service]
 Type=oneshot

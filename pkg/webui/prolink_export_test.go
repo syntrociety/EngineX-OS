@@ -146,6 +146,45 @@ func TestProlinkExportStartsWhenUSBArrives(t *testing.T) {
 	}
 }
 
+func TestRetryExportWakesOnProlinkWakeSignal(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "usb")
+	uiDir := t.TempDir()
+	cfg := Config{
+		UIDir:    uiDir,
+		StateDir: t.TempDir(),
+		ProlinkExport: prolink.ExportConfig{
+			Root:          root,
+			IP:            net.IPv4(127, 64, 0, 9),
+			MAC:           net.HardwareAddr{2, 0, 0, 0, 0, 9},
+			DBAddr:        "127.64.0.9:0",
+			PortmapAddr:   "127.64.0.9:0",
+			DiscoveryAddr: "127.64.0.9:0",
+			StatusAddr:    "127.64.0.9:0",
+			AnnounceAddr:  "127.64.0.9:9",
+			BeatAddr:      "127.64.0.9:0",
+			ProbeDuration: time.Millisecond,
+		},
+	}
+	ui := New(cfg, nil)
+	defer ui.Close()
+	if ui.tryExport() {
+		t.Fatal("tryExport should report false while ProlinkShare is off")
+	}
+	testfixture.Export(t, root)
+	ui.uiMu.Lock()
+	if err := os.WriteFile(filepath.Join(uiDir, "settings.conf"), []byte("prolink_share=1\n"), 0o600); err != nil {
+		ui.uiMu.Unlock()
+		t.Fatal(err)
+	}
+	ui.uiMu.Unlock()
+	ui.wakeProlinkExport()
+	for until := time.Now().Add(2 * time.Second); !ui.prolinkExport.Status().Enabled; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("retryExport did not wake on prolinkWake signal")
+		}
+	}
+}
+
 // #217: a console's Line In CDJ has no Engine deck that takes master from ours,
 // so Engine always has one of our decks as master. MASTER pressed on another of
 // our decks asks the CDJ for the link's master again.
@@ -273,13 +312,19 @@ func TestLinkMasterTakenBackWhenNobodyHoldsIt(t *testing.T) {
 		ask := packet(0x26, 0x28, 11)
 		ask[0x1f], ask[0x21], ask[0x23], ask[0x27] = 1, 2, 4, 2
 		beat.WriteToUDP(ask, &net.UDPAddr{IP: net.IPv4(127, 64, 0, 5), Port: 50001})
-		beat.SetReadDeadline(time.Now().Add(time.Second))
-		b := make([]byte, 64)
-		if n, _, err := beat.ReadFromUDP(b); err != nil || n != 0x2c || b[10] != 0x27 {
-			t.Skipf("no answer to the request (beat port of the export in use?): %v", err)
+		// Our playing master deck sends beat packets (0x28) to the same port: read past
+		// them. One read used to get a beat packet, and the test skipped itself on
+		// every machine.
+		for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
+			beat.SetReadDeadline(until)
+			b := make([]byte, 128)
+			if n, _, err := beat.ReadFromUDP(b); err == nil && n == 0x2c && b[10] == 0x27 {
+				cdjStatus(0xa4)
+				ours(false, "the CDJ took master")
+				return
+			}
 		}
-		cdjStatus(0xa4)
-		ours(false, "the CDJ took master")
+		t.Fatal("no answer to the master request")
 	}
 	take()
 	// The CDJ lets go of master (its status no longer claims it) and nobody else has it.

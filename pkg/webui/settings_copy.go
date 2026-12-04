@@ -13,18 +13,29 @@ import (
 )
 
 var copyUIBools = []string{
-	"engineLighting", "autoAnalyze", "masterLimiter", "autoGain", "hifiOutput",
+	"engineLighting", "autoAnalyze", "masterLimiter", "autoGain",
 	"fourDeckWaveform", "pairedView", "prolinkWaveform", "upfaderEcho",
 	"browserDualColumn", "tracklistWaveform", "cueCountdown", "swapLoopOrder",
-	"stemsEqMode", "beatJumpPads", "sdHighSpeed",
+	"stemsEqMode", "beatJumpPads", "sdHighSpeed", "rollHideTriplets",
 }
 
 var copyUIEnums = map[string][]string{
 	"language": uiLanguages, "waveform": uiWaveforms, "shadowMode": uiShadowModes,
 	"quality":        uiQualities,
 	"spotifySource":  uiSpotifySources,
+	"stemsTarget":    uiStemsTargets,
 	"streamSortRole": uiStreamSortRoles, "streamSortOrder": uiStreamSortOrders,
 	"pioneerFx": uiPioneerFxModes, "fxTimeMode": uiFxTimeModes,
+	"deckBarAction": uiDeckBarActions,
+}
+
+// copyUILists are the fixed-length string lists: exactly count entries, each one of choices.
+var copyUILists = map[string]struct {
+	count   int
+	choices []string
+}{
+	"mixstreamFx":  {len(uiMixstreamFxDefaults), uiMixstreamFxChoices},
+	"padModeSlots": {len(uiPadModeSlotDefaults), uiPadModeSlotChoices},
 }
 
 var copyUINumbers = map[string]func(float64) bool{
@@ -37,7 +48,8 @@ var copyUINumbers = map[string]func(float64) bool{
 }
 
 func copyUIAllowed(key string) bool {
-	return slices.Contains(copyUIBools, key) || copyUIEnums[key] != nil || copyUINumbers[key] != nil
+	_, list := copyUILists[key]
+	return slices.Contains(copyUIBools, key) || copyUIEnums[key] != nil || copyUINumbers[key] != nil || list
 }
 
 func copyUIExport(v uiSettings) map[string]json.RawMessage {
@@ -46,6 +58,12 @@ func copyUIExport(v uiSettings) map[string]json.RawMessage {
 	_ = json.Unmarshal(b, &all)
 	for key := range all {
 		if !copyUIAllowed(key) {
+			delete(all, key)
+		}
+	}
+	// A list that was never set (nil) is absent, not null: the destination keeps its own.
+	for key := range copyUILists {
+		if string(all[key]) == "null" {
 			delete(all, key)
 		}
 	}
@@ -60,13 +78,15 @@ func copyUISupported(key, board string) bool {
 	case "stemsEqMode":
 		return c.StemsEq
 	case "beatJumpPads":
-		return c.BeatJumpPads
-	case "pairedView", "hifiOutput":
+		return true // Mixstream's on-screen bank; every other board's Shift + LOOP pad mode
+	case "pairedView":
 		return playerBoards[board]
 	case "fourDeckWaveform", "shadowMode":
 		return c.FourDeck
 	case "sdHighSpeed":
 		return c.SDHighSpeed
+	case "stemsTarget":
+		return c.RemoteStems
 	}
 	return true
 }
@@ -91,6 +111,12 @@ func copyUIMerge(current uiSettings, values map[string]json.RawMessage, board st
 		} else if enums := copyUIEnums[key]; enums != nil {
 			var v string
 			valid = json.Unmarshal(raw, &v) == nil && slices.Contains(enums, v)
+		} else if list, ok := copyUILists[key]; ok {
+			var v []string
+			valid = json.Unmarshal(raw, &v) == nil && len(v) == list.count
+			for _, entry := range v {
+				valid = valid && slices.Contains(list.choices, entry)
+			}
 		} else {
 			var v any
 			if json.Unmarshal(raw, &v) == nil {
@@ -113,9 +139,7 @@ func copyUIMerge(current uiSettings, values map[string]json.RawMessage, board st
 	if err := json.Unmarshal(b, &result); err != nil {
 		return current, nil, err
 	}
-	if !result.FourDeckWaveform {
-		result.PairedView = false
-	}
+	result.PairedView = false
 	sort.Strings(skipped)
 	return result, skipped, nil
 }
@@ -151,25 +175,27 @@ func restoreCopyFile(path string, snap copyFileSnapshot) error {
 		}
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".settings-copy-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = f.Chmod(snap.Mode); err == nil {
-		_, err = f.Write(snap.Bytes)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return retryAfterReap(customDirFromStatePath(path), func() error {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(filepath.Dir(path), ".settings-copy-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		if err = f.Chmod(snap.Mode); err == nil {
+			_, err = f.Write(snap.Bytes)
+		}
+		if err == nil {
+			err = f.Sync()
+		}
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		return os.Rename(f.Name(), path)
+	})
 }

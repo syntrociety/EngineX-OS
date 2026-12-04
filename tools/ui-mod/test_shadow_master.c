@@ -1,4 +1,4 @@
-// Native ARMv7 test using the stock 5.3.0 Engine as the anchor fixture.
+// Native ARMv7 test using the stock 5.4.0 Engine as the anchor fixture.
 #define ENGINE_UI_HOOK_TEST
 int hook_test_engine;
 #include "engine_ui_hook.c"
@@ -6,20 +6,20 @@ int hook_test_engine;
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    const size_t page = (size_t)sysconf(_SC_PAGESIZE), site = 0x16fbc38, size = site + 16;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE), site = 0x17e140c, size = site + 16;
     uchar *image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(image != MAP_FAILED);
     int fd = open(argv[1], O_RDONLY);
     assert(fd >= 0 && pread(fd, image + site, 16, site) == 16);
     close(fd);
     for (unsigned i = 0; i < sizeof engine_builds / sizeof *engine_builds; i++)
-        if (!strcmp(engine_builds[i].name, "5.3.0")) build = &engine_builds[i];
+        if (!strcmp(engine_builds[i].name, "5.4.0")) build = &engine_builds[i];
     assert(build);
     const struct engine_build *stock = build;
     prepare_shadow_sync_play((uintptr_t)image, page);
     assert(!shadow_sync_play_jump[1]);
     four_deck_pad_on = 1;
-    build = &engine_builds[0];
+    build = &engine_builds[1];
     assert(build != stock);
     prepare_shadow_sync_play((uintptr_t)image, page);
     assert(!shadow_sync_play_jump[1]);

@@ -53,9 +53,9 @@ func OpenLibrary(path string) (*Library, error) {
 	l := &Library{db: db, root: filepath.Dir(filepath.Dir(filepath.Dir(abs)))}
 	var major, minor, patch int
 	err = db.QueryRow("SELECT uuid,schemaVersionMajor,schemaVersionMinor,schemaVersionPatch FROM Information").Scan(&l.uuid, &major, &minor, &patch)
-	if err != nil || l.uuid == "" || major != 3 || minor != 0 || patch != 2 {
+	if err != nil || l.uuid == "" || !enginedb.SupportedSchema(major, minor, patch) {
 		db.Close()
-		return nil, errors.New("library: expected an Engine 5.0.4 Database2 schema 3.0.2 with UUID")
+		return nil, fmt.Errorf("library: expected an Engine Database2 schema %s with UUID", enginedb.SupportedSchemas)
 	}
 	return l, nil
 }

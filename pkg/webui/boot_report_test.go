@@ -211,6 +211,26 @@ func TestBootReportUnsupportedRenameKeepsUserFiles(t *testing.T) {
 	}
 }
 
+// When internal storage is full, the prepare step says so in one line. That line is in the journal of
+// enginex-prepare.service, which the start-up report carries; the report's redaction must keep it.
+func TestBootReportKeepsThePrepareStepsFullStorageLine(t *testing.T) {
+	source, err := os.ReadFile("../../tools/az01-packer/az01_packer.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(source, []byte("enginex-prepare: internal storage is full (")) {
+		t.Fatal("the prepare script no longer writes the full-storage line this test follows")
+	}
+	line := "enginex-prepare: internal storage is full (12288 KiB free); not written: SSH keys, UI packs, time zone"
+	raw, err := json.Marshal(map[string]string{"_SYSTEMD_UNIT": "enginex-prepare.service", "MESSAGE": line})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bootJournal(raw, nil); got != "enginex-prepare.service: "+line+"\n" {
+		t.Fatalf("the start-up report must carry the full-storage line unchanged, got %q", got)
+	}
+}
+
 func TestBootKernelRecordsDiscardSecretsAndLeadingFragments(t *testing.T) {
 	body := bootKernelRecords("truncated-sensitive-value\n[ 1.000] usb SerialNumber: device-identity\ncontinuation-identity\n[ 2.000] safe kernel event\n", nil)
 	for _, value := range []string{"truncated-sensitive-value", "device-identity", "continuation-identity"} {
@@ -463,5 +483,77 @@ func TestBootReportKernelFilesystemIdentifiers(t *testing.T) {
 	}
 	if !strings.Contains(got, "Engine startup ready") {
 		t.Fatal("unrelated kernel record was lost")
+	}
+}
+
+func TestBootReportFallsBackToGuardRunDirWhenDataFull(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "ui")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(root, "run-guard")
+	t.Setenv("ENGINEX_GUARD_RUN_DIR", runDir)
+	putBootTestFile(t, dir, "boot-stage", "ui-ready-timeout\n")
+
+	// Normal saves on healthy storage must keep all historical boot reports (never prune on save).
+	logsDir := filepath.Join(root, "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldReports := []string{
+		"EngineX-boot-report-20260101T000000.000000000Z.txt",
+		"EngineX-boot-report-20260102T000000.000000000Z.txt",
+		"EngineX-boot-report-20260103T000000.000000000Z.txt",
+		"EngineX-boot-report-20260104T000000.000000000Z.txt",
+	}
+	for _, name := range oldReports {
+		if err := os.WriteFile(filepath.Join(logsDir, name), []byte("EngineX boot report (sanitized)\nUTC: 2026-01-01T00:00:00Z\nEngineX: 5.3.0.5\nStock Engine: 5.3.0\nModel: PRIME4G2\nStage: ui-ready-timeout\n\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	in, _, _ := reportTestInputs(t)
+	in.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "dmesg" {
+			return []byte("[ 1.000] kernel tail ok\n"), nil
+		}
+		msg, _ := json.Marshal(map[string]string{"_SYSTEMD_UNIT": "engine-guardian.service", "MESSAGE": "ui-ready-timeout"})
+		return append(msg, '\n'), nil
+	}
+	if err := writeBootReport(dir, t.TempDir(), in); err != nil {
+		t.Fatalf("healthy writeBootReport: %v", err)
+	}
+	for _, oldName := range oldReports {
+		if _, err := os.Stat(filepath.Join(logsDir, oldName)); err != nil {
+			t.Fatalf("normal boot report save pruned historical report %s: %v", oldName, err)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "boot-report-latest")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate /data ENOSPC when persisting report files: falls back cleanly to ENGINEX_GUARD_RUN_DIR.
+	prev := writeBootErrForTest
+	writeBootErrForTest = func(targetDir, _ string) error {
+		if targetDir == dir || targetDir == logsDir {
+			return unix.ENOSPC
+		}
+		return nil
+	}
+	t.Cleanup(func() { writeBootErrForTest = prev })
+
+	if err := writeBootReport(dir, t.TempDir(), in); err != nil {
+		t.Fatalf("writeBootReport with guard run fallback: %v", err)
+	}
+	name, body, err := existingBootReport(dir)
+	if err != nil {
+		t.Fatalf("existingBootReport: %v", err)
+	}
+	if !strings.Contains(string(body), "ui-ready-timeout") {
+		t.Fatalf("fallback boot report missing ui-ready-timeout:\n%s", body)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "logs", name)); err != nil {
+		t.Fatalf("expected fallback report in runDir logs: %v", err)
 	}
 }

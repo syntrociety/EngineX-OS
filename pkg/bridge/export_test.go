@@ -2,91 +2,110 @@ package bridge
 
 import (
 	"context"
+	"fmt"
+	"hash/fnv"
 	"path/filepath"
-	"sync"
+	"testing"
 	"time"
 
 	"github.com/Cd1s/EngineX-OS/pkg/compat"
-	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
+	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
 )
 
-// FinishPublishForTest exposes finishPublish to the external test package.
-func FinishPublishForTest(dir string) error { return finishPublish(dir, stateName, "m.db") }
-
-// ExportReadsForTest reports how often the drive's export was read.
-func ExportReadsForTest() int64 { return exportReads.Load() }
-
-// SetLargeExportForTest makes every export one too large to import or update while the mount
-// waits: first imports and updates go on in the background (#301).
-func SetLargeExportForTest() func() {
-	oldAttempt, oldPublish := attemptExportBytes, maxPublishExportBytes
-	attemptExportBytes, maxPublishExportBytes = -1, -1
-	return func() { attemptExportBytes, maxPublishExportBytes = oldAttempt, oldPublish }
+// CueWatcherForTest watches explicit mounts without consulting mountinfo.
+func CueWatcherForTest(sticks []string, quiet, retry time.Duration) *CueWatcher {
+	w := NewCueWatcher(filepath.Dir(sticks[0]))
+	w.quiet, w.retry, w.poll, w.useMountWatch = quiet, retry, 100*time.Millisecond, false
+	w.mounts = func() []string { return sticks }
+	return w
 }
 
-// SlowExportReadForTest makes each export read take d and shortens the mount
-// read budget to budget, until the returned function restores both.
-func SlowExportReadForTest(d, budget time.Duration) func() {
-	oldAfter, oldBudget := afterExportRead, mountReadBudget
-	afterExportRead, mountReadBudget = func() { time.Sleep(d) }, budget
-	return func() { afterExportRead, mountReadBudget = oldAfter, oldBudget }
+// CountLibraryReadsForTest counts the export library reads of every write-back pass from now until
+// the test ends (see libraryReadsForTest).
+func CountLibraryReadsForTest(t testing.TB) func() int64 { return libraryReadsForTest(t) }
+
+type CuePass = func(context.Context, string, WriteBackOptions) (WriteBackResult, error)
+
+func WrapCuePassForTest(w *CueWatcher, wrap func(next CuePass) CuePass) { w.pass = wrap(w.pass) }
+
+func SetCueRunDirForTest(dir string) func() {
+	oldFlag := setUSBPreparingFlagPath(filepath.Join(dir, "enginex-usb-preparing"))
+	oldEject := cueEjectingDir
+	cueEjectingDir = dir
+	return func() {
+		setUSBPreparingFlagPath(oldFlag)
+		cueEjectingDir = oldEject
+	}
 }
 
-// HoldExportReadForTest keeps an export read from ending: reading is closed once
-// rb-bridge is in it, and the read goes on after release. restore puts the hook back
-// once nothing reads any more.
-func HoldExportReadForTest() (reading <-chan struct{}, release, restore func()) {
-	old := afterExportRead
-	in, out := make(chan struct{}), make(chan struct{})
-	var entered, released sync.Once
-	afterExportRead = func() { entered.Do(func() { close(in) }); <-out }
-	return in, func() { released.Do(func() { close(out) }) }, func() { afterExportRead = old }
+// WaitWatchingForTest blocks until CueWatcher has attached mount, or times out.
+func WaitWatchingForTest(w *CueWatcher, mount string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		_, ok := w.sticks[mount]
+		w.mu.Unlock()
+		if ok {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
 }
 
-// ImportLikeEarlierBuildsForTest leaves on a volume what its first mount left before #301: the
-// whole export imported at once into the live library, from the export alone past 500 tracks,
-// else reading files until opts.Deadline, with .rb-bridge-pending until every track has its
-// files read. Tests of how such a library is finished in place start from it.
-func ImportLikeEarlierBuildsForTest(ctx context.Context, mount string, opts enginedb.Options) (enginedb.Result, error) {
-	r, err := compat.NewResolver(mount)
+// WaitPassIdleForTest blocks until CueWatcher's stick pass for mount is no longer running.
+func WaitPassIdleForTest(w *CueWatcher, mount string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		st := w.sticks[mount]
+		idle := st != nil && st.running == nil
+		w.mu.Unlock()
+		if idle {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+func SetWriteBackCutForTest(cut func(step string)) func() {
+	old := writeBackCut
+	writeBackCut = cut
+	return func() { writeBackCut = old }
+}
+
+var ErrNotQuietForTest = errNotQuiet
+var ErrUnownedClustersForTest = errUnownedClusters
+
+func EjectingNameForTest(mount string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(mount))
+	return fmt.Sprintf("enginex-ejecting-%016x", h.Sum64())
+}
+
+func EjectedNameForTest(mount string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(mount))
+	return fmt.Sprintf("enginex-rb-ejected-%016x", h.Sum64())
+}
+
+// StampWriteBackForTest refreshes a test snapshot's export stamp after a fixture import.
+func StampWriteBackForTest(mount string) error {
+	resolver, err := compat.NewResolver(mount)
 	if err != nil {
-		return enginedb.Result{}, err
+		return err
 	}
-	stamp, err := exportStamp(r, mount)
+	dbDir := filepath.Join(mount, "Engine Library", "Database2")
+	snap, err := rbstate.Load(dbDir)
 	if err != nil {
-		return enginedb.Result{}, err
+		return err
 	}
-	l, stagedOnly, err := readLibrary(ctx, mount)
+	sources, err := FindSources(resolver, mount)
 	if err != nil {
-		return enginedb.Result{}, err
+		return err
 	}
-	if err = ReconcileContext(ctx, r, l); err != nil {
-		return enginedb.Result{}, err
-	}
-	mergeByPath(l)
-	opts.StagedOnly, opts.Fast = stagedOnly, len(l.Tracks) > 500
-	res, err := enginedb.SyncResolved(ctx, r, l, opts)
-	if err != nil {
-		return res, err
-	}
-	dir := filepath.Join(mount, "Engine Library", "Database2")
-	if opts.Fast || res.Deferred > 0 {
-		return res, writeMark(dir, pendingName, stamp)
-	}
-	return res, writeMark(dir, stampName, stamp)
-}
-
-// SetImportWindowForTest shortens a background pass until the returned function restores it.
-func SetImportWindowForTest(d time.Duration) func() {
-	old := importWindow
-	importWindow = d
-	return func() { importWindow = old }
-}
-
-// SetMountWindowForTest shortens the time a mount gives rb-bridge before the hook's kill
-// until the returned function restores it.
-func SetMountWindowForTest(d time.Duration) func() {
-	old := maxMountHookBudget
-	maxMountHookBudget = d
-	return func() { maxMountHookBudget = old }
+	snap.Header.Sources = sources
+	snap.Header.Stamp = rbstate.Stamp(snap.Header.Layout, sources, "")
+	return snap.Save(dbDir)
 }

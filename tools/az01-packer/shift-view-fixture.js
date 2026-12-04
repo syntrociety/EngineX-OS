@@ -76,7 +76,7 @@ function fixture(board, mode, orientation, saved, delay = 0) {
         waveformOrientationSetting: settings.waveformOrientation });
     c.layoutController.layoutSetting = settings.deckLayout;
     const ctx = { console, Date: { now: () => now },
-        scIsPlayerBoard: player, scFourDeckRole: player && mode !== 'stock' ? '13' : '',
+        scIsPlayerBoard: player, scIsMixstream: ['NH08', 'NH08S', 'NH10'].includes(board), scFourDeckRole: player && mode !== 'stock' ? '13' : '',
         scPairedOn: mode === 'paired', scPairedDirty: false,
         scUiLoaded: true, scViewsRead: false, scViewReady: false, scViews: {}, scViewActive: 1,
         scViewSyncing: false, scViewQuiet: 0, scViewLast: '', scViewDirty: false,

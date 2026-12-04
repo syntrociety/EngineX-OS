@@ -15,7 +15,7 @@
 #
 # Arguments:
 #   UPDATE_IMG    Path to SC5000-*-Update.img
-#   NEXT_VERSION  Mock newer version for OTA screenshot (default: v5.3.0.6)
+#   NEXT_VERSION  Mock newer version for OTA screenshot (default: v5.4.0.2)
 #   OUT_DIR       Repository root directory (default: repo root containing this script)
 #
 # Requirements:
@@ -28,10 +28,10 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 mapfile -t LEGACY_INPUTS < <(PYTHONPATH="$REPO/tools/az01-packer" python3 -c \
     'import legacy_names as legacy; print(legacy.DATA_DIR); print(legacy.IMAGE_DIR); print(legacy.LAB)')
-DEFAULT_IMG="/var/tmp/enginex-rc-5305-3e4c7a3/SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img"
-[ -f "$DEFAULT_IMG" ] || DEFAULT_IMG="/var/tmp/enginex-dryrun-5305/SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img"
+DEFAULT_IMG="/var/tmp/enginex-release-5.4.0.1/SC5000-5.4.0.1-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img"
+[ -f "$DEFAULT_IMG" ] || DEFAULT_IMG="/var/tmp/enginex-dryrun-5401/SC5000-5.4.0.1-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img"
 IMG=${1:-$DEFAULT_IMG}
-NEXTV=${2:-v5.3.0.6}
+NEXTV=${2:-v5.4.0.2}
 OUT_REPO=${3:-$REPO}
 
 if [ "${1:-}" = "--render-one" ]; then
@@ -53,8 +53,8 @@ if [ "${1:-}" = "--render-one" ]; then
   "html_url": "https://github.com/Cd1s/EngineX-OS/releases/tag/$MOCK_TAG",
   "assets": [
     {
-      "name": "SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img",
-      "browser_download_url": "https://github.com/Cd1s/EngineX-OS/releases/download/$MOCK_TAG/SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img"
+      "name": "SC5000-5.4.0.1-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img",
+      "browser_download_url": "https://github.com/Cd1s/EngineX-OS/releases/download/$MOCK_TAG/SC5000-5.4.0.1-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img"
     }
   ]
 }
@@ -238,7 +238,7 @@ CURR_VERSION=$(debugfs -R "cat /etc/enginex/version.txt" "$IMG_EXT2" 2>/dev/null
 echo "Detected current version in image: $CURR_VERSION (mock next: $NEXTV)"
 
 echo "==> Building language packs..."
-QRC_SRC="${LEGACY_INPUTS[2]}/5.3.0/qrc"
+QRC_SRC="${LEGACY_INPUTS[2]}/5.4.0/qrc"
 python3 "$REPO/tools/ui-mod/build_packs.py" --release --qrc "$QRC_SRC" --out "$W/packs" > "$W/packs.log"
 
 # Setup shared fixtures

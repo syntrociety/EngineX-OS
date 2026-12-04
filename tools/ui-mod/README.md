@@ -4,8 +4,18 @@
 Engine's embedded Qt resources for those in
 `/data/enginex/ui/packs/<language>/`. Rootfs and the Engine binary stay
 untouched. `build_packs.py` builds the packs from the QML extracted from Engine
-5.0.4: language, waveform palette, separate NetEase/Spotify/Deezer sources and
-removal of the improper-eject prompt.
+5.4.0 (`5.4.0`, `5.4.0-sclive4`, `5.4.0-az04`): language, waveform palette,
+separate NetEase/Spotify/Deezer sources and removal of the improper-eject prompt.
+
+> **5.4.0.1 slimming note**: EngineX OS `5.4.0.1` targets official Engine OS `5.4.0`
+> exclusively (unmaintained `5.0.4` and `5.3.0` compatibility paths were removed).
+> Because official `5.4.0` natively switched to a 32-tap Kaiser Sinc `FFmpegResampler`
+> (fixing the legacy `48 → 96 kHz` Catmull-Rom high-frequency roll-off), the `#172`
+> Hi-Fi Output toggle/DSP, 5.0.4-only master-bus Echo Out, and master-bus Pioneer FX
+> dead code were removed, reducing armhf `libengine-ui-hook.so` `mlockall` resident
+> BSS from `56.8 MiB` to `41.5 MiB` (~`15.3 MiB` physical RAM saved) while keeping
+> per-channel Color FX (Sweep FX knob), PRIME 4 Beat FX selection, and native
+> Transition FX. Legacy `hifi_output=1` entries in `settings.conf` are silently ignored.
 
     python3 build_packs.py --qrc <extracted qrc> --out out/ui-packs
     # unpack out/ui-packs.tar.gz into /data/enginex/ui on the deck
@@ -78,18 +88,20 @@ alive on 4-core decks are never switched off.
 | `sso` | `connectedSSO()` / `isDisconnectedFromProfile()` (#159): Engine DJ Profile prompts return |
 | `apple-music` | the native Apple Music provider gate |
 | `stems` | Stems processor path and handshake, Stems feature and list, getConfig Stems fields, processor redirect |
+| `stems-encode` | #197 / Plan A open-source Stems pipeline: lets a LAN renderer pass pre-encoded `aac2`/stems packets to Engine so the deck skips local re-encoding |
 | `bluetooth` | getConfig `hasBluetooth` / `hasBluetoothSendToAssignment` |
 | `filesystems` | unknown/HFS+ filesystem support and getConfig `disableHfsPlus` |
 | `readonly-sticks` | read-only volumes are ejected and reported read-only as in stock |
 | `limiter-menu` | the stock Master Limiter menu stays where Engine hides it |
-| `stems-eq` | #152 Stems Level EQ (5.3.0 builds) |
+| `stems-eq` | #152 Stems Level EQ (5.4.0 builds) |
 | `sweep-fx` | #166 full Sweep FX collection on NH (Mixstream) consoles |
 | `zoom30` | #77 30 s waveform zoom-out |
 | `rec-streaming` | #206 recording with streaming tracks (all 8 sites) |
 | `aux-input` | #171 SC LIVE 4 AUX/MIC2 input routing and Mixer menu |
 | `four-deck` | #49 4-deck layout unlock, shadow MASTER eligibility, SamplerOutput branch |
-| `dsp-guards` | all 21 DSP sites, and with them Fader Echo, Pioneer FX, Hi-Fi Output, Auto-Gain, soft limiter and Live Stream audio |
-| `hifi-output` | #172: 48->96 kHz Hermite output roll-off compensation before the soft limiter on Gen-1 players (`JP07`/`JP08`/`JP13`/`JP14`) |
+| `instant-double` | #336 S17 remote `TrackLength` `toInt(-1)` and `<= 0` guard in `InstantDoubleControl` (off: stock `toInt(0)` / `< 0`, false `Streaming quality mismatch` on empty/zero `TrackLength`) |
+| `dsp-guards` | all 21 DSP sites, and with them per-channel Color FX, PRIME 4 Beat FX, Auto-Gain, soft limiter, PHONO output and Live Stream audio (removed `#172` Hi-Fi Output and 5.0.4-only master-bus Echo Out / Pioneer FX dead code in 5.4.0.1) |
+| `phono-out` | Native calibrated inverse-RIAA PHONO output for Gen-1 standalone players (`JP07`/`JP08`/`JP13`/`JP14`) |
 | `reverb-tail` | #207: the stock Reverb (Classic) decay formula; off, the Reverb rings out as stock at every knob position |
 | `sqlite-tuning` | the PRAGMAs on every database Engine opens |
 | `telemetry-block` | PostHog/events databases and crash reports stay on disk, Crashpad starts |
@@ -98,12 +110,13 @@ alive on 4-core decks are never switched off.
 | `alsa-timestamp` | ALSA keeps a GETTIMEOFDAY timestamp request |
 | `ui-packs` | the QML packs: stock Engine UI (settings that only exist in the packs disappear) |
 | `shadow-paused-follow` | a shadow deck stays paused and Engine's waveform line follows the source deck's position feed on every verified generation; reported off on an Engine without a verified site; off: the shadow deck plays muted as before |
-| `mount-hook` | second-generation bundles: no edisksd preload and no boot-time stick conversion. Build: `build-data-bundle.py --no-edisksd-hook`. The Engine hook ignores the name |
+| `mount-hook` | second-generation `/data`-bundle `*-Update.img` installs: no edisksd preload and no boot-time stick conversion. The Engine hook ignores the name |
 | `rb-bridge` | service, after a reboot: `rb-bridge --prolink` does not start (no Pro DJ Link announcements, player status or players' media; the `Pro DJ Link Library` row hides). Mount-time rekordbox conversion is `mount-hook`'s. The Engine hook ignores the name |
 | `deemixd` | service, after a reboot: the Deezer download queue does not start (console Deezer jobs and Deezer tracks through the gateway) |
-| `internal-heal` | at the next Engine start: `engine-ui-guard` no longer rebuilds the internal library's `m.db` without reserved page bytes. Engine 5.3.0 cannot attach other libraries to an `m.db` that reserves them (a `.recover`ed copy). The Engine hook ignores the name |
+| `internal-heal` | at the next Engine start: `engine-ui-guard` no longer rebuilds the internal library's `m.db` without reserved page bytes. Engine 5.4.0 cannot attach other libraries to an `m.db` that reserves them (a `.recover`ed copy). The Engine hook ignores the name |
+| `drive-protect` | Engine's own copy of a loaded local track (`Profile → Safety → Drive Removal Protection`): enforces `/data` headroom and keeps playing cached tracks on `Eject anyway` or surprise drive pulls |
 
-Needs: `gateway` needs `sso`. Switching a feature off in the
+Needs: `gateway` needs `sso`; `phono-out` needs `dsp-guards`. Switching a feature off in the
 console switches off what needs it as well (the file names both, so the hook and the boot
 script need no rules of their own); the console indents such a feature under its need and
 greys it out while the need is off. A feature that went off only with its need is marked
@@ -131,9 +144,13 @@ a reboot. Test: `test_hook_features.c`, `test_data_bundle.py`
 
 ## Remote Stems runtime adapter
 
-All backend offsets below are ELF virtual addresses in the ARMv7 Engine 5.0.4
-build with GNU build ID `af073865a3318d807a8303f716152eac923a4c6f`. This executable contains the
-player-model branches; these are not independently validated hardware builds. The official SHA-256 is
+> Historical baseline notes below record the original ARMv7 Engine 5.0.4 reverse-engineering
+> offsets (GNU build ID `af073865a3318d807a8303f716152eac923a4c6f`). Since `5.4.0.1`,
+> `engine_ui_hook.c` targets official Engine OS `5.4.0` (`5.4.0`, `5.4.0-sclive4`, `5.4.0-az04`)
+> exclusively and legacy `5.0.4` / `5.3.0` compatibility code has been removed; see the build
+> tables in `engine_ui_hook.c` for current 5.4.0 virtual addresses.
+
+Original 5.0.4 executable reference: the official SHA-256 is
 `e1eb0e2b858880016daa3ad14538426204f8e698d855a274aebc924a5f9a5caa`;
 the previously unlocked image is
 `342b611bd71fd09d9fda8013f19dccfba47ee4f0f772a959058bdd19d74d5413`.
@@ -226,7 +243,7 @@ link the official SQLite 3.45.3 amalgamation, kept only in that remote directory
 
     arm-linux-gnueabihf-gcc -O2 -DSQLITE_THREADSAFE=1 -c deps/sqlite3.c -o deps/sqlite3.o
     arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Werror -Ideps -o out/test_stems_feature tools/ui-mod/test_stems_feature.c deps/sqlite3.o -ldl -lpthread -lm
-    qemu-arm -L /usr/arm-linux-gnueabihf out/test_stems_feature <firmware-lab>/5.0.4/tree/usr/Engine/Engine <firmware-lab>/out/Engine.unlocked17
+    out/test_stems_feature <firmware-lab>/5.4.0/tree/usr/Engine/Engine <firmware-lab>/5.4.0-sclive4/tree/usr/Engine/Engine
 
 The tests execute installed ARM SQLite redirects and original-function
 trampolines, read back all three real PRAGMAs, open/query a real database, check
@@ -261,7 +278,7 @@ all deployed and verified on the deck:
 | `PlaybackModifier::Nudge` `0x14fff54` | Non-finite values dropped | CF011 (input side) |
 | `TimeStretchingModifier::PlaybackTempoChange` `0x153312c` | Only positive finite tempo values pass | H154 RA003 RA004 LA-033 |
 | `SweepFx::DubEcho` `0xe3d0a8`, `SweepFx::Wash` `0xe3d908` | `sc_dsp_sweep_fx_post_process`: output NaN/Inf scrub and `[-8.0, 8.0]` clamp | H154 H172 |
-| `Effects::Flanger::process` `0xe3a118` (5.3.0 `0xf1ab24`; shared by Flanger, FlangerPositive, FlangerNegative) | `sc_dsp_makeup_apply`: the stock code mixes 0.7 x dry in place, so the block's RMS is brought back to the dry input's over ~100 ms, unity to +6 dB, ramped per block | #54 |
+| `Effects::Flanger::process` (historical 5.0.4 `0xe3a118`, 5.3.0 `0xf1ab24`; see 5.4.0 build table; shared by Flanger, FlangerPositive, FlangerNegative) | `sc_dsp_makeup_apply`: the stock code mixes 0.7 x dry in place, so the block's RMS is brought back to the dry input's over ~100 ms, unity to +6 dB, ramped per block | #54 |
 | `TimeStretchingModifier::Jump` `0x1532fa0` | Non-finite jump target values dropped | H149 R012 |
 | `RampDownModifier::ChangeRampTime` `0x1500950`, `MotorizedPlatterScratchControl::RampdownTimeChange` `0xd0b5bc` | Non-finite or negative ramp-down times dropped | LA-036 CF014 LC030 |
 | `SamplerControl` StopImmediately `0xc5b2e0`, Stop `0xc5b30c`, Play `0xc5b338` | `sc_dsp_sampler_mark_event`: atomic voice generation tracking | N004 |
@@ -278,20 +295,20 @@ and keep audio running; it does not show each pop is gone by ear.
 Off by default; Settings → "Master Soft Clipper" or `POST /v1/enginex/ui?masterLimiter=1`
 writes `master_limiter=1` to `settings.conf`, which the hook polls once a second
 from a SCHED_OTHER thread. It is the 21st DSP site: airHost's device callback
-(5.0.4 `0x1462a6c`, 5.3.0 `0xc77934`, 7 arguments, the last three on the stack),
+(7 arguments, the last three on the stack; see the 5.4.0 build table in `engine_ui_hook.c`),
 which zeroes and fills Engine's planar float outputs before the resampler and
 the `S32_LE` conversion clip them. After the original returns, each stereo pair
 of outputs gets a linked limiter. Samples up to -1.5 dBFS are bit-exact; above
 that a rational tanh curve bends peaks into a -0.1 dBFS ceiling, and an
 instant-attack peak envelope (~100 ms release, no lookahead) lowers the gain
-when the input is hotter than the curve's range. The two builds' prologues
-differ in the second word and are checked per build with the rest of the group.
+when the input is hotter than the curve's range. The build prologues are
+checked per build with the rest of the group.
 Tests: `test_master_limiter()` in `test_dsp_smooth.c`, and the ARM mock in
 `test_stems_feature.c`.
 
-## Bluetooth speaker output (`bt_out=`, 5.3.0.5)
+## Bluetooth speaker output (`bt_out=`, introduced in 5.3.0.5, active on 5.4.0)
 
-Every 5.3.0 Engine already contains a complete A2DP source: a BluezQt `/MediaEndpoint/Source/Sbc`, an `sbc_encode`
+Every 5.4.0 Engine already contains a complete A2DP source: a BluezQt `/MediaEndpoint/Source/Sbc`, an `sbc_encode`
 thread and `BluetoothSignalSender::audio(this, float *const in[2], int frames)`, switched on by
 `Config.audio.hasBluetoothOutput` (`prepare_config` sets it, byte 3 of the audio block) and fed silence (a player
 feeds it its deck 1 pair). We add nothing but a feed. Engine calls the sender inside the master callback, on its
@@ -301,8 +318,7 @@ and `lim_poll` never stores a negative one) after the render. `hook_bt_send` rem
 callback, and the finished output is handed over before the same callback returns, in calls of at most 512 frames.
 This removes one callback of queueing (4.69 ms for 225 frames at 48 kHz). A block goes once, whatever its length;
 calls without outputs (a player makes them too) add nothing.
-Sender entry per build: Gen-1 5.3.0 `0xf56034`, Gen-2 armhf `0xf629b0`, AZ04 `0x102eb20` (the table's `bt_send`;
-5.0.4 has none).
+Sender entry per build (`bt_send` in the 5.4.0 build table): see `engine_ui_hook.c` for Gen-1 `5.4.0`, Gen-2 armhf `5.4.0-sclive4`, and `5.4.0-az04`.
 
 The stock libsbc A2DP parser leaves bitpool at its default 32 despite a higher negotiated maximum. The
 `sbc_reinit_a2dp` interposer sets the high-quality default of phone stacks (BlueZ's `a2dp_default_bitpool`: 53 up to

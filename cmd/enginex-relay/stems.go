@@ -218,6 +218,9 @@ func (p *stemsProxy) engine(w http.ResponseWriter, r *http.Request) {
 	if v := r.Header.Get(stemsFramingHeader); v != "" {
 		out.Header.Set(stemsFramingHeader, v)
 	}
+	if v := r.Header.Get(stems.EncodeHeader); v != "" { // #197: Engine's encode by the renderer
+		out.Header.Set(stems.EncodeHeader, v)
+	}
 	if token != "" {
 		out.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -255,6 +258,9 @@ func (p *stemsProxy) engine(w http.ResponseWriter, r *http.Request) {
 	h.Set("Trailer", stemsStatusTrailer)
 	if v := resp.Header.Get(stemsFramingHeader); v != "" {
 		h.Set(stemsFramingHeader, v)
+	}
+	if v := resp.Header.Get(stems.EncodeHeader); v != "" {
+		h.Set(stems.EncodeHeader, v)
 	}
 	w.WriteHeader(200)
 	_ = rc.Flush()

@@ -8,12 +8,50 @@ import unittest
 from unittest import mock
 import numpy as np
 import worker
-from worker import DemucsSeparator, Input, Separator, header_read, resolve_backend, serve
+from worker import (DemucsSeparator, Input, Separator, configure_torch_threads,
+                    header_read, resolve_backend, serve)
 from render import run
 
 WORKER_PY = str(Path(__file__).with_name('worker.py'))
 
 class WorkerTests(unittest.TestCase):
+    def test_cpu_thread_setting_honours_explicit_and_omp_limits(self):
+        class FakeTorch:
+            def __init__(self):
+                self.calls = []
+
+            def set_num_threads(self, value):
+                self.calls.append(('threads', value))
+
+            def set_num_interop_threads(self, value):
+                self.calls.append(('interop', value))
+
+        with mock.patch.dict(os.environ, {'OMP_NUM_THREADS': '4'}, clear=True):
+            torch = FakeTorch()
+            configure_torch_threads(torch)
+            self.assertEqual(torch.calls, [('threads', 4)])
+        with mock.patch.object(worker.os, 'sched_getaffinity', return_value=set(range(16))):
+            for env, want in (
+                ({'OMP_NUM_THREADS': '4,2'}, 4),
+                ({'OMP_NUM_THREADS': 'abc'}, 8),
+                ({'OMP_NUM_THREADS': '4.0'}, 8),
+                ({'STEMS_TORCH_THREADS': '', 'OMP_NUM_THREADS': '5'}, 5),
+            ):
+                with self.subTest(env=env):
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        torch = FakeTorch()
+                        configure_torch_threads(torch)
+                        self.assertEqual(torch.calls, [('threads', want)])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            torch = FakeTorch()
+            configure_torch_threads(torch)
+            self.assertEqual(torch.calls, [])
+        with mock.patch.dict(os.environ, {'STEMS_TORCH_THREADS': '8',
+                                          'STEMS_TORCH_INTEROP_THREADS': '2'}, clear=True):
+            torch = FakeTorch()
+            configure_torch_threads(torch)
+            self.assertEqual(torch.calls, [('threads', 8), ('interop', 2)])
+
     def test_reconstruction_and_frame_accounting(self):
         rng=np.random.default_rng(6596)
         for channels in (1,2):
@@ -200,6 +238,49 @@ class WorkerTests(unittest.TestCase):
             self.assertNotEqual(tok_path, '', 'run-home-worker.sh --with-tunnel passed empty -token-file')
             self.assertGreaterEqual(len(Path(tok_path).read_text().strip()), 24)
 
+    def test_run_home_worker_runs_one_session_on_8_gb(self):
+        # #197 round 3: an 8 GB Mac mini swapped and stalled a render with two htdemucs sessions allowed; the
+        # launcher now allows one on 8 GB or less, two above, and ENGINEX_STEMS_SESSIONS overrides.
+        script = Path(__file__).with_name('run-home-worker.sh')
+        for memsize, override, want, min_free in ((8 << 30, None, '1', None), (16 << 30, None, '2', None),
+                                                  (8 << 30, '2', '2', None), (8 << 30, None, '1', '3072'),
+                                                  (8 << 30, None, None, '3 GB')):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                venv_bin = root / 'home' / 'venv' / 'bin'
+                venv_bin.mkdir(parents=True)
+                os.symlink(sys.executable, venv_bin / 'python3')
+                bin_dir = root / 'bin'
+                bin_dir.mkdir()
+                args_file = root / 'stemsd_args.txt'
+                stemsd = bin_dir / 'enginex-stemsd'
+                stemsd.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n')
+                stemsd.chmod(0o755)
+                sysctl = bin_dir / 'sysctl'
+                sysctl.write_text(f'#!/bin/sh\necho {memsize}\n')
+                sysctl.chmod(0o755)
+                env = dict(os.environ, ENGINEX_STEMS_HOME=str(root / 'home'), ENGINEX_STEMSD=str(stemsd),
+                           ENGINEX_RELAY='', PATH=f"{bin_dir}:/usr/bin:/bin")
+                env.pop('ENGINEX_STEMS_SESSIONS', None)
+                env.pop('ENGINEX_STEMS_MIN_FREE_MB', None)
+                if override:
+                    env['ENGINEX_STEMS_SESSIONS'] = override
+                if min_free:
+                    env['ENGINEX_STEMS_MIN_FREE_MB'] = min_free
+                res = subprocess.run(['/bin/sh', str(script), 'hpss'], env=env, capture_output=True, text=True,
+                                     timeout=30)
+                if want is None:  # not a number: the launcher refuses it before starting anything
+                    self.assertEqual(res.returncode, 2, res.stderr)
+                    self.assertFalse(args_file.exists())
+                    continue
+                self.assertEqual(res.returncode, 0, res.stderr)
+                argv = args_file.read_text().splitlines()
+                self.assertEqual(argv[argv.index('-sessions') + 1], want, (memsize, override, argv))
+                if min_free:
+                    self.assertEqual(argv[argv.index('-min-free-mb') + 1], min_free, argv)
+                else:
+                    self.assertNotIn('-min-free-mb', argv)
+
     def test_windows_runner_quotes_empty_token_file_and_scopes_firewall(self):
         ps1 = (Path(__file__).resolve().parent / 'run-home-worker.ps1').read_text()
         self.assertIn("'-token-file='", ps1,
@@ -325,5 +406,128 @@ class TorchCudaTests(unittest.TestCase):
             self.assertIn('--cuda-check', script)
             self.assertIn('WARNING', script)
             self.assertLess(script.index('get_model'), script.index('--cuda-check'))
+
+
+class SpeedupAndAAC2Tests(unittest.TestCase):
+    def test_demucs_default_chunk_aligns_with_htdemucs_segment(self):
+        self.assertLessEqual(worker.CHUNK, 7.8)
+        self.assertGreater(worker.CHUNK, 4.0)
+        self.assertLess(worker.OVERLAP, worker.CHUNK / 2)
+
+        class DirectModel:
+            segment = 7.8
+
+        class BagModel:
+            models = [DirectModel()]
+
+        self.assertAlmostEqual(worker.model_segment(DirectModel()), 7.8)
+        self.assertAlmostEqual(worker.model_segment(BagModel()), 7.8)
+        self.assertAlmostEqual(worker.model_segment(object()), worker.CHUNK)
+
+    def test_active_window_tracker_matches_active_and_quiet_intros(self):
+        rate = 8000
+        # Active right away: 2 s active window at [0..2s) -> win_end=2s, pcm_stop=3s
+        tr = worker._ActiveWindowTracker(rate, 2)
+        tone = np.full((4, 2, rate), 0.1, dtype=np.float32)
+        tr.feed(tone)
+        self.assertIsNone(tr.win_end)
+        tr.feed(tone)
+        self.assertEqual(tr.win_end, 2 * rate)
+        self.assertEqual(tr.pcm_stop, 3 * rate)
+        self.assertFalse(tr.can_omit_pcm(2 * rate, 2 * rate))
+        self.assertFalse(tr.can_omit_pcm(3 * rate, rate))
+        self.assertTrue(tr.can_omit_pcm(3 * rate, 2 * rate))
+
+        # Quiet 16 s intro: never activates pcm=0
+        quiet = worker._ActiveWindowTracker(rate, 2)
+        zeros = np.zeros((4, 2, rate), dtype=np.float32)
+        for _ in range(16):
+            quiet.feed(zeros)
+        self.assertIsNone(quiet.win_end)
+        self.assertFalse(quiet.can_omit_pcm(16 * rate, 16 * rate))
+
+    def test_aac2_serve_omits_post_window_pcm_and_falls_back_on_encoder_error(self):
+        import struct
+
+        class FakeEncoder:
+            def __init__(self, fail_after=None):
+                self.pts = -1024
+                self.frames = 0
+                self.fail_after = fail_after
+
+            def session(self):
+                return b'S' + b'\x01' + b'\x00' * 38
+
+            def encode(self, chunk):
+                n = chunk.shape[-1]
+                self.frames += n
+                if self.fail_after is not None and self.frames > self.fail_after:
+                    raise RuntimeError('simulated encoder error')
+                pkt = struct.pack('<cBHIqq', b'P', 0, 0, 16, self.pts, n) + b'\xaa' * 16
+                self.pts += n
+                return [pkt]
+
+            def finish(self):
+                return [struct.pack('<cBHIQ', b'E', 1, 0, 0, self.frames)]
+
+        rate = 8000
+        total = 5 * rate  # 5 seconds -> 3s PCM, 2s pcm=0
+        t = np.arange(total, dtype=np.float32) / rate
+        x = np.stack((0.4 * np.sin(2 * np.pi * 440 * t), 0.3 * np.sin(2 * np.pi * 660 * t))).astype('<f4')
+        req = b'numChannels=2\nsampleRate=%d\nmaxBlockSize=1024\n\n' % rate
+        for i in range(0, total, 1024):
+            blk = np.ascontiguousarray(x[:, i:i + 1024])
+            req += b'action=block\nnumSamples=%d\n\n' % blk.shape[1] + blk.tobytes()
+        req += b'action=done\n\n'
+
+        for threaded in ('0', '1'):
+            with self.subTest(threaded=threaded):
+                out = io.BytesIO()
+                with mock.patch.dict(os.environ, {'ENGINEX_STEMS_AAC': '2', 'STEMS_ENCODE_THREAD': threaded}), \
+                     mock.patch.object(worker, 'engine_encoder', return_value=FakeEncoder()):
+                    serve(Input(io.BytesIO(req)), out, backend='hpss')
+                src = io.BytesIO(out.getvalue())
+                pcm_frames, nopcm_frames, aac_pkts = 0, 0, 0
+                while (f := header_read(src)) is not None:
+                    if b'aac' in f:
+                        msg = src.read(int(f[b'aac']))
+                        if msg[:1] == b'P':
+                            aac_pkts += 1
+                    elif b'returnFrames' in f:
+                        n = int(f[b'returnFrames'])
+                        if f.get(b'pcm') == b'0':
+                            nopcm_frames += n
+                            self.assertGreater(aac_pkts, 0)
+                        else:
+                            raw = src.read(n * 8 * 4)
+                            self.assertEqual(len(raw), n * 8 * 4)
+                            pcm_frames += n
+                self.assertEqual(pcm_frames + nopcm_frames, total)
+                self.assertGreater(nopcm_frames, rate)
+                self.assertGreater(pcm_frames, 2 * rate)
+
+        # Mid-stream encoder error after pcm=0 started must revert cleanly to full PCM with zero lost frames.
+        out = io.BytesIO()
+        with mock.patch.dict(os.environ, {'ENGINEX_STEMS_AAC': '2', 'STEMS_ENCODE_THREAD': '1'}), \
+             mock.patch.object(worker, 'engine_encoder', return_value=FakeEncoder(fail_after=int(3.5 * rate))):
+            serve(Input(io.BytesIO(req)), out, backend='hpss')
+        src = io.BytesIO(out.getvalue())
+        pcm_after_nopcm, seen_nopcm, total_got = 0, False, 0
+        while (f := header_read(src)) is not None:
+            if b'aac' in f:
+                src.read(int(f[b'aac']))
+            elif b'returnFrames' in f:
+                n = int(f[b'returnFrames'])
+                total_got += n
+                if f.get(b'pcm') == b'0':
+                    seen_nopcm = True
+                elif n > 0:
+                    raw = src.read(n * 8 * 4)
+                    self.assertEqual(len(raw), n * 8 * 4)
+                    if seen_nopcm:
+                        pcm_after_nopcm += n
+        self.assertEqual(total_got, total)
+        self.assertTrue(seen_nopcm)
+        self.assertGreater(pcm_after_nopcm, 0)
 
 if __name__=='__main__':unittest.main()

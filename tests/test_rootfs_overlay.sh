@@ -335,7 +335,8 @@ fixture
 sh "$PERF" > "$MOCK_ROOT/output" 2>&1
 ok 'missing cpufreq, GPU and block facilities are nonfatal'
 
-for service in enginex-storage@.service rb-bridge.service.d/50-enginex-background.conf \
+for service in enginex-storage-discover.service enginex-storage@.service \
+    rb-bridge.service.d/50-enginex-background.conf \
     stream-sync.service.d/50-enginex-background.conf ssh.service.d/50-enginex-background.conf \
     sshd.service.d/50-enginex-background.conf; do
     file=$ROOT/rootfs-overlay/etc/systemd/system/$service
@@ -343,9 +344,25 @@ for service in enginex-storage@.service rb-bridge.service.d/50-enginex-backgroun
     has 'CPUWeight=10' "$file"
     has 'IOWeight=10' "$file"
 done
+has 'AllowedCPUs=3' "$ROOT/rootfs-overlay/etc/systemd/system/enginex-background.slice"
+has 'CPUWeight=10' "$ROOT/rootfs-overlay/etc/systemd/system/enginex-background.slice"
+has 'IOWeight=10' "$ROOT/rootfs-overlay/etc/systemd/system/enginex-background.slice"
+for service in enginex-storage-discover.service enginex-storage@.service; do
+    file=$ROOT/rootfs-overlay/etc/systemd/system/$service
+    has 'Nice=19' "$file"
+    has 'IOSchedulingClass=idle' "$file"
+done
+debloat_unit=$ROOT/rootfs-overlay/etc/systemd/system/enginex-debloat.service
+has 'CPUAffinity=3' "$debloat_unit"
+has 'Nice=10' "$debloat_unit"
+has 'IOSchedulingClass=best-effort' "$debloat_unit"
+has 'IOSchedulingPriority=7' "$debloat_unit"
 has 'IMPORT{builtin}="blkid"' "$ROOT/rootfs-overlay/etc/udev/rules.d/60-enginex-storage.rules"
 lacks 'UDISKS_IGNORE' "$ROOT/rootfs-overlay/etc/udev/rules.d/60-enginex-storage.rules"
 lacks ', RUN+=' "$ROOT/rootfs-overlay/etc/udev/rules.d/60-enginex-storage.rules"
+[[ -f $ROOT/rootfs-overlay/etc/udev/rules.d/61-enginex-sd-highspeed.rules ]] || fail 'missing 61-enginex-sd-highspeed.rules'
+has 'ENV{SYSTEMD_WANTS}+="enginex-sd-highspeed.service"' "$ROOT/rootfs-overlay/etc/udev/rules.d/61-enginex-sd-highspeed.rules"
+lacks 'RUN+=' "$ROOT/rootfs-overlay/etc/udev/rules.d/61-enginex-sd-highspeed.rules"
 has 'Restart=always' "$ROOT/rootfs-overlay/etc/systemd/system/rb-bridge.service"
 ok 'background service isolation and systemd udev handoff are installed'
 
@@ -388,6 +405,66 @@ printf 'echo sibling\nexit 0\n' > "$TMP/bundle/bin/enginex-migration"
 [[ $(ENGINEX_MIGRATION=$TMP/none sh "$TMP/bundle/bin/engine-ui-guard") == sibling ]] || fail 'a Gen-2 bundle guard must find the migration script beside it'
 ok 'device scripts run under /bin/sh; engine-ui-guard finds the migration script at /usr/libexec (Gen-1) or beside itself (Gen-2 bundle)'
 
+# Gen-2 bundles put rb-bridge and stream-sync in bin/ beside engine-ui-guard and pass them through
+# the engine.service drop-in; pre and launch must invoke those bundle programs, not /usr/local/bin.
+bg="$TMP/bundle-guard"
+mkdir -p "$bg/bin" "$bg/ui" "$bg/settings-copy" "$bg/data/Engine Library/Database2"
+cp "$ROOT/rootfs-overlay/etc/enginex/engine-ui-guard" "$bg/bin/"
+cp "$ROOT/rootfs-overlay/usr/libexec/enginex-migration" "$bg/bin/"
+cat > "$bg/bin/rb-bridge" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$BUNDLE_GUARD_RB_LOG"
+SH
+cat > "$bg/bin/stream-sync" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$BUNDLE_GUARD_SS_LOG"
+SH
+printf '#!/bin/sh\nexit 0\n' > "$bg/bin/engine-guardian"
+chmod +x "$bg/bin/"*
+printf '{"id":"test","action":"apply"}\n' > "$bg/settings-copy/operation.json"
+env BUNDLE_GUARD_RB_LOG="$bg/rb-bridge.log" \
+    ENGINEX_MIGRATION="$TMP/none" \
+    ENGINEX_UI_DIR="$bg/ui" \
+    ENGINEX_PRIMARY_UI_DIR="$bg/ui" \
+    ENGINEX_LEGACY_UI_DIR="$bg/legacy" \
+    ENGINEX_ENGINE_DATA_DIR="$bg/data" \
+    ENGINEX_STREAMING_ACCOUNTS="$bg/accounts.json" \
+    ENGINEX_QUIT_REASON_FILE="$bg/reason" \
+    ENGINEX_ASSIGNMENT_DIR="$bg/assignments" \
+    ENGINEX_ASSIGNMENT_PATCHED="$bg/patched" \
+    ENGINEX_CUSTOM="$bg/custom" \
+    ENGINEX_STATE_DIR="$bg/state" \
+    ENGINEX_PLANCK_STATE="$bg/planck.json" \
+    ENGINEX_GUARD_PRE_MARK="$bg/pre-mark" \
+    ENGINEX_ENGINE_GUARDIAN="$bg/bin/engine-guardian" \
+    ENGINEX_RB_BRIDGE="$bg/bin/rb-bridge" \
+    ENGINEX_STREAM_SYNC="$bg/bin/stream-sync" \
+    sh "$bg/bin/engine-ui-guard" pre >/dev/null 2>&1
+[[ -s $bg/rb-bridge.log && $(cat "$bg/rb-bridge.log") == "--prune-rgb-overviews $bg/data/Engine Library/Database2" ]] ||
+    fail 'a Gen-2 bundle guard pre must invoke ENGINEX_RB_BRIDGE with the library Database2 path'
+env BUNDLE_GUARD_SS_LOG="$bg/stream-sync.log" \
+    ENGINEX_MIGRATION="$TMP/none" \
+    ENGINEX_UI_DIR="$bg/ui" \
+    ENGINEX_PRIMARY_UI_DIR="$bg/ui" \
+    ENGINEX_LEGACY_UI_DIR="$bg/legacy" \
+    ENGINEX_ENGINE_DATA_DIR="$bg/data" \
+    ENGINEX_STREAMING_ACCOUNTS="$bg/accounts.json" \
+    ENGINEX_QUIT_REASON_FILE="$bg/reason" \
+    ENGINEX_ASSIGNMENT_DIR="$bg/assignments" \
+    ENGINEX_ASSIGNMENT_PATCHED="$bg/patched" \
+    ENGINEX_CUSTOM="$bg/custom" \
+    ENGINEX_STATE_DIR="$bg/state" \
+    ENGINEX_PLANCK_STATE="$bg/planck.json" \
+    ENGINEX_GUARD_PRE_MARK="$bg/pre-mark" \
+    ENGINEX_UI_HOOK=/nonexistent/test-only-hook.so \
+    ENGINEX_ENGINE_GUARDIAN="$bg/bin/engine-guardian" \
+    ENGINEX_RB_BRIDGE="$bg/bin/rb-bridge" \
+    ENGINEX_STREAM_SYNC="$bg/bin/stream-sync" \
+    sh "$bg/bin/engine-ui-guard" launch /bin/true >/dev/null 2>&1
+[[ -s $bg/stream-sync.log && $(cat "$bg/stream-sync.log") == "--settings-copy-prestart" ]] ||
+    fail 'a Gen-2 bundle guard launch must invoke ENGINEX_STREAM_SYNC for --settings-copy-prestart'
+ok 'Gen-2 bundle engine-ui-guard invokes ENGINEX_RB_BRIDGE in pre and ENGINEX_STREAM_SYNC in launch'
+
 # #309: copying the full overlay must leave a stock iw and its full command set in charge.
 iw_root=$TMP/iw-stock
 mkdir -p "$iw_root/usr/sbin"
@@ -427,6 +504,103 @@ for f in "$legacy_suite" "$legacy_suite.id" "$legacy_suite.123.tmp" "$legacy_dee
 done
 [[ -x $suite_dir/enginex-suite && -e $suite_dir/drmgrab ]] || fail 'old-name cleanup removed the new suite or a foreign file'
 ok 'suite unpack removes the binaries an older release unpacked under its old name (#234)'
+# /data takes no more data. The programs of this image run from memory, what is installed stays as it was,
+# and that is said once. The room a unit cannot get is simulated by a gzip that fails when it is to write into the
+# installed directory (ENOSPC for that directory only: the copy in memory is made on the same host disk).
+ram_dir=$TMP/suite-ram suite_full=$TMP/suite-full
+mkdir -p "$suite_full/bin"
+real_gzip=$(command -v gzip)
+cat > "$suite_full/bin/gzip" <<SH
+#!/bin/sh
+case \$(readlink /proc/\$\$/fd/1) in "$suite_dir"/*) echo 'gzip: write error: No space left on device' >&2; exit 1 ;; esac
+exec $real_gzip "\$@"
+SH
+chmod +x "$suite_full/bin/gzip"
+printf '#!/bin/sh\necho image-4 "$@"\n' | gzip -c > "$suite_share/enginex-suite.gz"
+run_full() { PATH=$suite_full/bin:$PATH ENGINEX_SUITE_RAM_DIR=$ram_dir ENGINEX_SUITE_SHARE=$suite_share ENGINEX_SUITE_DIR=$suite_dir sh "$ROOT/rootfs-overlay/usr/local/bin/enginex-suite-exec" x; }
+installed=$(cat "$suite_dir/enginex-suite"); installed_id=$(cat "$suite_dir/enginex-suite.id")
+[[ $(run_full 2> "$TMP/suite-full.err") == 'image-4 x' ]] || fail 'a suite that cannot be unpacked for want of room must run from memory'
+[[ $(grep -c 'no room on internal storage' "$TMP/suite-full.err") == 1 ]] || fail 'running from memory must be said once'
+[[ $(cat "$suite_dir/enginex-suite") == "$installed" && $(cat "$suite_dir/enginex-suite.id") == "$installed_id" ]] ||
+    fail 'the installed suite must stay as it is when there is no room for the new one'
+[[ -z $(ls "$suite_dir"/enginex-suite.*.tmp 2> /dev/null) ]] || fail 'the failed unpack left its temporary behind'
+[[ $(run_full 2> "$TMP/suite-full2.err") == 'image-4 x' && ! -s $TMP/suite-full2.err ]] || fail 'the next unit starts from the copy in memory, silently, without another write to /data'
+# three services of one boot start at the same moment: one says it, none leaves a temporary, none writes it twice into memory
+ram_dir=$TMP/suite-ram2
+for n in 1 2 3; do run_full 2> "$TMP/suite-par$n.err" > "$TMP/suite-par$n.out" & done
+wait
+[[ $(cat "$TMP"/suite-par?.err | grep -c 'no room on internal storage') == 1 && $(cat "$TMP"/suite-par?.out | grep -c '^image-4 x$') == 3 ]] ||
+    fail 'three simultaneous starts with no room on /data must all run, and say it once'
+[[ -z $(ls "$suite_dir"/enginex-suite.*.tmp 2> /dev/null) ]] || fail 'simultaneous failed unpacks left a temporary behind'
+[[ $(run_suite) == 'image-4 x' && -x $suite_dir/enginex-suite && $(cat "$suite_dir/enginex-suite.id") != "$installed_id" ]] || fail 'with room again the suite is installed as before'
+ok 'a suite that cannot be unpacked for want of room runs from memory, the installed one stays, said once'
+
+(
+    suite_side=$TMP/suite-side suite_side_bin=$TMP/suite-side-bin suite_side_tools=$TMP/suite-side-tools
+    mkdir -p "$suite_side" "$suite_side_bin" "$suite_side_tools"
+    # Build two valid concatenated-member .gz archives of identical length, first 4 KiB, and last 4 KiB,
+    # differing only in middle bytes, to verify full-archive SHA-256 defeats partial-slice sidecar trust (P1-1).
+    python3 - "$suite_side/a1.gz" "$suite_side/a2.gz" <<'PY'
+import sys, zlib
+
+def gz_member(raw: bytes) -> bytes:
+    c = zlib.compressobj(level=0, wbits=16 + zlib.MAX_WBITS)
+    return c.compress(raw) + c.flush()
+
+head = gz_member(b"#!/bin/sh\n# " + b"H" * 5000 + b"\n")
+mid1 = gz_member(b'echo middle-v1 "$@"\n')
+mid2 = gz_member(b'echo middle-v2 "$@"\n')
+tail = gz_member(b"# " + b"T" * 5000 + b"\n")
+a1 = head + mid1 + tail
+a2 = head + mid2 + tail
+assert len(a1) == len(a2) > 8192, (len(a1), len(a2))
+assert a1[:4096] == a2[:4096]
+assert a1[-4096:] == a2[-4096:]
+assert a1 != a2
+open(sys.argv[1], "wb").write(a1)
+open(sys.argv[2], "wb").write(a2)
+PY
+    cp "$suite_side/a1.gz" "$suite_side/enginex-suite.gz"
+    _full=$(sha256sum < "$suite_side/enginex-suite.gz" | cut -d' ' -f1)
+    _sz=$(stat -c '%s' "$suite_side/enginex-suite.gz")
+    _edge=$({ dd if="$suite_side/enginex-suite.gz" bs=4096 count=1 2>/dev/null; tail -c 4096 "$suite_side/enginex-suite.gz" 2>/dev/null; } | sha256sum | cut -d' ' -f1)
+    printf '%s %s %s\n' "$_full" "$_sz" "$_edge" > "$suite_side/enginex-suite.gz.sha256"
+    touch -d '2026-01-02 00:00:00Z' "$suite_side/enginex-suite.gz"
+    touch -d '2026-01-01 00:00:00Z' "$suite_side/enginex-suite.gz.sha256"
+    _real_sha=$(command -v sha256sum)
+    _real_gzip=$(command -v gzip)
+    cat > "$suite_side_tools/sha256sum" <<SH
+#!/bin/sh
+_tmp=\$(mktemp)
+cat > "\$_tmp"
+wc -c < "\$_tmp" >> "$suite_side/sha.sizes"
+"$_real_sha" < "\$_tmp"
+rm -f "\$_tmp"
+SH
+    cat > "$suite_side_tools/gzip" <<SH
+#!/bin/sh
+printf '1\n' >> "$suite_side/gzip.calls"
+exec "$_real_gzip" "\$@"
+SH
+    chmod +x "$suite_side_tools/sha256sum" "$suite_side_tools/gzip"
+    out=$(PATH="$suite_side_tools:$PATH" ENGINEX_SUITE_SHARE=$suite_side ENGINEX_SUITE_DIR=$suite_side_bin sh "$ROOT/rootfs-overlay/usr/local/bin/enginex-suite-exec" y)
+    [[ $out == 'middle-v1 y' ]] || fail 'enginex-suite-exec failed on initial archive'
+    out=$(PATH="$suite_side_tools:$PATH" ENGINEX_SUITE_SHARE=$suite_side ENGINEX_SUITE_DIR=$suite_side_bin sh "$ROOT/rootfs-overlay/usr/local/bin/enginex-suite-exec" z)
+    [[ $out == 'middle-v1 z' ]] || fail 'enginex-suite-exec failed on cached warm run'
+    [[ $(wc -l < "$suite_side/gzip.calls") == 1 ]] || fail 'warm run unexpectedly re-extracted unchanged archive'
+    while IFS= read -r _n; do
+        [[ $_n -eq $_sz ]] || fail "enginex-suite-exec hashed $_n bytes instead of complete $_sz-byte archive"
+    done < "$suite_side/sha.sizes"
+    # Replace ONLY middle bytes keeping identical size, identical head/tail 4 KiB, older mtime, and stale .sha256 sidecar.
+    cp "$suite_side/a2.gz" "$suite_side/enginex-suite.gz"
+    touch -d '2025-12-31 00:00:00Z' "$suite_side/enginex-suite.gz"
+    out=$(PATH="$suite_side_tools:$PATH" ENGINEX_SUITE_SHARE=$suite_side ENGINEX_SUITE_DIR=$suite_side_bin sh "$ROOT/rootfs-overlay/usr/local/bin/enginex-suite-exec" w)
+    [[ $out == 'middle-v2 w' ]] || fail 'enginex-suite-exec trusted stale sidecar across middle-byte replacement'
+    [[ $(wc -l < "$suite_side/gzip.calls") == 2 ]] || fail 'middle-byte tamper did not trigger re-extraction'
+    [[ $(cat "$suite_side_bin/enginex-suite.id") == $(sha256sum < "$suite_side/a2.gz" | cut -d' ' -f1) ]] ||
+        fail 'enginex-suite.id was not updated to replacement full SHA-256'
+)
+ok 'enginex-suite-exec hashes full archive SHA-256 and catches middle-byte tampering despite stale sidecar'
 
 fixture
 expect_fail env TARGET_CONFIG= TARGET_SYMVERS= bash "$ROOT/kernel-modules/build_modules.sh" modules
@@ -452,7 +626,24 @@ has 'CONNMAN_DISCOVER_RETRIES=5' "$debloat_root/etc/systemd/system/connman.servi
 has '[ntfs3]' "$debloat_root/etc/edisksd/main.conf"
 lacks '[hfsplus]' "$debloat_root/etc/edisksd/main.conf"
 # #60: Bluetooth stays on for every board (JC11, JC16, JP07, JP13); nothing masks it.
-grep -Eq '^ +if command -v rfkill .*; then rfkill unblock bluetooth' "$ROOT/rootfs-overlay/usr/local/bin/enginex-debloat" || fail 'debloat no longer unblocks Bluetooth'
+grep -Eq '^ +rfkill unblock bluetooth \|\| :' "$ROOT/rootfs-overlay/usr/local/bin/enginex-debloat" || fail 'debloat no longer unblocks Bluetooth'
+# #326: Wi-Fi follows the stored choice; Bluetooth is always unblocked.
+radio_tmp=$(mktemp -d)
+mkdir -p "$radio_tmp/bin"
+printf '#!/bin/sh\necho "$*" >> "$RFKILL_LOG"\n' > "$radio_tmp/bin/rfkill"; chmod +x "$radio_tmp/bin/rfkill"
+sed -n '/# radios-begin/,/# radios-end/p' "$ROOT/rootfs-overlay/usr/local/bin/enginex-debloat" > "$radio_tmp/radios.sh"
+grep -q 'rfkill unblock bluetooth' "$radio_tmp/radios.sh" || fail 'radio block markers missing in enginex-debloat'
+radio_case() { # <name> <settings content or "-" for no file> <expected log, one command per line>
+    : > "$radio_tmp/log"; rm -f "$radio_tmp/settings"
+    [ "$2" = - ] || printf '%b' "$2" > "$radio_tmp/settings"
+    PATH="$radio_tmp/bin:$PATH" RFKILL_LOG="$radio_tmp/log" ENGINEX_CONNMAN_SETTINGS="$radio_tmp/settings" sh -eu "$radio_tmp/radios.sh"
+    [ "$(cat "$radio_tmp/log")" = "$(printf '%b' "$3")" ] || fail "#326 radios, case $1: got: $(tr '\n' ';' < "$radio_tmp/log")"
+}
+radio_case 'nothing stored' - 'unblock bluetooth\nunblock wifi'
+radio_case 'stored on' '[WiFi]\nEnable=true\n' 'unblock bluetooth\nunblock wifi'
+radio_case 'stored off' '[global]\nOfflineMode=false\n\n[WiFi]\nEnable=false\nTethering=false\n\n[Wired]\nEnable=true\n' 'unblock bluetooth'
+radio_case 'off belongs to another section' '[Wired]\nEnable=false\n\n[WiFi]\nEnable=true\n' 'unblock bluetooth\nunblock wifi'
+rm -rf "$radio_tmp"
 if grep -rEil 'bluetooth' "$debloat_root/etc/systemd" | grep -q .; then fail 'debloat touches a Bluetooth unit'; fi
 # #298: stock places the IRQs and their threads; debloat's runtime pass must not move them.
 for knob in smp_affinity taskset chrt; do lacks "$knob" "$ROOT/rootfs-overlay/usr/local/bin/enginex-debloat"; done
@@ -585,6 +776,56 @@ SERVICE_RESULT=success sh "$GUARD" stop; sh "$GUARD" pre
 rm -f "$ENGINEX_UI_DIR"/*; SERVICE_RESULT=success sh "$GUARD" stop; sh "$GUARD" pre   # this boot's own clean restart
 [[ ! -e $ENGINEX_UI_DIR/safe-mode && $(cat "$ENGINEX_UI_DIR/boot-count") == 1 ]] || fail 'a clean restart after pre must still reset the state'
 ok 'a second-generation boot keeps the last boot crash and power-cut evidence across the stock Engine handover (BH-F52-4)'
+# /data refuses the guard's data writes (a full disk still lets an empty file be made, so a crash is still marked).
+# The failure counter and the safe-mode marker are kept in the run-time directory for this boot, with the same meaning.
+# The refusal is simulated by an mv that fails for files in the guard's directory (the guard writes through a temporary).
+guard_full=$TMP/guard-full guard_run=$TMP/guard-run
+mkdir -p "$guard_full/bin"
+real_mv=$(command -v mv)
+cat > "$guard_full/bin/mv" <<SH
+#!/bin/sh
+case "\$*" in *"$ENGINEX_UI_DIR"/*) echo 'mv: no space left on device' >&2; exit 1 ;; esac
+exec $real_mv "\$@"
+SH
+chmod +x "$guard_full/bin/mv"
+gfull() { PATH=$guard_full/bin:$PATH ENGINEX_GUARD_RUN_DIR=$guard_run sh "$GUARD" "$@"; }
+rm -rf "$ENGINEX_UI_DIR" "$guard_run"
+for result in signal core-dump exit-code; do SERVICE_RESULT=$result gfull stop; gfull pre; done
+[[ ! -e $ENGINEX_UI_DIR/safe-mode && ! -e $ENGINEX_UI_DIR/boot-failures ]] || fail 'the test must not reach the persistent place'
+[[ -e $guard_run/safe-mode && $(cat "$guard_run/boot-failures") == 3 ]] || fail 'with /data full the failure counter and the safe-mode marker must be kept in the run-time directory'
+ENGINEX_DEBLOAT=/bin/false gfull runtime || fail 'the next start of this boot must see the run-time safe-mode marker (no runtime step)'
+SERVICE_RESULT=success gfull stop
+[[ ! -e $guard_run/boot-failures && ! -e $guard_run/boot-window ]] || fail 'a clean stop must clear the run-time counter too'
+rm -rf "$ENGINEX_UI_DIR" "$guard_run"
+for result in signal core-dump exit-code; do SERVICE_RESULT=$result sh "$GUARD" stop; sh "$GUARD" pre; done
+[[ -e $ENGINEX_UI_DIR/safe-mode && ! -e $guard_run/safe-mode ]] || fail 'with room the safe-mode marker stays where it always was'
+ok 'the guard keeps its failure counter and safe-mode marker in the run-time directory when /data takes no more data'
+# The DJ's sign-ins in StreamingAccounts.json are replaced only by a whole copy. A write that cannot be finished is simulated by
+# a file size limit (EFBIG stands in for ENOSPC): 0 leaves an empty copy, 3 KiB a copy cut after 3072 bytes. Both branches of the
+# guard: no TIDAL entry (add) and a TIDAL entry without a token (retoken). BusyBox awk says 0 for output it could not write; an
+# awk that does the same stands in for it. The DJ's own entry is the last one, so a cut copy has lost it.
+acct_seed() { # <add|retoken>
+    {
+        printf '{\n'
+        [[ $1 != retoken ]] || printf '    "TIDAL": "{\\"provider\\":\\"TIDAL\\",\\"providerType\\":\\"TIDAL\\"}",\n'
+        for i in $(seq 1 18); do printf '    "Filler%s": "{\\"note\\":\\"%0250d\\"}",\n' "$i" 0; done
+        printf '    "Deezer": "{\\"accessToken\\":\\"dj-own-token\\"}"\n}\n'
+    } > "$ENGINEX_STREAMING_ACCOUNTS"
+}
+mkdir -p "$TMP/awk-says-0"
+real_awk=$(command -v awk)
+printf '#!/bin/sh\n%s "$@"\nexit 0\n' "$real_awk" > "$TMP/awk-says-0/awk"; chmod +x "$TMP/awk-says-0/awk"
+for kind in add retoken; do
+    for limit in 0 3; do
+        rm -rf "$ENGINEX_UI_DIR"; acct_seed "$kind"; cp "$ENGINEX_STREAMING_ACCOUNTS" "$TMP/accounts.seed"
+        ( trap '' XFSZ; ulimit -f "$limit"; PATH=$TMP/awk-says-0:$PATH exec sh "$GUARD" pre ) > /dev/null 2>&1 || :
+        cmp -s "$TMP/accounts.seed" "$ENGINEX_STREAMING_ACCOUNTS" ||
+            fail "the guard must keep StreamingAccounts.json as it is when its copy is not whole (branch $kind, size limit $limit KiB)"
+        [[ ! -e $ENGINEX_STREAMING_ACCOUNTS.tmp ]] || fail "the guard left its temporary copy (branch $kind, size limit $limit KiB)"
+    done
+done
+ok 'the guard replaces the DJ sign-ins only with a whole copy: an empty or a cut copy leaves them as they are, in both branches'
+rm -rf "$ENGINEX_UI_DIR" "$guard_run"; SERVICE_RESULT=success sh "$GUARD" stop; sh "$GUARD" pre   # the state the next tests expect
 # BH-GF3-6: the UAC2 gadget offers the computer the sample rate chosen in the Web Console (it was
 # always 48000), also when the gadget already exists; an unsupported rate is refused.
 USB_AUDIO=$ROOT/rootfs-overlay/usr/sbin/enginex-usb-audio
@@ -639,6 +880,119 @@ sh "$GUARD" pre
 has '--phase boot2' "$ROOT/tools/az01-packer/release-gate.sh"
 has 'boot2: main UI acknowledged the current boot attempt' "$ROOT/tools/az01-packer/release-gate.sh"
 unset ENGINEX_UI_HEALTHY_AFTER ENGINEX_UI_ALIVE_CMD
+
+# Boot speed opt: warm-sealed qml-cache survives a healthy power cut (while purging newer/truncated/temp files)
+# and verified/stamped internal Database2 checks skip redundant Go invocations cleanly.
+(
+    warm_root=$TMP/warm-qml
+    mkdir -p "$warm_root/ui" "$warm_root/engine" "$warm_root/run" "$warm_root/state" "$warm_root/assign" "$warm_root/patched"
+    export ENGINEX_UI_DIR=$warm_root/ui ENGINEX_PRIMARY_UI_DIR=$warm_root/ui ENGINEX_LEGACY_UI_DIR=$warm_root/ui \
+        ENGINEX_ENGINE_DATA_DIR=$warm_root/engine ENGINEX_GUARD_PRE_MARK=$warm_root/pre-mark \
+        ENGINEX_GUARD_RUN_DIR=$warm_root/run ENGINEX_STATE_DIR=$warm_root/state \
+        ENGINEX_PLANCK_STATE=$warm_root/state/PlanckClientState.json ENGINEX_STREAMING_ACCOUNTS=$warm_root/accounts.json \
+        ENGINEX_ASSIGNMENT_DIR=$warm_root/assign ENGINEX_ASSIGNMENT_PATCHED=$warm_root/patched \
+        ENGINEX_RB_BRIDGE=/bin/true ENGINEX_ENGINE_GUARDIAN=/bin/true ENGINEX_BOOT_POLL_INTERVAL=.1
+    printf 'pack-a\n' > "$warm_root/ui/.pack-id"
+    sh "$GUARD" pre
+    sh "$GUARD" post
+    mkdir -p "$warm_root/ui/qml-cache"
+    printf '%0200d' 0 > "$warm_root/ui/qml-cache/good.qmlc"
+    tok=$(cat "$warm_root/ui/boot-token")
+    sh "$GUARD" ready "$tok"
+    sh "$GUARD" watch >/dev/null 2>&1 &
+    wpid=$!; sleep .25; kill "$wpid" 2>/dev/null || :; wait "$wpid" 2>/dev/null || :
+    [[ -f $warm_root/ui/qml-cache/.warm && $(cat "$warm_root/ui/qml-cache/.warm") == pack-a ]] ||
+        fail 'watch did not seal warm qml-cache on ui-ready'
+    # Healthy power cut: stop hook never ran, running-sentinel remains, no boot-token.
+    rm -f "$warm_root/ui/boot-token" "$warm_root/ui/boot-ready"
+    printf 'short' > "$warm_root/ui/qml-cache/trunc.qmlc"
+    printf '%0200d' 0 > "$warm_root/ui/qml-cache/post.qmlc"
+    printf '%0200d' 0 > "$warm_root/ui/qml-cache/scratch.qmlc.tmp"
+    touch -d '2026-01-01 00:00:00Z' "$warm_root/ui/qml-cache/good.qmlc"
+    touch -d '2026-01-02 00:00:00Z' "$warm_root/ui/qml-cache/.warm"
+    touch -d '2026-01-03 00:00:00Z' "$warm_root/ui/qml-cache/post.qmlc"
+    sh "$GUARD" pre
+    [[ -f $warm_root/ui/qml-cache/good.qmlc && -f $warm_root/ui/qml-cache/.warm ]] ||
+        fail 'healthy power cut wiped sealed warm qml-cache'
+    [[ ! -e $warm_root/ui/qml-cache/trunc.qmlc && ! -e $warm_root/ui/qml-cache/post.qmlc && ! -e $warm_root/ui/qml-cache/scratch.qmlc.tmp ]] ||
+        fail 'healthy power cut kept truncated, post-seal or temp qml-cache files'
+    # Pack change must still invalidate sealed warm cache.
+    printf 'pack-b\n' > "$warm_root/ui/.pack-id"
+    sh "$GUARD" pre
+    [[ ! -e $warm_root/ui/qml-cache ]] || fail 'pack update did not invalidate sealed warm qml-cache'
+    # Crash must still drop sealed cache.
+    mkdir -p "$warm_root/ui/qml-cache"
+    printf '%0200d' 0 > "$warm_root/ui/qml-cache/good.qmlc"
+    printf 'pack-b\n' > "$warm_root/ui/qml-cache/.warm"
+    SERVICE_RESULT=signal sh "$GUARD" stop
+    sh "$GUARD" pre
+    [[ ! -e $warm_root/ui/qml-cache ]] || fail 'crash kept warm-sealed qml-cache'
+)
+ok 'warm-sealed qml-cache survives healthy power cuts while purging untrusted files, pack updates and crashes'
+
+(
+    skip_root=$TMP/db-skip
+    db2="$skip_root/engine/Engine Library/Database2"
+    mkdir -p "$skip_root/ui" "$db2/OverviewData/u1" "$skip_root/run" "$skip_root/state" "$skip_root/assign" "$skip_root/patched"
+    # Valid minimal 100-byte SQLite header with reserve byte (offset 20) == 0.
+    python3 -c 'import sys; hdr=bytearray(100); hdr[:16]=b"SQLite format 3\x00"; open(sys.argv[1],"wb").write(hdr)' "$db2/m.db"
+    cp "$db2/m.db" "$db2/p.db"
+    printf 'v1 candidates=0 corrected=0 unchanged=0 skipped=0\n' > "$db2/.enginex-mp3-grid-stamp"
+    printf '{"uuid":"u1","mdb_size":100,"mdb_mod_time":0,"files":{}}\n' > "$db2/.rb-bridge-rgb-verified"
+    printf '0123456789abcdef' > "$db2/OverviewData/u1/1.rgb"
+    touch -d '2026-01-01 00:00:00Z' "$db2/m.db" "$db2/OverviewData/u1/1.rgb"
+    touch -d '2026-01-02 00:00:00Z' "$db2/.rb-bridge-rgb-verified"
+    printf '#!/bin/sh\necho "$*" >> "%s/rb.log"\n' "$skip_root" > "$skip_root/rb-stub"
+    printf '#!/bin/sh\necho "$*" >> "%s/gd.log"\n' "$skip_root" > "$skip_root/gd-stub"
+    chmod +x "$skip_root/rb-stub" "$skip_root/gd-stub"
+    export ENGINEX_UI_DIR=$skip_root/ui ENGINEX_PRIMARY_UI_DIR=$skip_root/ui ENGINEX_LEGACY_UI_DIR=$skip_root/ui \
+        ENGINEX_ENGINE_DATA_DIR=$skip_root/engine ENGINEX_GUARD_PRE_MARK=$skip_root/pre-mark \
+        ENGINEX_GUARD_RUN_DIR=$skip_root/run ENGINEX_STATE_DIR=$skip_root/state \
+        ENGINEX_PLANCK_STATE=$skip_root/state/PlanckClientState.json ENGINEX_STREAMING_ACCOUNTS=$skip_root/accounts.json \
+        ENGINEX_ASSIGNMENT_DIR=$skip_root/assign ENGINEX_ASSIGNMENT_PATCHED=$skip_root/patched \
+        ENGINEX_RB_BRIDGE=$skip_root/rb-stub ENGINEX_ENGINE_GUARDIAN=$skip_root/gd-stub
+    # First run builds identity-bound fingerprints (.rgb-prune-fp / .mp3-guard-fp); second skips both.
+    sh "$GUARD" pre
+    [[ -s $skip_root/rb.log && -s $skip_root/gd.log ]] ||
+        fail 'initial run without bound fingerprints must run rb-bridge and engine-guardian'
+    rm -f "$skip_root/rb.log" "$skip_root/gd.log"
+    sh "$GUARD" pre
+    [[ ! -s $skip_root/rb.log && ! -s $skip_root/gd.log ]] ||
+        fail 'clean verified internal Database2 invoked rb-bridge or engine-guardian unexpectedly'
+    # P1 #1: Mutating m.db change counter (bytes 24..27) + restoring an OLDER mtime (RTC rollback) must invoke rb-bridge AND engine-guardian.
+    python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[24]=9; open(sys.argv[1],"wb").write(b)' "$db2/m.db"
+    touch -d '2025-01-01 00:00:00Z' "$db2/m.db"
+    sh "$GUARD" pre
+    [[ -s $skip_root/rb.log && -s $skip_root/gd.log ]] || fail 'mutated m.db with older mtime skipped rb-bridge or engine-guardian'
+    rm -f "$skip_root/rb.log" "$skip_root/gd.log"
+    sh "$GUARD" pre
+    [[ ! -s $skip_root/rb.log && ! -s $skip_root/gd.log ]] || fail 'second clean run after re-seal did not skip'
+    # P1 #1: Replacing .rgb file with older mtime must invoke rb-bridge.
+    rm -f "$db2/OverviewData/u1/1.rgb"
+    printf 'replacement-rgb-v2' > "$db2/OverviewData/u1/1.rgb"
+    touch -d '2025-01-01 00:00:00Z' "$db2/OverviewData/u1/1.rgb"
+    sh "$GUARD" pre
+    [[ -s $skip_root/rb.log ]] || fail 'replaced .rgb with older mtime skipped rb-bridge'
+    rm -f "$skip_root/rb.log"
+    # P1 #2: Replacing m.db with older mtime while keeping v1 mp3 grid stamp must invoke engine-guardian.
+    python3 -c 'import sys; hdr=bytearray(100); hdr[:16]=b"SQLite format 3\x00"; hdr[40]=42; open(sys.argv[1],"wb").write(hdr)' "$db2/m.db.new"
+    mv "$db2/m.db.new" "$db2/m.db"
+    touch -d '2025-01-01 00:00:00Z' "$db2/m.db"
+    sh "$GUARD" pre
+    [[ -s $skip_root/gd.log ]] || fail 'replaced m.db with kept v1 stamp skipped engine-guardian'
+    rm -f "$skip_root/gd.log" "$skip_root/rb.log"
+    # Non-zero reserve byte in sibling DB must invoke engine-guardian.
+    python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[20]=7; open(sys.argv[1],"wb").write(b)' "$db2/p.db"
+    sh "$GUARD" pre
+    [[ -s $skip_root/gd.log ]] || fail 'non-zero reserve byte skipped engine-guardian'
+    rm -f "$skip_root/gd.log"
+    python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[20]=0; open(sys.argv[1],"wb").write(b)' "$db2/p.db"
+    # Missing MP3 grid stamp must invoke engine-guardian.
+    rm -f "$db2/.enginex-mp3-grid-stamp"
+    sh "$GUARD" pre
+    [[ -s $skip_root/gd.log ]] || fail 'missing mp3 grid stamp skipped engine-guardian'
+)
+ok 'engine-ui-guard pre fast-skips identity-bound internal Database2 and runs on RTC rollback, DB swap, or dirty state'
 # Quit reasons the stock script exits 0 after: the guard must restart Engine unless
 # the system is already rebooting (FactoryReset when az01-update --erase-data worked).
 mkdir -p "$TMP/guard-bin"
@@ -750,6 +1104,16 @@ printf 'lang=en\n' > "$TMP/ui-roles/settings.conf"
 ENGINEX_UI_DIR=$TMP/ui-roles PATH=$TMP/guard-bin:$PATH sh "$GUARD" pre
 has "umount $assign/JP07/JP07_Controller_Assignments.qml" "$GUARD_LOG"
 if grep -q '^mount --bind' "$GUARD_LOG"; then fail 'the 4-deck layout off must leave the stock assignment files'; fi
+# Non-player boards (all-in-ones / Gen-2 / AZ04) keep writing $patched/role for #160 without bind-mounting player assignment QMLs.
+printf 'four_deck_waveform=1\nfour_deck_role=12\n' > "$TMP/ui-roles/settings.conf"
+for board in JC11 JP24 RMZ2; do
+    printf '%s\n' "$board" > "$TMP/board-pcode"
+    : > "$GUARD_LOG"; rm -f "$GUARD_LOG.bound"
+    ENGINEX_PRODUCT_CODE_FILE=$TMP/board-pcode ENGINEX_UI_DIR=$TMP/ui-roles PATH=$TMP/guard-bin:$PATH sh "$GUARD" pre
+    [[ $(cat "$TMP/assign-patched/role") == 12 ]] || fail "$board did not record role"
+    if grep -q '^mount --bind' "$GUARD_LOG"; then fail "$board unexpectedly bind-mounted JP07/08/13/14 assignments"; fi
+done
+printf 'lang=en\n' > "$TMP/ui-roles/settings.conf"
 # Settings copy refreshes derived controls without replaying recovery or recoloring.
 mkdir -p "$TMP/ui-copy/qml-cache" "$TMP/copy-state"
 printf 'four_deck_waveform=1\nfour_deck_role=24\n' > "$TMP/ui-copy/settings.conf"
@@ -1153,6 +1517,280 @@ chmod 0444 "$sd_root/dbg/mmc1/caps"
 run_sdhs boot
 [[ $(cat "$sd_root/dbg/mmc1/caps") == 0x80000001 ]] || fail 'safe-mode boot should not enable 0x4'
 ok 'enginex-sd-highspeed: apply 0 clears 0x4, safe-mode boots stock, and non-RK3288 boards are skipped'
+
+# Redundant boot calls in the same boot must fast-exit once settled, while early boot with
+# missing host or missing card retries cleanly when host/card enumerates late (P1 #3).
+lacks 'RemainAfterExit=' "$SD_HS_UNIT"
+sdhs_fixture
+run_sdhs boot
+rm -rf "$sd_root/sys/class/mmc_host/mmc1"
+run_sdhs boot
+[[ $(cat "$sd_root/run/sd-highspeed.state") == off && -f $sd_root/run/sd-highspeed.boot-done ]] ||
+    fail 'redundant sd-highspeed boot did not keep settled off state'
+
+# Early boot with sd_high_speed=1 and missing card records armed (no boot-done), then late card arrival runs PM cycle.
+sdhs_fixture
+printf 'sd_high_speed=1\n' > "$sd_root/ui/settings.conf"
+rm -rf "$sd_root/sys/bus/mmc/devices/mmc1:aaaa" "$sd_root/dev/mmcblk1"
+run_sdhs boot
+[[ $(cat "$sd_root/dbg/mmc1/caps") == 0x80000005 ]] || fail 'no-card early boot did not set 0x4 caps'
+[[ $(cat "$sd_root/run/sd-highspeed.state") == armed && ! -e $sd_root/run/sd-highspeed.boot-done ]] ||
+    fail 'no-card early boot wrongly marked boot-done instead of armed'
+mkdir -p "$sd_root/sys/bus/mmc/devices/mmc1:aaaa/block/mmcblk1" "$sd_root/sys/bus/mmc/devices/mmc1:aaaa/power"
+printf 'SD\n' > "$sd_root/sys/bus/mmc/devices/mmc1:aaaa/type"
+dd if=/dev/zero of="$sd_root/dev/mmcblk1" bs=4096 count=2 2>/dev/null
+: > "$sd_root/caps.history"
+cat > "$sd_root/bin/dd" <<'MOCK'
+#!/bin/sh
+cat "$SDHS_CAP" >> "$SDHS_HIST"
+if [ -n "${SDHS_PM_NEW_IOS:-}" ] && grep -qx '0x80000085' "$SDHS_HIST" 2>/dev/null; then
+    printf '%s\n' "$SDHS_PM_NEW_IOS" > "$SDHS_IOS"
+fi
+exec /bin/dd "$@"
+MOCK
+chmod +x "$sd_root/bin/dd"
+SDHS_CAP="$sd_root/dbg/mmc1/caps" SDHS_HIST="$sd_root/caps.history" SDHS_IOS="$sd_root/dbg/mmc1/ios" \
+SDHS_PM_NEW_IOS="$(printf 'timing spec:\t2 (sd high-speed)')" run_sdhs boot
+has '0x80000085' "$sd_root/caps.history"
+[[ $(cat "$sd_root/run/sd-highspeed.state") == active && -f $sd_root/run/sd-highspeed.boot-done ]] ||
+    fail 'late SD card retry did not activate high-speed mode'
+: > "$sd_root/caps.history"
+chmod 0444 "$sd_root/dbg/mmc1/caps"
+run_sdhs boot
+[[ ! -s $sd_root/caps.history ]] || fail 'settled active state did not fast-exit'
+
+# Early boot with NO mmc_host at all does not record settled state, allowing late host+card udev retry.
+sdhs_fixture
+printf 'sd_high_speed=1\n' > "$sd_root/ui/settings.conf"
+mv "$sd_root/sys/class/mmc_host/mmc1" "$sd_root/mmc1.late"
+run_sdhs boot
+[[ ! -e $sd_root/run/sd-highspeed.state && ! -e $sd_root/run/sd-highspeed.boot-done ]] ||
+    fail 'missing mmc_host wrongly marked settled state'
+mv "$sd_root/mmc1.late" "$sd_root/sys/class/mmc_host/mmc1"
+: > "$sd_root/caps.history"
+cat > "$sd_root/bin/dd" <<'MOCK'
+#!/bin/sh
+cat "$SDHS_CAP" >> "$SDHS_HIST"
+if [ -n "${SDHS_PM_NEW_IOS:-}" ] && grep -qx '0x80000085' "$SDHS_HIST" 2>/dev/null; then
+    printf '%s\n' "$SDHS_PM_NEW_IOS" > "$SDHS_IOS"
+fi
+exec /bin/dd "$@"
+MOCK
+chmod +x "$sd_root/bin/dd"
+SDHS_CAP="$sd_root/dbg/mmc1/caps" SDHS_HIST="$sd_root/caps.history" SDHS_IOS="$sd_root/dbg/mmc1/ios" \
+SDHS_PM_NEW_IOS="$(printf 'timing spec:\t2 (sd high-speed)')" run_sdhs boot
+has '0x80000085' "$sd_root/caps.history"
+[[ $(cat "$sd_root/run/sd-highspeed.state") == active && -f $sd_root/run/sd-highspeed.boot-done ]] ||
+    fail 'late mmc_host retry failed to activate high-speed mode'
+# Late card arrival while UI is ready and playing must defer PM re-init cleanly.
+sdhs_fixture
+printf 'sd_high_speed=1\n' > "$sd_root/ui/settings.conf"
+printf 'ui-ready\n' > "$sd_root/ui/boot-stage"
+cat > "$sd_root/bin/dd" <<'MOCK'
+#!/bin/sh
+echo "dd should not run on late udev boot while playing" >&2
+exit 99
+MOCK
+chmod +x "$sd_root/bin/dd"
+SDHS_CLOCK_JSON='{"clockApi":true,"decks":[{"deck":1,"playing":true}]}' run_sdhs boot
+[[ $(cat "$sd_root/dbg/mmc1/caps") == 0x80000005 && $(cat "$sd_root/run/sd-highspeed.state") == deferred ]] ||
+    fail 'late boot retry did not defer while deck playing after ui-ready'
+ok 'enginex-sd-highspeed: redundant boot fast-exits once settled while late mmc_host/card enumeration retries cleanly'
+
+# Gen-1 systemd critical path does not block stream-sync/deemixd/Engine on network.target or udev-settle.
+lacks 'network.target' "$ROOT/rootfs-overlay/etc/systemd/system/stream-sync.service"
+lacks 'network.target' "$ROOT/rootfs-overlay/etc/systemd/system/enginex-deemixd.service"
+grep -Eq '^After=.*enginex-prepare\.service' "$ROOT/rootfs-overlay/etc/systemd/system/stream-sync.service" || fail 'stream-sync missing After=enginex-prepare.service'
+lacks 'systemd-udev-settle.service' "$SD_HS_UNIT"
+ok 'Gen-1 stream-sync, deemixd and sd-highspeed do not block engine.service on network.target or udev-settle'
+
+# All-model deterministic boot-path matrix: verify every Gen-1, Gen-2, and AZ04 model in the repo's
+# authoritative catalogs (az01_packer.MODELS + build-data-bundle.PREFIXES) across sd-highspeed routing/skip,
+# engine-ui-guard non-player vs player assignment mounts + SQLite/RGB/MP3 fingerprint lifecycle, and
+# (for Gen-1) enginex-suite-exec cold/warm/middle-byte tamper re-extraction.
+(
+    mm=$TMP/model-matrix
+    mkdir -p "$mm/assign/JP07" "$mm/assign/JP13" "$mm/bin"
+    printf 'import airAssignments 1.0\nMidiAssignment {\n    objectName: "SC5000 Controller Assignment"\n    Layer {\n        note: 11\n        midiChannel: globalConfig.midiChannel\n    }\n    DeckAssignmentConfig {\n        id: deckConfig\n        midiChannel: 1\n    }\n}\n' > "$mm/assign/JP07/JP07_Controller_Assignments.qml"
+    printf 'Item {}\n' > "$mm/assign/JP13/JP13_Controller_Assignments.qml"
+    cat > "$mm/bin/mount" <<'MOCK'
+#!/bin/sh
+echo "mount $*" >> "$MM_LOG"; echo "$3" >> "$MM_LOG.bound"
+MOCK
+    cat > "$mm/bin/umount" <<'MOCK'
+#!/bin/sh
+echo "umount $*" >> "$MM_LOG"; grep -vxF "$1" "$MM_LOG.bound" > "$MM_LOG.tmp" 2>/dev/null || :; mv "$MM_LOG.tmp" "$MM_LOG.bound"
+MOCK
+    cat > "$mm/bin/mountpoint" <<'MOCK'
+#!/bin/sh
+grep -qxF "$2" "$MM_LOG.bound" 2>/dev/null
+MOCK
+    chmod +x "$mm/bin/mount" "$mm/bin/umount" "$mm/bin/mountpoint"
+    printf '{\n  "Player": {\n    "string": "2",\n    "type": 4\n  }\n}\n' > "$mm/planck.json"
+
+    cat > "$mm/cases.txt" <<'EOF'
+gen1|SC5000|JP07|inmusic,jp07|rk3288|player
+gen1|SC5000M|JP08|inmusic,jp08|rk3288|player
+gen1|PRIMEGO|JP11|inmusic,jp11|rk3288|nonplayer
+gen1|SC6000|JP13|inmusic,jp13|rk3288|player
+gen1|SC6000M|JP14|inmusic,jp14|rk3288|player
+gen1|PRIME4|JC11|inmusic,jc11|rk3288|nonplayer
+gen1|PRIME2|JC16|inmusic,jc16|rk3288|nonplayer
+gen1|MIXSTREAMPRO|NH08|inmusic,nh08|rk3288|nonplayer
+gen2|SCLIVE4|JP21|inmusic,jp21|rk3288|nonplayer
+gen2|SCLIVE2|JP20|inmusic,jp20|rk3288|nonplayer
+gen2|PRIME4PLUS|JC11S|inmusic,jc11s|rk3288|nonplayer
+gen2|PRIMEGOPLUS|JP11S|inmusic,jp11s|rk3288|nonplayer
+gen2|MIXSTREAMPROPLUS|NH08S|inmusic,nh08s|rk3288|nonplayer
+gen2|MIXSTREAMPROGO|NH10|inmusic,nh10|rk3288|nonplayer
+gen2|PRIME4G2|JP24|inmusic,jp24|rk3588|nonplayer
+gen2|SYSTEMONE|RMZ2|inmusic,rmz2|rk3588|nonplayer
+EOF
+    python3 -I - "$ROOT" "$mm/cases.txt" <<'PY' || fail 'model matrix drifted from authoritative repo catalog'
+import importlib.util, sys
+from pathlib import Path
+repo, cases_path = Path(sys.argv[1]), Path(sys.argv[2])
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+az = load_mod('az01_packer', repo / 'tools/az01-packer/az01_packer.py')
+bdb = load_mod('build_data_bundle', repo / 'tools/az01-packer/build-data-bundle.py')
+rows = [line.split('|') for line in cases_path.read_text().splitlines() if line.strip()]
+g1 = {c: (code, name.replace(' ', '')) for gen, name, code, c, _, _ in rows if gen == 'gen1'}
+assert {k: (v[0], v[1].replace(' ', '')) for k, v in az.MODELS.items()} == g1, (az.MODELS, g1)
+g2 = {m: (code, soc) for gen, m, code, _, soc, _ in rows if gen == 'gen2'}
+assert set(g2) == set(bdb.PREFIXES), (set(g2), set(bdb.PREFIXES))
+for m, (code, soc) in g2.items():
+    assert bdb.MODEL_NAMES[m].endswith('-' + code), (m, code, bdb.MODEL_NAMES[m])
+    assert soc == ('rk3588' if m in bdb.AZ04 else 'rk3288'), (m, soc)
+PY
+
+    python3 - "$mm/a1.gz" "$mm/a2.gz" <<'PY'
+import sys, zlib
+def gz_member(raw: bytes) -> bytes:
+    c = zlib.compressobj(level=0, wbits=16 + zlib.MAX_WBITS)
+    return c.compress(raw) + c.flush()
+head = gz_member(b"#!/bin/sh\n# " + b"H" * 5000 + b"\n")
+tail = gz_member(b"# " + b"T" * 5000 + b"\n")
+open(sys.argv[1], "wb").write(head + gz_member(b'echo m-v1 "$@"\n') + tail)
+open(sys.argv[2], "wb").write(head + gz_member(b'echo m-v2 "$@"\n') + tail)
+PY
+
+    model_count=0
+    while IFS='|' read -r gen model code compat soc role_kind; do
+        [[ -n $model ]] || continue
+        model_count=$((model_count + 1))
+
+        # 1. enginex-sd-highspeed boot behavior across all 16 models.
+        sdhs_fixture
+        printf '%s\0rockchip,%s\0' "$compat" "$soc" > "$sd_root/compatible"
+        if [[ $soc == rk3588 ]]; then
+            printf 'sd_high_speed=1\n' > "$sd_root/ui/settings.conf"
+            chmod 0444 "$sd_root/dbg/mmc1/caps"
+            run_sdhs boot
+            [[ $(cat "$sd_root/dbg/mmc1/caps") == 0x80000001 && $(cat "$sd_root/run/sd-highspeed.state") == skip && -f $sd_root/run/sd-highspeed.boot-done ]] ||
+                fail "model $model ($code): RK3588 sd-highspeed did not skip cleanly"
+            run_sdhs boot
+            [[ $(cat "$sd_root/run/sd-highspeed.state") == skip ]] || fail "model $model ($code): repeat RK3588 boot failed"
+        else
+            run_sdhs boot
+            [[ $(cat "$sd_root/dbg/mmc1/caps") == 0x80000001 && $(cat "$sd_root/run/sd-highspeed.state") == off && -f $sd_root/run/sd-highspeed.boot-done ]] ||
+                fail "model $model ($code): RK3288 off boot mismatch"
+            rm -rf "$sd_root/run"/*
+            printf 'sd_high_speed=1\n' > "$sd_root/ui/settings.conf"
+            cat > "$sd_root/bin/dd" <<'MOCK'
+#!/bin/sh
+cat "$SDHS_CAP" >> "$SDHS_HIST"
+if [ -n "${SDHS_PM_NEW_IOS:-}" ] && grep -qx '0x80000085' "$SDHS_HIST" 2>/dev/null; then
+    printf '%s\n' "$SDHS_PM_NEW_IOS" > "$SDHS_IOS"
+fi
+exec /bin/dd "$@"
+MOCK
+            chmod +x "$sd_root/bin/dd"
+            SDHS_CAP="$sd_root/dbg/mmc1/caps" SDHS_HIST="$sd_root/caps.history" SDHS_IOS="$sd_root/dbg/mmc1/ios" \
+            SDHS_PM_NEW_IOS="$(printf 'timing spec:\t2 (sd high-speed)')" run_sdhs boot
+            [[ $(cat "$sd_root/dbg/mmc1/caps") == 0x80000005 && $(cat "$sd_root/run/sd-highspeed.state") == active && -f $sd_root/run/sd-highspeed.boot-done ]] ||
+                fail "model $model ($code): RK3288 high-speed activation failed"
+            : > "$sd_root/caps.history"; chmod 0444 "$sd_root/dbg/mmc1/caps"
+            run_sdhs boot
+            [[ ! -s $sd_root/caps.history ]] || fail "model $model ($code): settled active boot did not fast-exit"
+        fi
+
+        # 2. engine-ui-guard pre: role/assignment handling + DB/RGB/MP3 fingerprint fast-skip & invalidation.
+        mc=$mm/case-$code
+        db2="$mc/engine/Engine Library/Database2"
+        mkdir -p "$mc/ui" "$db2/OverviewData/u1" "$mc/run" "$mc/state" "$mc/patched"
+        printf '%s\n' "$code" > "$mc/pcode"
+        printf 'four_deck_waveform=1\nfour_deck_role=12\n' > "$mc/ui/settings.conf"
+        python3 -c 'import sys; hdr=bytearray(100); hdr[:16]=b"SQLite format 3\x00"; open(sys.argv[1],"wb").write(hdr)' "$db2/m.db"
+        printf 'v1\n' > "$db2/.enginex-mp3-grid-stamp"
+        printf '{"uuid":"u1","mdb_size":100,"mdb_mod_time":0,"files":{}}\n' > "$db2/.rb-bridge-rgb-verified"
+        printf '0123456789abcdef' > "$db2/OverviewData/u1/1.rgb"
+        touch -d '2026-01-01 00:00:00Z' "$db2/m.db" "$db2/OverviewData/u1/1.rgb"
+        touch -d '2026-01-02 00:00:00Z' "$db2/.rb-bridge-rgb-verified"
+        printf '#!/bin/sh\necho "$*" >> "%s/rb.log"\n' "$mc" > "$mc/rb-stub"
+        printf '#!/bin/sh\necho "$*" >> "%s/gd.log"\n' "$mc" > "$mc/gd-stub"
+        chmod +x "$mc/rb-stub" "$mc/gd-stub"
+        : > "$mc/guard.log"; rm -f "$mc/guard.log.bound"
+        run_mm_guard() {
+            MM_LOG=$mc/guard.log \
+            ENGINEX_PRODUCT_CODE_FILE=$mc/pcode ENGINEX_UI_DIR=$mc/ui ENGINEX_PRIMARY_UI_DIR=$mc/ui ENGINEX_LEGACY_UI_DIR=$mc/ui \
+            ENGINEX_ENGINE_DATA_DIR=$mc/engine ENGINEX_GUARD_PRE_MARK=$mc/pre-mark ENGINEX_GUARD_RUN_DIR=$mc/run \
+            ENGINEX_STATE_DIR=$mc/state ENGINEX_PLANCK_STATE=$mm/planck.json ENGINEX_STREAMING_ACCOUNTS=$mc/accounts.json \
+            ENGINEX_ASSIGNMENT_DIR=$mm/assign ENGINEX_ASSIGNMENT_PATCHED=$mc/patched \
+            ENGINEX_RB_BRIDGE=$mc/rb-stub ENGINEX_ENGINE_GUARDIAN=$mc/gd-stub \
+            PATH=$mm/bin:$PATH sh "$GUARD" pre
+        }
+        run_mm_guard
+        [[ $(cat "$mc/patched/role") == 12 ]] || fail "model $model ($code): did not record role=12"
+        if [[ $role_kind == player ]]; then
+            grep -q '^mount --bind ' "$mc/guard.log" || fail "player $model ($code): did not bind assignment QML"
+        else
+            if grep -q '^mount --bind ' "$mc/guard.log"; then fail "non-player $model ($code): bound player assignment QML"; fi
+        fi
+        [[ -s $mc/rb.log && -s $mc/gd.log && -s $mc/ui/.rgb-prune-fp && -s $mc/ui/.mp3-guard-fp ]] ||
+            fail "model $model ($code): initial run did not run tools and write bound fingerprints"
+        : > "$mc/rb.log"; : > "$mc/gd.log"
+        run_mm_guard
+        [[ ! -s $mc/rb.log && ! -s $mc/gd.log ]] || fail "model $model ($code): warm run did not fast-skip"
+        python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[24]=7; open(sys.argv[1],"wb").write(b)' "$db2/m.db"
+        touch -d '2025-01-01 00:00:00Z' "$db2/m.db"
+        run_mm_guard
+        [[ -s $mc/rb.log && -s $mc/gd.log ]] || fail "model $model ($code): mutated older-mtime m.db did not re-trigger"
+
+        # 3. Gen-1 suite unpack / warm skip / middle-byte tamper check per Gen-1 model.
+        if [[ $gen == gen1 ]]; then
+            ms=$mc/share mb=$mc/suite-bin
+            mkdir -p "$ms" "$mb"
+            cp "$mm/a1.gz" "$ms/enginex-suite.gz"
+            [[ $(ENGINEX_SUITE_SHARE=$ms ENGINEX_SUITE_DIR=$mb sh "$ROOT/rootfs-overlay/usr/local/bin/enginex-suite-exec" "$code") == "m-v1 $code" ]] ||
+                fail "model $model ($code): suite cold unpack failed"
+            id1=$(cat "$mb/enginex-suite.id")
+            [[ $(ENGINEX_SUITE_SHARE=$ms ENGINEX_SUITE_DIR=$mb sh "$ROOT/rootfs-overlay/usr/local/bin/enginex-suite-exec" "$code") == "m-v1 $code" ]] ||
+                fail "model $model ($code): suite warm skip failed"
+            cp "$mm/a2.gz" "$ms/enginex-suite.gz"
+            touch -d '2025-12-31 00:00:00Z' "$ms/enginex-suite.gz"
+            [[ $(ENGINEX_SUITE_SHARE=$ms ENGINEX_SUITE_DIR=$mb sh "$ROOT/rootfs-overlay/usr/local/bin/enginex-suite-exec" "$code") == "m-v2 $code" ]] ||
+                fail "model $model ($code): suite middle-byte tamper re-unpack failed"
+            [[ $(cat "$mb/enginex-suite.id") != "$id1" ]] || fail "model $model ($code): suite.id did not rotate"
+        fi
+    done < "$mm/cases.txt"
+    [[ $model_count -eq 16 ]] || fail "expected 16 models in matrix, ran $model_count"
+)
+ok 'all-model deterministic boot matrix passed across all 16 Gen-1, Gen-2, and AZ04 models'
+
+[[ -L $ROOT/rootfs-overlay/etc/systemd/system/multi-user.target.wants/stream-sync.service ]] ||
+    fail 'stream-sync.service must be enabled in multi-user.target.wants'
+[[ ! -e $ROOT/rootfs-overlay/etc/systemd/system/multi-user.target.wants/rb-bridge.service ]] ||
+    fail 'rb-bridge.service must not be enabled as a separate daemon (now inside stream-sync)'
+[[ ! -e $ROOT/rootfs-overlay/etc/systemd/system/multi-user.target.wants/enginex-deemixd.service ]] ||
+    fail 'enginex-deemixd.service must not be enabled as a separate daemon (now inside stream-sync)'
+has 'Environment=GOMEMLIMIT=48MiB' "$ROOT/rootfs-overlay/etc/systemd/system/stream-sync.service"
+has 'Environment=GOGC=50' "$ROOT/rootfs-overlay/etc/systemd/system/stream-sync.service"
+lacks 'enginex-deemixd.service' "$ROOT/rootfs-overlay/etc/systemd/system/stream-sync.service"
+ok '3-in-1 stream-sync systemd unit enables memory limits without separate rb-bridge/deemixd daemons'
 
 python3 -m unittest discover -s "$ROOT/sim/qengine" -p test_smoke.py >/dev/null
 [[ ! -s $HOST_COMMAND_LOG ]] || fail "unexpected host command: $(cat "$HOST_COMMAND_LOG")"

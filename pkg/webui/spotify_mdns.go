@@ -17,7 +17,7 @@ const (
 	spotifyMDNSService  = "_spotify-connect._tcp.local"
 	spotifyMDNSInstance = "EngineX OS"
 	spotifyMDNSPort     = 8080
-	spotifyMDNSEvery    = 15 * time.Second
+	spotifyMDNSEvery    = 60 * time.Second
 )
 
 const mdnsA, mdnsPTR, mdnsTXT, mdnsSRV, mdnsANY = 1, 12, 16, 33, 255

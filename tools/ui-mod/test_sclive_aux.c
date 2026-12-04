@@ -1,6 +1,6 @@
 // Build host, native armhf; executes A32 trampolines against the real stock Engines.
 // arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -o test_sclive_aux test_sclive_aux.c -ldl -lpthread
-// ./test_sclive_aux <5.3.0 Engine> <5.3.0-sclive4 Engine>
+// ./test_sclive_aux <5.4.0 Engine> <5.4.0-sclive4 Engine>
 #define ENGINE_UI_HOOK_TEST
 int hook_test_engine;
 #include "engine_ui_hook.c"
@@ -203,7 +203,8 @@ static void test_image(const char *path, int sclive) {
     struct dl_phdr_info info = {.dlpi_addr=(uintptr_t)image,
         .dlpi_phdr=(void *)(image + h->e_phoff), .dlpi_phnum=h->e_phnum};
     uintptr_t found = 0; engine_base(&info, sizeof info, &found);
-    assert(found == (uintptr_t)image && !strcmp(build->name, sclive ? "5.3.0-sclive4" : "5.3.0"));
+    assert(found == (uintptr_t)image && build != NULL);
+    assert(!strcmp(build->name, sclive ? "5.4.0-sclive4" : "5.4.0"));
     uchar *id = memmem(image, size, build->id, 20); assert(id);
     *id ^= 1; found = 0; engine_base(&info, sizeof info, &found); assert(!found); *id ^= 1;
     unsigned sites = 0;
@@ -226,11 +227,12 @@ static void test_image(const char *path, int sclive) {
         __builtin___clear_cache((char *)image, (char *)image + len);
         uchar config[0x600] = {0}, expected[0x600] = {0};
         for (unsigned i = 0; i < 5; i++) expected[build->config_field[i]] = i == 4 ? 0 : 1;
-        if (!strcmp(build->name, "5.3.0")) expected[0x2a7] = 1; // gen1 5.3.0 only: hasStemsProcessorFactoryInstalled
+        if (!strcmp(build->name, "5.4.0"))
+            expected[0x2b8] = 1; // gen1 only: hasStemsProcessorFactoryInstalled
         expected[0x54] = 1;
-        if (build->bt_send) expected[3] = 1; // Config.audio.hasBluetoothOutput: Engine's own A2DP source (5.3.0.5)
+        if (build->bt_send) expected[3] = 1; // Config.audio.hasBluetoothOutput: Engine's own A2DP source
         uint32_t zoom = 30; memcpy(expected + build->config_zoom, &zoom, 4);
-        if (enabled) expected[0x26] = expected[0x4d1] = 1;
+        if (enabled) expected[0x26] = expected[0x501] = 1;
         ((void (*)(void *))(uintptr_t)config_jump[1])(config);
         assert(!memcmp(config, expected, sizeof config));
         memcpy(image + build->config_site + 8, stock + build->config_site + 8, 4);
@@ -251,14 +253,18 @@ static void test_image(const char *path, int sclive) {
         const uint32_t process_return[] = {0xe5801000, 0xe1cd40d0, 0xe1cd60d8, 0xe28dd024, 0xe12fff1e};
         const uint32_t control_return[] = {0xe580c000, 0xe1cd40d0, 0xe28dd018, 0xe12fff1e};
         const uint32_t init_return[] = {0xe5801000, 0xe1cd40d0, 0xe28dd024, 0xe12fff1e};
-        memcpy(image + 0xcbd974, process_return, sizeof process_return);
-        memcpy(image + 0xdba45c, control_return, sizeof control_return);
-        memcpy(image + 0x1ba13c8, init_return, sizeof init_return);
+        const uint32_t proc_off = 0xd73354u;
+        const uint32_t ctrl_off = 0xe6e094u;
+        const uint32_t init_off = 0x1cc7568u;
+        const uint32_t lit_off = 0xe6e384u;
+        memcpy(image + proc_off, process_return, sizeof process_return);
+        memcpy(image + ctrl_off, control_return, sizeof control_return);
+        memcpy(image + init_off, init_return, sizeof init_return);
         __builtin___clear_cache((char *)image, (char *)image + len);
         uintptr_t marker = 0;
         aux_process_native(&marker, (void *)0x1234); assert(marker == 0x1234);
         aux_control_native(&marker, NULL, 0, 0);
-        uint32_t literal; memcpy(&literal, stock + 0xdba74c, 4); assert(marker == literal);
+        uint32_t literal; memcpy(&literal, stock + lit_off, 4); assert(marker == literal);
         assert(aux_init_native(&marker, (void *)0x5678, NULL, NULL, 0) == &marker && marker == 0x5678);
         munmap((void *)aux_process_native, page); munmap((void *)aux_control_native, page); munmap((void *)aux_init_native, page);
         puts("Real Engine: three A32 prologue trampolines incl. relocated PIC literal; mismatch/config refusal: PASS");
@@ -268,11 +274,12 @@ static void test_image(const char *path, int sclive) {
     free(stock); munmap(image, len);
 }
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 5);
     char path[] = "/tmp/sclive-aux-board-XXXXXX";
     int fd = mkstemp(path); assert(fd >= 0); close(fd);
     board_file = product_code_path = path;
     test_image(argv[1], 0); test_image(argv[2], 1);
+    if (argc == 5) { test_image(argv[3], 0); test_image(argv[4], 1); }
     test_startup(); test_sources(); test_selector(); test_selector_threads();
     unlink(path);
     return 0;

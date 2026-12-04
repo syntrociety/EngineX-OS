@@ -83,7 +83,7 @@ func TestRestoreStockOfficialDownload(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); w.Write(image) }))
 	t.Cleanup(server.Close)
 	firmware := stockFirmware["SC6000M"]
-	firmware.URL = server.URL + "/SC6000M-5.3.0-Update.img"
+	firmware.URL = server.URL + "/SC6000M-5.4.0-Update.img"
 	stockFirmware["SC6000M"] = firmware
 	o := testOpts(t)
 	o.RestoreStock = true

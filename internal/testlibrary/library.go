@@ -134,3 +134,28 @@ func ExportDrive(t testing.TB, root string) {
 		}
 	}
 }
+
+// OfflineStreamingMetadataDDL is the one table Engine 5.4.0 (schema 3.0.3) adds to m.db,
+// as dumped from a real SC5000; every other m.db object and all of hm.db match 3.0.2.
+const OfflineStreamingMetadataDDL = `CREATE TABLE OfflineStreamingMetadata (
+	trackId INTEGER PRIMARY KEY,
+	offlineValidUntil INTEGER,
+	offlineRevalidateAt INTEGER,
+	manifestHash TEXT,
+	licenseSecurityToken TEXT,
+	productId TEXT,
+	productType TEXT,
+	audioQuality TEXT,
+	audioMode TEXT,
+	FOREIGN KEY(trackId) REFERENCES Track(id) ON DELETE CASCADE ON UPDATE CASCADE
+)`
+
+// Schema303 turns a 3.0.2 m.db fixture into Engine 5.4.0's 3.0.3 one.
+func Schema303(t testing.TB, db *sql.DB) {
+	t.Helper()
+	for _, q := range []string{OfflineStreamingMetadataDDL, "UPDATE Information SET schemaVersionPatch=3"} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

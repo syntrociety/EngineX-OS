@@ -7,25 +7,6 @@ int hook_test_engine;
 
 static float *const *expected_output;
 static unsigned calls;
-static uint32_t master_copy(void *h, void *c, int ic, const float *const *in,
-                            int oc, float *const *out, int frames) {
-    (void)h; (void)c; assert(ic == oc);
-    for (int ch = 0; ch < oc; ++ch) memcpy(out[ch], in[ch], (size_t)frames * sizeof(float));
-    return 7;
-}
-static void test_px_master_bypass(void) {
-    dsp_originals[DSP_MASTER] = (void *)master_copy;
-    fx_selector_master_bypass = 1;
-    pioneer_fx_mode = SC_PFX_SPACE; /* an old settings.conf value at startup */
-    for (unsigned n = 0; n < 1000; ++n) {
-        float a[128], b[128], l[128], r[128];
-        for (unsigned i = 0; i < 128; ++i) a[i] = b[i] = 0.2f;
-        const float *in[] = {a, b}; float *out[] = {l, r};
-        assert(hook_master_output(NULL, NULL, 2, in, 2, out, 128) == 7);
-        assert(!memcmp(a, l, sizeof a) && !memcmp(b, r, sizeof b));
-    }
-    puts("test_px_master_bypass PASS");
-}
 static void stock(void *self, float *const *in, float *const *out, uint32_t frames) {
     assert(self && out == expected_output);
     ++calls;
@@ -195,11 +176,11 @@ static void *ready_writer(void *path) {
 }
 
 static void test_px_product_scope(void) {
-    assert(px_selector_capable("5.3.0", "JC11"));
-    assert(!px_selector_capable("5.3.0", "JP07"));
-    assert(!px_selector_capable("5.3.0", "JP08"));
-    assert(!px_selector_capable("5.0.4", "JC11"));
-    assert(!px_selector_capable("5.3.0-sclive4", "JC11"));
+    assert(px_selector_capable("5.4.0", "JC11"));
+    assert(!px_selector_capable("5.4.0", "JP07"));
+    assert(!px_selector_capable("5.4.0", "JP08"));
+    assert(!px_selector_capable("unknown", "JC11"));
+    assert(!px_selector_capable("5.4.0-sclive4", "JC11"));
     char dir[] = "/tmp/px-ready-XXXXXX", path[128];
     assert(mkdtemp(dir));
     snprintf(path, sizeof path, "%s/ready", dir);
@@ -247,7 +228,6 @@ int main(void) {
     test_px_rate_events();
     test_px_rate_render();
     test_px_ms_render();
-    test_px_master_bypass();
     puts("test_flanger_scope PASS; test_px_null_owner PASS");
     return 0;
 }

@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "sql_match.h"
 
 // Engine 5.3.0 reads a streamed track's analysis with this statement, the id inline.
 #define SC_RBX_ANALYSIS_SELECT "SELECT trackId, trackData, overviewWaveFormData, beatData, quickCues, loops, thirdPartySourceId, activeOnLoadLoops FROM PerformanceData WHERE trackId = "
@@ -17,16 +18,18 @@
 // The track whose analysis sql reads (n bytes, or NUL-terminated if n < 0), or 0.
 static long long sc_rbx_analysis_track(const char *sql, int n) {
     size_t len = sizeof SC_RBX_ANALYSIS_SELECT - 1;
-    if (!sql || (n >= 0 && (size_t)n <= len) || strncmp(sql, SC_RBX_ANALYSIS_SELECT, len)) return 0;
-    const char *p = sql + len, *end = n >= 0 ? sql + n : NULL;
+    int rem = n;
+    const char *s = sc_sql_skip_ws_and_comments_n(sql, n, &rem);
+    if (!s || (rem >= 0 && (size_t)rem <= len) || !sc_sql_istarts_with_n(s, rem, SC_RBX_ANALYSIS_SELECT, len))
+        return 0;
+    const char *p = s + len, *end = rem >= 0 ? s + rem : NULL;
     long long id = 0;
     while ((!end || p < end) && *p >= '0' && *p <= '9') {
         if (id > 100000000000LL) return 0;
         id = id * 10 + (*p++ - '0');
     }
-    if (p == sql + len) return 0;
-    while ((!end || p < end) && (*p == ' ' || *p == ';')) p++;
-    return (end ? p == end : !*p) ? id : 0;
+    if (p == s + len) return 0;
+    return sc_sql_only_trailing_ws_semi_comments_n(p, end) ? id : 0;
 }
 
 // Whether sql is Engine's read of a track's analysis with the id bound ("… = ?"): Engine
@@ -34,9 +37,9 @@ static long long sc_rbx_analysis_track(const char *sql, int n) {
 // twelve reads of the loaded row, and not one with the id in the prepared text).
 static int sc_rbx_analysis_bound(const char *sql) {
     size_t len = sizeof SC_RBX_ANALYSIS_SELECT - 1;
-    if (!sql || strncmp(sql, SC_RBX_ANALYSIS_SELECT, len) || sql[len] != '?') return 0;
-    for (sql += len + 1; *sql == ' ' || *sql == ';'; sql++) {}
-    return !*sql;
+    const char *s = sc_sql_skip_ws_and_comments(sql);
+    if (!s || !sc_sql_istarts_with_n(s, -1, SC_RBX_ANALYSIS_SELECT, len) || s[len] != '?') return 0;
+    return sc_sql_only_trailing_ws_semi_comments(s + len + 1);
 }
 
 // The streaming service's track id that ends Engine's uri ("…/855"), or 0.
@@ -92,6 +95,15 @@ static char *sc_rbx_analysis_sql(const unsigned char *b, size_t n, long long tra
 static const char *sc_rbx_dir = "/run/enginex-rbx-analysis-v3";
 static const char *sc_rbx_drives = "/media/";
 static const long sc_rbx_window = 120; // seconds a load request opens the hook for
+// Touched by the gateway when it stages <id>.cover for any streamed load (not only Pro DJ Link).
+#define SC_RBX_COVER_LOADING ".cover-loading"
+
+static int sc_rbx_window_open(const char *marker) {
+    char path[160];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", sc_rbx_dir, marker);
+    return !stat(path, &st) && time(NULL) - st.st_mtime <= sc_rbx_window;
+}
 #define SC_RBX_DOWNLOADS "/data/downloads/TIDAL/"
 #define SC_RBX_DOWNLOADS_REL "../../../../downloads/TIDAL/"
 
@@ -151,6 +163,7 @@ static void sc_rbx_link_replay(const char *key, const char *payload) {
 struct sc_rbx_sqlite {
     int (*exec)(void *, const char *, int (*)(void *, int, char **, char **), void *, char **);
     const char *(*filename)(void *, const char *);
+    int (*db_readonly)(void *, const char *);
 };
 
 struct sc_rbx_row {
@@ -461,6 +474,53 @@ static int sc_rbx_apply_cover(const struct sc_rbx_sqlite *q, void *db, long long
     return err ? -1 : changed;
 }
 
+// The streaming id of track's Track row, read without PerformanceData, or 0.
+static long long sc_rbx_track_cover_id(const struct sc_rbx_sqlite *q, void *db, long long track) {
+    char query[96];
+    struct sc_rbx_row row = {.ours = 0};
+    snprintf(query, sizeof query, "SELECT uri,label,path FROM Track WHERE id=%lld", track);
+    return !q->exec(db, query, sc_rbx_row, &row, NULL) && row.streaming ? sc_rbx_uri_id(row.uri) : 0;
+}
+
+// Engine 5.4.0 reads the jog-wheel cover with this bound statement (in its strings), before
+// and apart from the PerformanceData read.
+#define SC_RBX_ALBUM_ART_SIZE "SELECT GET_ALBUM_ART_SIZE(hash) FROM AlbumArt WHERE id = ?"
+
+static int sc_rbx_album_art_bound(const char *sql) {
+    const char *s = sc_sql_skip_ws_and_comments(sql);
+    size_t len = sizeof SC_RBX_ALBUM_ART_SIZE - 1;
+    return s && sc_sql_istarts_with_n(s, -1, SC_RBX_ALBUM_ART_SIZE, len) && sc_sql_only_trailing_ws_semi_comments(s + len);
+}
+
+struct sc_rbx_art_hit { long long track, id; };
+
+static int sc_rbx_art_row(void *arg, int n, char **v, char **names) {
+    struct sc_rbx_art_hit *hit = arg;
+    (void)names;
+    if (n == 2 && v[0] && v[1] && !strncmp(v[1], "streaming://TIDAL/Track/", 24)) {
+        hit->track = strtoll(v[0], NULL, 10);
+        hit->id = sc_rbx_uri_id(v[1]);
+    }
+    return 0;
+}
+
+// Before Engine reads AlbumArt row id: when a streamed track still points at the empty
+// placeholder and its staged cover is waiting, write it on Engine's connection first.
+// Outside a load window, or on a drive's database, not even a read is added.
+static int sc_rbx_fill_album_art(const struct sc_rbx_sqlite *q, void *db, long long album_art_id) {
+    if (album_art_id <= 0 || (!sc_rbx_window_open(SC_RBX_COVER_LOADING) && !sc_rbx_window_open(".loading"))) return 0;
+    const char *main = q->filename(db, "main");
+    if (main && !strncmp(main, sc_rbx_drives, strlen(sc_rbx_drives))) return 0;
+    char query[320];
+    struct sc_rbx_art_hit hit = {0, 0};
+    snprintf(query, sizeof query,
+             "SELECT t.id,t.uri FROM Track t JOIN AlbumArt a ON a.id = t.albumArtId "
+             "WHERE a.id = %lld AND a.albumArt IS NULL AND t.uri LIKE 'streaming://TIDAL/Track/%%' ORDER BY t.id DESC LIMIT 1",
+             album_art_id);
+    if (q->exec(db, query, sc_rbx_art_row, &hit, NULL) || hit.track <= 0 || hit.id <= 0) return 0;
+    return sc_rbx_apply_cover(q, db, hit.track, hit.id);
+}
+
 // The comparisons are part of the UPDATE on Engine's own connection. A
 // changed cue never prevents an untouched grid from receiving a source edit.
 static int sc_rbx_update_edit(const struct sc_rbx_sqlite *q, void *db, long long track,
@@ -557,17 +617,24 @@ static void sc_rbx_trace_skip(const struct sc_rbx_sqlite *q, void *db, long long
 static const char *sc_rbx_fill_track(const struct sc_rbx_sqlite *q, void *db, long long track, long long *id) {
     char path[160], query[512];
     char mapped_download[41] = "";
-    struct stat st;
-    snprintf(path, sizeof path, "%s/.loading", sc_rbx_dir);
-    if (track <= 0 || stat(path, &st) || time(NULL) - st.st_mtime > sc_rbx_window) return NULL;
+    if (track <= 0) return NULL;
+    const int have_loading = sc_rbx_window_open(".loading");
+    const int have_cover = sc_rbx_window_open(SC_RBX_COVER_LOADING);
+    if (!have_loading && !have_cover) return NULL;
     // Engine's own connection has its library attached to a main database without a file.
     const char *main = q->filename(db, "main");
     if (main && !strncmp(main, sc_rbx_drives, strlen(sc_rbx_drives))) return sc_rbx_verbose ? "skipped (a drive's database)" : NULL;
     struct sc_rbx_row row = {.ours = 0};
-    snprintf(query, sizeof query, "SELECT t.uri,t.label,t.path,CASE WHEN p.trackData IS NOT NULL THEN coalesce(p.thirdPartySourceId,-1) END FROM Track t JOIN PerformanceData p ON p.trackId=t.id WHERE t.id=%lld AND (p.trackData IS NULL OR p.thirdPartySourceId=1 OR p.thirdPartySourceId IS NULL)", track);
-    if (q->exec(db, query, sc_rbx_row, &row, NULL)) return sc_rbx_verbose ? "skipped (not a rekordbox row)" : NULL;
+    if (have_loading) {
+        snprintf(query, sizeof query, "SELECT t.uri,t.label,t.path,CASE WHEN p.trackData IS NOT NULL THEN coalesce(p.thirdPartySourceId,-1) END FROM Track t JOIN PerformanceData p ON p.trackId=t.id WHERE t.id=%lld AND (p.trackData IS NULL OR p.thirdPartySourceId=1 OR p.thirdPartySourceId IS NULL)", track);
+        if (q->exec(db, query, sc_rbx_row, &row, NULL)) return sc_rbx_verbose ? "skipped (not a rekordbox row)" : NULL;
+    }
     long long cover_id = row.streaming ? sc_rbx_uri_id(row.uri) : 0;
+    // A regular streamed track (no Pro DJ Link .loading) or one whose row Engine already
+    // analysed: its cover comes from the Track row alone.
+    if (!cover_id && have_cover) cover_id = sc_rbx_track_cover_id(q, db, track);
     if (cover_id) sc_rbx_apply_cover(q, db, track, cover_id);
+    if (!have_loading) return NULL;
     if (row.ours) {
         *id = cover_id;
         sc_rbx_remember_track(track, *id, row.download);

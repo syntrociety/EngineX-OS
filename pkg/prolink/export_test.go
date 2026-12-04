@@ -1741,3 +1741,116 @@ func TestNFSServerStopsServingAVolumeBeingEjected(t *testing.T) {
 		t.Fatal("export still serves a stick Engine is ejecting")
 	}
 }
+
+func TestExportIdleWithoutPeersAndWakesOnPeerArrival(t *testing.T) {
+	root := t.TempDir()
+	testfixture.Export(t, root)
+	ip := net.IPv4(127, 63, 0, 12)
+	cfg := ExportConfig{
+		Root:          root,
+		IP:            ip,
+		MAC:           net.HardwareAddr{2, 0, 0, 0, 0, 12},
+		DBAddr:        "127.63.0.12:0",
+		PortmapAddr:   "127.63.0.12:0",
+		DiscoveryAddr: "127.63.0.12:0",
+		StatusAddr:    "127.63.0.12:0",
+		AnnounceAddr:  "127.63.0.12:9",
+		BeatAddr:      "127.63.0.12:0",
+		ProbeDuration: 20 * time.Millisecond,
+	}
+	e := NewExporter(cfg)
+	defer e.Close()
+	if err := e.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	waitNumber(t, e, 4, 500*time.Millisecond)
+	e.SetDeck(ExportDeck{Number: 1, Master: true, Playing: true, BPM: 128, Beat: 0, At: time.Now()})
+	e.mu.Lock()
+	r := e.run
+	e.mu.Unlock()
+	if r.hasPeers() {
+		t.Fatal("unexpected peer before discovery announcement")
+	}
+	// Calling sendStatus while peerless must return cleanly without peers.
+	r.sendStatus()
+
+	state := e.Status()
+	discAddr, err := net.ResolveUDPAddr("udp4", state.DiscoveryAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerIP := net.IPv4(127, 63, 0, 13)
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: peerIP, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	pkt := make([]byte, 0x36)
+	copy(pkt, magic)
+	pkt[10] = 6
+	pkt[0x24] = 2
+	copy(pkt[0x26:], []byte{2, 0, 0, 0, 0, 99})
+	copy(pkt[0x2c:], peerIP.To4())
+	if _, err := peer.WriteToUDP(pkt, discAddr); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(time.Second)
+	for time.Now().Before(until) {
+		if r.hasPeers() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("exporter did not record arriving peer")
+}
+
+func TestExportStatusStopsWhenPeersExpire(t *testing.T) {
+	root := t.TempDir()
+	testfixture.Export(t, root)
+	ip := net.IPv4(127, 63, 0, 14)
+	cfg := ExportConfig{
+		Root:          root,
+		IP:            ip,
+		MAC:           net.HardwareAddr{2, 0, 0, 0, 0, 14},
+		DBAddr:        "127.63.0.14:0",
+		PortmapAddr:   "127.63.0.14:0",
+		DiscoveryAddr: "127.63.0.14:0",
+		StatusAddr:    "127.63.0.14:0",
+		AnnounceAddr:  "127.63.0.14:9",
+		BeatAddr:      "127.63.0.14:0",
+		ProbeDuration: 20 * time.Millisecond,
+	}
+	e := NewExporter(cfg)
+	defer e.Close()
+	if err := e.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	waitNumber(t, e, 4, 500*time.Millisecond)
+	e.mu.Lock()
+	r := e.run
+	e.mu.Unlock()
+
+	now := time.Now()
+	r.mu.Lock()
+	r.peers["127.63.0.15/02:00:00:00:00:15/2"] = exportPeer{
+		number: 2,
+		name:   "CDJ-3000",
+		first:  now,
+		seen:   now,
+		heard:  false,
+		ip:     net.IPv4(127, 63, 0, 15),
+	}
+	r.mu.Unlock()
+	if !r.hasPeers() || !r.sendStatus() {
+		t.Fatal("fresh un-heard peer within firmwareWait must keep status ticker active")
+	}
+
+	r.mu.Lock()
+	p := r.peers["127.63.0.15/02:00:00:00:00:15/2"]
+	p.seen = time.Now().Add(-11 * time.Second)
+	r.peers["127.63.0.15/02:00:00:00:00:15/2"] = p
+	r.mu.Unlock()
+	if r.hasPeers() || r.sendStatus() {
+		t.Fatal("expired peer must stop status ticker immediately before 1.5s prune tick")
+	}
+}

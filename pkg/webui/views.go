@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // uiViews is the deck's five Layout Manager views (#99): Engine has three and
@@ -19,7 +20,125 @@ type uiViews struct {
 	Views  map[string]map[string]any `json:"views"`
 }
 
-const viewsFile = "views.json"
+const (
+	viewsFile              = "views.json"
+	linkedViewMigratedFile = "linked-view-migrated"
+)
+
+func (s *Server) isPlayerOrUnmockedBoard() bool {
+	board := imagePrefix(deviceCompatible())
+	return board == "" || playerBoards[board]
+}
+
+// readViewsLocked must be called with uiMu held.
+func (s *Server) readViewsLocked() uiViews {
+	v := uiViews{Active: 1}
+	b, err := os.ReadFile(filepath.Join(s.uiDir(), viewsFile))
+	if err == nil && (json.Unmarshal(b, &v) != nil || v.valid() != nil) {
+		v = uiViews{Active: 1} // a damaged file: start over on View 1
+	}
+	if v.Views == nil {
+		v.Views = map[string]map[string]any{}
+	}
+	return v
+}
+
+// setActiveViewWaveformsLocked ensures the active view in views.json records 2 or 4
+// Decks/Waveforms so Show Linked Player starts on Paired Player (2) or 4 Decks (4).
+// Caller holds uiMu.
+func (s *Server) setActiveViewWaveformsLocked(two bool) error {
+	v := s.readViewsLocked()
+	key := strconv.Itoa(v.Active)
+	snap := v.Views[key]
+	if snap == nil {
+		snap = map[string]any{"pads": false}
+	}
+	if two {
+		snap["deckCount"] = "2 Decks"
+		snap["waveformCount"] = "2 Waveforms"
+	} else {
+		snap["deckCount"] = "4 Decks"
+		snap["waveformCount"] = "4 Waveforms"
+	}
+	v.Views[key] = snap
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(s.uiDir(), viewsFile, b)
+}
+
+func (s *Server) markLinkedViewMigratedLocked() {
+	_ = writeAtomic(s.uiDir(), linkedViewMigratedFile, []byte("1\n"))
+}
+
+func hasFourDeckWaveformConf(uiDir string) bool {
+	b, _ := readSettingsBytes(uiDir)
+	fourDeck := false
+	for _, line := range strings.Split(string(b), "\n") {
+		key, val, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && key == "four_deck_waveform" {
+			fourDeck = val == "1" || strings.EqualFold(val, "true")
+		}
+	}
+	return fourDeck
+}
+
+// migrateLinkedViewLocked performs the one-time upgrade from legacy Linked View
+// (Stock / Paired Player / 4 Decks) to Show Linked Player (Off / On following
+// Waveforms 2 vs 4). Caller holds uiMu.
+func (s *Server) migrateLinkedViewLocked() {
+	if !s.isPlayerOrUnmockedBoard() {
+		return
+	}
+	confPath := filepath.Join(s.uiDir(), "settings.conf")
+	b, err := os.ReadFile(confPath)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(string(b), "\n")
+	fourDeck, paired := false, false
+	for _, line := range lines {
+		key, val, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "four_deck_waveform":
+			fourDeck = val == "1" || strings.EqualFold(val, "true")
+		case "paired_view":
+			paired = val == "1" || strings.EqualFold(val, "true")
+		}
+	}
+	if !fourDeck {
+		return
+	}
+	if paired {
+		if err := s.setActiveViewWaveformsLocked(true); err != nil {
+			return
+		}
+		kept := make([]string, 0, len(lines))
+		for _, line := range lines {
+			if !strings.HasPrefix(strings.TrimSpace(line), "paired_view=") {
+				kept = append(kept, line)
+			}
+		}
+		if len(kept) != len(lines) {
+			if err := writeAtomic(s.uiDir(), "settings.conf", []byte(strings.Join(kept, "\n"))); err != nil {
+				return
+			}
+		}
+		s.markLinkedViewMigratedLocked()
+		return
+	}
+	if _, err := os.Stat(filepath.Join(s.uiDir(), linkedViewMigratedFile)); err == nil {
+		return
+	}
+	if err := s.setActiveViewWaveformsLocked(false); err != nil {
+		return
+	}
+	s.markLinkedViewMigratedLocked()
+}
 
 func (v uiViews) valid() error {
 	if v.Active < 1 || v.Active > 5 {
@@ -43,16 +162,10 @@ func (v uiViews) valid() error {
 }
 
 func (s *Server) viewsGet(w http.ResponseWriter, r *http.Request) {
-	v := uiViews{Active: 1}
 	s.uiMu.Lock()
-	b, err := os.ReadFile(filepath.Join(s.uiDir(), viewsFile))
+	s.migrateLinkedViewLocked()
+	v := s.readViewsLocked()
 	s.uiMu.Unlock()
-	if err == nil && (json.Unmarshal(b, &v) != nil || v.valid() != nil) {
-		v = uiViews{Active: 1} // a damaged file: start over on View 1
-	}
-	if v.Views == nil {
-		v.Views = map[string]map[string]any{}
-	}
 	respond(w, v)
 }
 
@@ -69,6 +182,9 @@ func (s *Server) viewsPost(w http.ResponseWriter, r *http.Request) {
 	b, _ := json.Marshal(v)
 	s.uiMu.Lock()
 	err := writeAtomic(s.uiDir(), viewsFile, b)
+	if err == nil && s.isPlayerOrUnmockedBoard() && hasFourDeckWaveformConf(s.uiDir()) {
+		s.markLinkedViewMigratedLocked()
+	}
 	s.uiMu.Unlock()
 	if err != nil {
 		fail(w, 500, err)

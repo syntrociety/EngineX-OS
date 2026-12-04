@@ -59,10 +59,23 @@ func Secret(path string) (string, error) {
 	return s, nil
 }
 
+// dialStems connects to the renderer; a variable so a test can stand its own connection in.
+var dialStems = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+
 // Proxy streams in to the backend's /v1/engine and the reply to out. It needs a
 // streaming HTTP/1.1 connection: the child speaks first. endpoint is a base URL
 // (a path prefix such as https://relay.example/legacy is kept).
 func Proxy(ctx context.Context, endpoint, secret string, in io.Reader, out io.Writer) error {
+	return proxyWithEncode(ctx, endpoint, secret, EncodeAAC, in, out)
+}
+
+// ProxyAAC2 is Proxy with aac2 negotiation enabled (post-window zero-PCM ticks once the
+// deck hook verifies renderer AAC packets, cutting Wi-Fi downlink by ~85%).
+func ProxyAAC2(ctx context.Context, endpoint, secret string, in io.Reader, out io.Writer) error {
+	return proxyWithEncode(ctx, endpoint, secret, EncodeAAC2, in, out)
+}
+
+func proxyWithEncode(ctx context.Context, endpoint, secret, wantEncode string, in io.Reader, out io.Writer) error {
 	u, e := url.Parse(endpoint)
 	if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 		return errors.New("invalid backend URL")
@@ -72,8 +85,16 @@ func Proxy(ctx context.Context, endpoint, secret string, in io.Reader, out io.Wr
 	defer cancel()
 	sess := &Session{}
 	pipe := newPipeline(out)
+	defer pipe.close()
 	start := time.Now()
-	up := &engineReader{r: tap{in, sess.FeedIn}, p: pipe, buf: make([]byte, 64<<10)}
+	link := dialHook() // #197: only with a hook to hand packets to is the renderer asked for Engine's encode
+	defer func() {
+		if link != nil {
+			link.giveUp() // the helper is done with it; the hook has what it needs or encodes itself
+		}
+	}()
+	up := newUploader(tap{in, sess.FeedIn}, pipe, uploadBuffer)
+	defer up.stop()
 	req, e := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(endpoint, "/")+"/v1/engine", io.NopCloser(up))
 	if e != nil {
 		return e
@@ -82,14 +103,19 @@ func Proxy(ctx context.Context, endpoint, secret string, in io.Reader, out io.Wr
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Stems-Protocol", Protocol)
 	req.Header.Set(FramingHeader, "2")
+	if link != nil {
+		req.Header.Set(EncodeHeader, wantEncode)
+	}
 	req.Close = true
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var conn atomic.Pointer[idleConn] // one request per Proxy (req.Close): its connection, for the journal's why
 	tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := dialer.DialContext(ctx, network, addr)
+		c, err := dialStems(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
-		return &idleConn{Conn: c}, nil
+		ic := &idleConn{Conn: c}
+		conn.Store(ic)
+		return ic, nil
 	}, Proxy: nil, ForceAttemptHTTP2: false, ResponseHeaderTimeout: startupTimeout, DisableCompression: true}
 	defer tr.CloseIdleConnections()
 	var startupFired atomic.Bool
@@ -123,29 +149,168 @@ func Proxy(ctx context.Context, endpoint, secret string, in io.Reader, out io.Wr
 	}
 	sess.Packed = resp.Header.Get(FramingHeader) == "2"
 	pipe.decide(sess.Packed)
+	gotEncode := resp.Header.Get(EncodeHeader)
+	if link != nil && sess.Packed && (gotEncode == EncodeAAC || (wantEncode == EncodeAAC2 && gotEncode == EncodeAAC2)) {
+		if gotEncode == EncodeAAC2 {
+			sess.AllowNoPCM = true
+			pipe.aac2 = true
+		}
+		pipe.holdFor(link)
+		defer link.close()
+	} else if link != nil {
+		link.giveUp() // an older renderer or relay: Engine encodes
+		link = nil
+	}
+	// #197 round 4: a renderer that fails or stalls mid-way no longer loses the render (with Fallback set, as on a
+	// deck): the deck's own separator takes the session over from the first frame the renderer had not returned.
+	var stalled atomic.Bool
+	stall := stallTimeout
+	if Fallback != nil {
+		go watchStall(ctx, pipe, stall, &stalled, cancel)
+	}
+	fallback := func(e error) error {
+		why := uploadCause(e, conn.Load(), up)
+		if stalled.Load() {
+			why = fmt.Errorf("no stems from the renderer for %v", stall)
+		}
+		if Fallback == nil || callerCtx.Err() != nil {
+			return why
+		}
+		at, ok := pipe.goLocal()
+		if !ok {
+			return why
+		}
+		if link != nil {
+			link.giveUp() // the hook lets Engine encode from where the renderer's packets stop
+		}
+		up.toLocal()
+		Fallback()
+		fmt.Fprintf(os.Stderr, "remote stems: the renderer stopped at frame %d (%v); the deck separates the rest itself\n", at, why)
+		select {
+		case <-pipe.endedCh:
+		case <-up.over:
+		case <-callerCtx.Done():
+		}
+		if err := pipe.EngineComplete(); err != nil {
+			return fmt.Errorf("the renderer stopped at frame %d (%v) and the deck could not finish the render: %w", at, why, err)
+		}
+		fmt.Fprintf(os.Stderr, "remote stems: ok %s, %.1fs%s; the deck separated frames %d on itself\n",
+			sess, time.Since(start).Seconds(), link.result(), at)
+		return nil
+	}
 	if f := resp.Header.Get(FramingHeader); f != "1" && f != "2" {
 		// Older renderer or relay: only the trailer says whether it finished.
 		_, e = io.Copy(pipe, resp.Body)
 		if e == nil && resp.Trailer.Get("X-Stems-Status") != "ok" {
-			return errors.New("remote renderer did not finish successfully")
+			e = errors.New("remote renderer did not finish successfully")
 		}
-		return cmp.Or(e, pipe.Complete())
+		if e = cmp.Or(e, pipe.Complete()); e != nil {
+			return fallback(e)
+		}
+		return nil
 	}
-	if e = readFrames(resp.Body, pipe, sess); e != nil {
-		return e
+	var aac func([]byte)
+	if link != nil {
+		aac = func(m []byte) { link.message(m); pipe.aacArrived() }
 	}
-	if e = pipe.Complete(); e != nil {
-		return e
+	// #197 round 3: once Engine has every frame, the renderer's end (its last packets, final reply and closing
+	// frame) gets endGrace and no more. A renderer that ends badly within it still fails the session, as before.
+	late, grace := make(chan struct{}), endGrace
+	go func() {
+		select {
+		case <-pipe.endedCh:
+		case <-ctx.Done():
+			return
+		}
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			close(late)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	e = readFramesWith(resp.Body, pipe, sess, aac)
+	if e == nil {
+		e = pipe.Complete()
 	}
-	// Engine's journal keeps child stderr: frames, blocks and wall time show where a slow render spends it.
-	fmt.Fprintf(os.Stderr, "remote stems: ok %s, %.1fs\n", sess, time.Since(start).Seconds())
+	// Engine's journal keeps child stderr: frames, blocks and wall time show where a slow render spends it;
+	// encode= says whether Engine wrote the renderer's packets (#197) or encoded the stems itself.
+	if e != nil {
+		select {
+		case <-late:
+			if errors.Is(e, context.Canceled) && callerCtx.Err() == nil && pipe.EngineComplete() == nil {
+				fmt.Fprintf(os.Stderr, "remote stems: ok %s, %.1fs%s; Engine had every frame, the renderer's end did not come within %v\n",
+					sess, time.Since(start).Seconds(), link.result(), grace)
+				return nil
+			}
+		default:
+		}
+		return fallback(e)
+	}
+	fmt.Fprintf(os.Stderr, "remote stems: ok %s, %.1fs%s\n", sess, time.Since(start).Seconds(), link.result())
 	return nil
+}
+
+// Fallback, when set, lets Proxy finish a render with the deck's own separator after the renderer failed or stalled
+// mid-way (#197 round 4: a Stems job must never vanish); it runs once just before, and stemsproc puts the helper on
+// the deck's background core there. Nil (renderers, tests): Proxy reports the failure as before.
+var Fallback func()
+
+// stallTimeout: a renderer that returns no stems for this long while it owes frames has stalled (#197 round 4). It
+// matches the upload's write deadline, which ends the same wait when the renderer also stops taking the upload.
+var stallTimeout = 30 * time.Second
+
+// watchStall cancels the request once the renderer has returned nothing for stallTimeout while it owes frames.
+func watchStall(ctx context.Context, pipe *pipeline, stall time.Duration, stalled *atomic.Bool, cancel func()) {
+	t := time.NewTicker(min(time.Second, stall/4))
+	defer t.Stop()
+	seen, since := int64(-1), time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			if n, owes := pipe.progress(); n != seen || !owes {
+				seen, since = n, now
+			} else if now.Sub(since) >= stall {
+				stalled.Store(true)
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+// endGrace is how long the renderer's end may come after Engine has every frame: as long as the hook waits for
+// the last packets (se_wait_end_ms in tools/ui-mod/stems_encode.h), so neither cuts the other short.
+var endGrace = 3 * time.Second
+
+// uploadCause names what stopped the upload when it stopped first: the transport then closes the connection, and the
+// reply's read only says "use of closed network connection", as in the first deck run with an 8 GB Mac (#197).
+func uploadCause(e error, c *idleConn, up *uploader) error {
+	if c != nil {
+		if we := c.writeErr(); we != nil {
+			return fmt.Errorf("%w (the upload stopped first: %v)", e, we)
+		}
+	}
+	if ue := up.failure(); ue != nil {
+		return fmt.Errorf("%w (the upload stopped first: %v)", e, ue)
+	}
+	return e
 }
 
 // readFrames unwraps a framed reply into out. It returns as soon as the
 // renderer's closing frame confirms a session that is complete on the wire,
 // without waiting for the HTTP response to end.
 func readFrames(body io.Reader, out io.Writer, sess *Session) error {
+	return readFramesWith(body, out, sess, nil)
+}
+
+// readFramesWith also takes the renderer's 'A' frames (#197) when the session asked for them; without aac such a
+// frame is as unknown as before.
+func readFramesWith(body io.Reader, out io.Writer, sess *Session, aac func([]byte)) error {
 	br := bufio.NewReaderSize(body, 64<<10)
 	var head [5]byte
 	var buf []byte
@@ -173,6 +338,11 @@ func readFrames(body io.Reader, out io.Writer, sess *Session) error {
 			if w, e := out.Write(buf); e != nil || w != len(buf) {
 				return cmp.Or(e, io.ErrShortWrite)
 			}
+		case 'A': // #197: a message for the hook; never in Engine's stream
+			if aac == nil {
+				return errors.New("renderer sent an unknown frame")
+			}
+			aac(buf)
 		case 'E':
 			if string(buf) != "ok" {
 				return fmt.Errorf("remote renderer %s", buf)
@@ -219,17 +389,46 @@ func (f frameWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Enforce inactivity bounds even while an HTTP upload body remains open.
-type idleConn struct{ net.Conn }
+// Enforce inactivity bounds even while an HTTP upload body remains open. The deadlines are
+// minutes long, so they are refreshed once a second, not on every call.
+type idleConn struct {
+	net.Conn
+	rd, wr time.Time // when each deadline was last set; Read and Write each run on one goroutine
+	werr   atomic.Pointer[error]
+}
+
+// writeErr is the first write that failed, as a stalled renderer's 30 s write deadline.
+func (c *idleConn) writeErr() error {
+	if p := c.werr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
 
 func (c *idleConn) Read(p []byte) (int, error) {
-	c.SetReadDeadline(time.Now().Add(10 * time.Minute))
+	if now := time.Now(); now.Sub(c.rd) >= time.Second {
+		c.rd = now
+		c.SetReadDeadline(now.Add(10 * time.Minute))
+	}
 	return c.Conn.Read(p)
 }
 func (c *idleConn) Write(p []byte) (int, error) {
-	c.SetWriteDeadline(time.Now().Add(30 * time.Second))
-	return c.Conn.Write(p)
+	if now := time.Now(); now.Sub(c.wr) >= time.Second {
+		c.wr = now
+		c.SetWriteDeadline(now.Add(uploadWriteIdle))
+	}
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.werr.CompareAndSwap(nil, &err)
+	}
+	return n, err
 }
+
+// uploadWriteIdle bounds one write of the upload: a renderer that takes nothing for this long is given up.
+var uploadWriteIdle = 30 * time.Second
+
+// uploadBuffer bounds what the deck keeps for the network when the renderer is slow: about 20 s of packed audio.
+const uploadBuffer = 4 << 20
 
 var (
 	// Engine's init header has uploadHeaderRead (provisional until timed on real
@@ -340,14 +539,20 @@ type Backend struct {
 	Slot   chan struct{}
 	Log    io.Writer
 	Name   string // separator reported by /healthz: hpss (default) or htdemucs
+	// MinFree: a session starts only with this much memory available (#197 round 3: an 8 GB Mac mini swapped and
+	// stalled a render). Short of it the deck hears "busy" before any stems and renders elsewhere, complete. 0: off.
+	MinFree uint64
 }
 type flushWriter struct {
 	w    http.ResponseWriter
 	body *idleBody
 }
 
+// responseWriteIdle bounds one write of the stems to the deck: a deck that takes none for this long is given up.
+var responseWriteIdle = 30 * time.Second
+
 func (f *flushWriter) Write(p []byte) (int, error) {
-	http.NewResponseController(f.w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+	http.NewResponseController(f.w).SetWriteDeadline(time.Now().Add(responseWriteIdle))
 	f.body.touchDrain()
 	n, e := f.w.Write(p)
 	if e == nil {
@@ -379,7 +584,8 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		device, _ := os.Hostname()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"ok": true, "protocol": Protocol, "separator": separator,
-			"backend": name, "device": device, "sessions": cap(b.Slot), "busy": len(b.Slot) >= cap(b.Slot)})
+			"backend": name, "device": device, "sessions": cap(b.Slot), "busy": len(b.Slot) >= cap(b.Slot),
+			"aac2": true, "encode": []string{EncodeAAC2, EncodeAAC}})
 		return
 	}
 	if r.Method != "POST" || r.URL.Path != "/v1/engine" {
@@ -396,6 +602,16 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "renderer busy", http.StatusServiceUnavailable)
 		return
+	}
+	if b.MinFree > 0 {
+		if free, known := availableMemory(); known && free < b.MinFree {
+			if b.Log != nil {
+				fmt.Fprintf(b.Log, "renderer busy: %.2f GB of memory free, a render needs %.2f GB\n", float64(free)/(1<<30),
+					float64(b.MinFree)/(1<<30))
+			}
+			http.Error(w, "renderer busy: low memory", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
 		http.Error(w, "full duplex required", 500)
@@ -424,6 +640,17 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	framed := framing == "1" || framing == "2"
 	if framed {
 		w.Header().Set(FramingHeader, framing)
+	}
+	// #197: the deck asked for Engine's encode too; the worker sends it when it can (engine_aac.py).
+	enc := r.Header.Get(EncodeHeader)
+	aac := framing == "2" && (enc == EncodeAAC || enc == EncodeAAC2)
+	if aac {
+		w.Header().Set(EncodeHeader, enc)
+		mode := "1"
+		if enc == EncodeAAC2 {
+			mode = "2"
+		}
+		cmd.Env = append(os.Environ(), "ENGINEX_STEMS_AAC="+mode)
 	}
 	if e = cmd.Start(); e != nil {
 		stdin.Close()
@@ -454,14 +681,20 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		dst = frameWriter{dst}
 	}
 	if framing == "2" {
-		dst = newPackWriter(dst)
+		pw := newPackWriter(dst)
+		if aac {
+			fw := dst.(frameWriter)
+			pw.aac = func(m []byte) error { return fw.frame('A', m) }
+			pw.allowNoPCM = enc == EncodeAAC2
+		}
+		dst = pw
 	}
 	_, copyErr := io.Copy(dst, stdout)
 	if copyErr != nil {
 		cancel()
 	}
 	e = cmd.Wait()
-	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(responseWriteIdle))
 	status := "failed"
 	if e == nil && copyErr == nil {
 		status = "ok"
@@ -475,6 +708,16 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body.Close()
 	<-done
 	if e != nil && b.Log != nil {
-		fmt.Fprintln(b.Log, "renderer session failed:", e)
+		var ne net.Error
+		if copyErr != nil && (errors.Is(copyErr, os.ErrDeadlineExceeded) || errors.As(copyErr, &ne) && ne.Timeout()) {
+			// #197 round 4: this server's own write deadline: the deck took none of the stems for that long.
+			fmt.Fprintf(b.Log, "renderer session ended: the deck took no stems for %v, so the worker was stopped\n", responseWriteIdle)
+		} else if copyErr != nil || r.Context().Err() != nil {
+			// The deck went first (it may have finished the render with Engine's own encode) and this server stopped
+			// the worker: nothing else killed it (#197 round 3: "signal: killed" was read as an out-of-memory kill).
+			fmt.Fprintln(b.Log, "renderer session ended: the deck closed the connection, so the worker was stopped")
+		} else {
+			fmt.Fprintln(b.Log, "renderer session failed:", e)
+		}
 	}
 }

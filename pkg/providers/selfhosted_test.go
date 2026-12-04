@@ -1,15 +1,23 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -616,5 +624,656 @@ func TestSelfHostedSubsonicErrorNotSavedAndWebDAVRelativeBase(t *testing.T) {
 	}
 	if _, err := dav.DownloadTrack(ctx, "sub/song.flac", t.TempDir()); err != nil {
 		t.Fatalf("WebDAV DownloadTrack relative failed: %v (requested=%v)", err, requested)
+	}
+}
+
+func TestSelfHostedErrorsRedactCredentials(t *testing.T) {
+	dropSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		panic(http.ErrAbortHandler)
+	}))
+	defer dropSrv.Close()
+
+	const (
+		dummyUser  = "dummy-nas-user"
+		dummyPass  = "dummy-nas-pass-999"
+		dummyToken = "dummy-nas-token-999"
+	)
+	forbidden := []string{dummyPass, dummyToken, dummyUser, "t=", "s=", "p=", "X-Plex-Token", "?"}
+	assertClean := func(t *testing.T, op string, err error, wantSubstr string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected error from dropped server, got nil", op)
+		}
+		msg := err.Error()
+		for _, bad := range forbidden {
+			if strings.Contains(msg, bad) {
+				t.Errorf("%s error leaked %q: %s", op, bad, msg)
+			}
+		}
+		if wantSubstr != "" && !strings.Contains(msg, wantSubstr) {
+			t.Errorf("%s error missing expected path %q: %s", op, wantSubstr, msg)
+		}
+	}
+
+	ctx := context.Background()
+	t.Run("subsonic-password", func(t *testing.T) {
+		p := NewSelfHostedProvider(NASConfig{
+			Protocol: "subsonic",
+			URL:      dropSrv.URL,
+			Username: dummyUser,
+			Password: dummyPass,
+			Enabled:  true,
+		}, dropSrv.Client())
+		_, err := p.Playlists(ctx)
+		assertClean(t, "Playlists", err, "/rest/getPlaylists.view")
+		_, err = p.PlaylistTracks(ctx, "pl-1")
+		assertClean(t, "PlaylistTracks", err, "/rest/getPlaylist.view")
+		_, err = p.DownloadTrack(ctx, "tr-1", t.TempDir())
+		assertClean(t, "DownloadTrack", err, "/rest/stream.view")
+	})
+
+	t.Run("subsonic-token", func(t *testing.T) {
+		p := NewSelfHostedProvider(NASConfig{
+			Protocol: "subsonic",
+			URL:      dropSrv.URL,
+			Username: dummyUser,
+			Token:    dummyToken,
+			Enabled:  true,
+		}, dropSrv.Client())
+		_, err := p.Playlists(ctx)
+		assertClean(t, "Playlists", err, "/rest/getPlaylists.view")
+		_, err = p.PlaylistTracks(ctx, "pl-1")
+		assertClean(t, "PlaylistTracks", err, "/rest/getPlaylist.view")
+		_, err = p.DownloadTrack(ctx, "tr-1", t.TempDir())
+		assertClean(t, "DownloadTrack", err, "/rest/stream.view")
+	})
+
+	t.Run("plex-token", func(t *testing.T) {
+		p := NewSelfHostedProvider(NASConfig{
+			Protocol: "plex",
+			URL:      dropSrv.URL,
+			Token:    dummyToken,
+			Enabled:  true,
+		}, dropSrv.Client())
+		_, err := p.Playlists(ctx)
+		assertClean(t, "Playlists", err, "/playlists")
+		_, err = p.PlaylistTracks(ctx, "pl-1")
+		assertClean(t, "PlaylistTracks", err, "/playlists/pl-1/items")
+		_, err = p.DownloadTrack(ctx, "/library/parts/1/song.flac", t.TempDir())
+		assertClean(t, "DownloadTrack", err, "/library/parts/1/song.flac")
+	})
+
+	t.Run("webdav-userinfo-and-query", func(t *testing.T) {
+		host := strings.TrimPrefix(dropSrv.URL, "http://")
+		p := NewSelfHostedProvider(NASConfig{
+			Protocol: "webdav",
+			URL:      "http://" + dummyUser + ":" + dummyPass + "@" + host + "/music?X-Plex-Token=" + dummyToken,
+			Enabled:  true,
+		}, dropSrv.Client())
+		_, err := p.Playlists(ctx)
+		assertClean(t, "Playlists", err, "/music")
+		_, err = p.DownloadTrack(ctx, "sub/song.flac", t.TempDir())
+		assertClean(t, "DownloadTrack", err, "/music/sub/song.flac")
+	})
+}
+
+// #335 rounds 9 and 10: a cover URL gets the NAS's credentials only on the configured
+// server's exact origin (scheme, host, effective port): http://host and https://host
+// (ports 80 and 443) are two origins, both ways; an explicit default port is the same as
+// none; https on an http NAS's own port is another origin too (TLS there can be another
+// service; round 10 drops round 9's https relaxation).
+func TestAuthorizeURLKeepsToTheConfiguredOrigin(t *testing.T) {
+	const token, pass = "plex-token-r9-335", "subsonic-pass-r9-335"
+	cases := []struct {
+		protocol, base, cover string
+		want                  bool
+	}{
+		{"plex", "http://nas.example", "https://nas.example/library/metadata/7/thumb", false},
+		{"plex", "https://nas.example", "http://nas.example/library/metadata/7/thumb", false},
+		{"plex", "https://nas.example:80", "http://nas.example/library/metadata/7/thumb", false},
+		{"plex", "https://nas.example:32400", "http://nas.example:32400/library/metadata/7/thumb", false},
+		{"plex", "http://nas.example:32400", "http://nas.example/library/metadata/7/thumb", false},
+		{"plex", "http://nas.example", "http://other.example/library/metadata/7/thumb", false},
+		{"plex", "http://nas.example", "/library/metadata/7/thumb", false},
+		{"plex", "http://nas.example", "http://nas.example/library/metadata/7/thumb", true},
+		{"plex", "http://nas.example:80", "http://NAS.example/library/metadata/7/thumb", true},
+		{"plex", "https://nas.example", "https://nas.example:443/library/metadata/7/thumb", true},
+		{"plex", "http://nas.example:32400/", "http://nas.example:32400/library/metadata/7/thumb", true},
+		{"plex", "http://nas.example:32400", "https://nas.example:32400/library/metadata/7/thumb", false},
+		{"subsonic", "http://nas.example:4533", "https://nas.example:4533/rest/getCoverArt.view?id=cv-99", false},
+		{"subsonic", "http://nas.example", "https://nas.example/rest/getCoverArt.view?id=cv-99", false},
+		{"subsonic", "https://nas.example", "http://nas.example/rest/getCoverArt.view?id=cv-99", false},
+		{"subsonic", "https://nas.example", "https://nas.example/rest/getCoverArt.view?id=cv-99", true},
+	}
+	// Round 10: a provider URL already signed for http://host (port 80) that reaches
+	// https://host (port 443) keeps none of the credentials it carried.
+	signed := NewSelfHostedProvider(NASConfig{Protocol: "plex", URL: "http://nas.example", Token: token}, nil)
+	if got := signed.AuthorizeURL("https://nas.example/library/metadata/7/thumb?X-Plex-Token=" + token); strings.Contains(got, token) {
+		t.Errorf("a URL signed for http://nas.example keeps its token on https://nas.example: %s", got)
+	}
+	sub := NewSelfHostedProvider(NASConfig{Protocol: "subsonic", URL: "http://nas.example", Username: "dj", Password: pass}, nil)
+	if got := sub.AuthorizeURL("https://nas.example/rest/getCoverArt.view?id=cv&u=dj&t=tok&s=salt"); strings.Contains(got, "t=tok") || strings.Contains(got, "u=dj") {
+		t.Errorf("a Subsonic URL signed for http://nas.example keeps its auth on https://nas.example: %s", got)
+	}
+	for _, c := range cases {
+		p := NewSelfHostedProvider(NASConfig{Protocol: c.protocol, URL: c.base, Username: "dj", Password: pass, Token: token}, nil)
+		got := p.AuthorizeURL(c.cover)
+		authorized := strings.Contains(got, token) || strings.Contains(got, "t=") || strings.Contains(got, "u=dj")
+		if authorized != c.want {
+			t.Errorf("%s NAS %s, cover %s: authorized=%v (%s), want %v", c.protocol, c.base, c.cover, authorized, got, c.want)
+		}
+		if !c.want && got != c.cover {
+			t.Errorf("%s NAS %s: a cover of another origin changed: %s -> %s", c.protocol, c.base, c.cover, got)
+		}
+		if p.OnOrigin(c.cover) != c.want {
+			t.Errorf("%s NAS %s, cover %s: OnOrigin=%v, want %v", c.protocol, c.base, c.cover, !c.want, c.want)
+		}
+	}
+}
+
+func makeProviderTestCBRMP3(frames int) []byte {
+	const frameLen = 417 // MPEG1 Layer III, 128 kbps, 44.1 kHz
+	hdr := [4]byte{0xff, 0xfb, 0x90, 0x00}
+	var b bytes.Buffer
+	b.Grow(frames * frameLen)
+	pad := make([]byte, frameLen-4)
+	for range frames {
+		b.Write(hdr[:])
+		b.Write(pad)
+	}
+	return b.Bytes()
+}
+
+func makeProviderTestID3(payload int) []byte {
+	out := make([]byte, 10+payload)
+	copy(out[:3], "ID3")
+	out[3] = 3
+	out[6] = byte((payload >> 21) & 0x7f)
+	out[7] = byte((payload >> 14) & 0x7f)
+	out[8] = byte((payload >> 7) & 0x7f)
+	out[9] = byte(payload & 0x7f)
+	return out
+}
+
+func makeProviderTestFLAC(seconds int) []byte {
+	sr := uint64(44100)
+	samples := uint64(seconds) * sr
+	var out [42]byte
+	copy(out[:4], "fLaC")
+	copy(out[4:8], []byte{0x80, 0x00, 0x00, 34}) // last metadata block = STREAMINFO
+	packed := (sr << 44) | (1 << 41) | (15 << 36) | samples
+	binary.BigEndian.PutUint64(out[18:], packed)
+	return append(out[:], make([]byte, 200<<10)...)
+}
+
+func TestSelfHostedWebDAVCloudreveAndHTML(t *testing.T) {
+	const (
+		user        = "dav-dj"
+		pass        = "pw-secret-cloudreve"
+		signedQuery = "sig=signed-secret"
+	)
+
+	type recordedReq struct {
+		path, query, rng, auth, cookie, ref string
+	}
+	var mu sync.Mutex
+	var cdnReqs []recordedReq
+
+	mp3Bytes := makeProviderTestCBRMP3(2300) // ~60 s CBR 128k MP3 (~959 KB)
+
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cdnReqs = append(cdnReqs, recordedReq{
+			path:   r.URL.Path,
+			query:  r.URL.RawQuery,
+			rng:    r.Header.Get("Range"),
+			auth:   r.Header.Get("Authorization"),
+			cookie: r.Header.Get("Cookie"),
+			ref:    r.Referer(),
+		})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/storage/song.mp3":
+			if r.URL.RawQuery != signedQuery {
+				http.Error(w, "missing signature", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+				s, _ := strconv.Atoi(parts[0])
+				e, _ := strconv.Atoi(parts[1])
+				if e >= len(mp3Bytes) {
+					e = len(mp3Bytes) - 1
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(mp3Bytes)))
+				w.WriteHeader(http.StatusPartialContent)
+				w.Write(mp3Bytes[s : e+1])
+				return
+			}
+			w.Write(mp3Bytes)
+		case "/storage/fail.mp3":
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			panic(http.ErrAbortHandler)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdn.Close()
+
+	var sameOriginSawAuth bool
+	var sameOriginSawRef string
+	cloudreve := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "PROPFIND" && (r.URL.Path == "/" || r.URL.Path == ""):
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `<!doctype html><html><body>Cloudreve Web UI</body></html>`)
+		case r.Method == "PROPFIND" && strings.TrimSuffix(r.URL.Path, "/") == "/dav":
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+  <D:response><D:href>/dav/Tracks/</D:href><D:propstat><D:prop><D:displayname>Tracks</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+  <D:response><D:href>/dav/song.mp3</D:href><D:propstat><D:prop><D:displayname>Song</D:displayname><D:getcontentlength>%d</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>`, len(mp3Bytes))
+		case r.Method == http.MethodGet && r.URL.Path == "/dav/song.mp3":
+			http.Redirect(w, r, cdn.URL+"/storage/song.mp3?"+signedQuery, http.StatusFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/dav/Tracks/alias.mp3":
+			http.Redirect(w, r, "/dav/Tracks/real.mp3", http.StatusFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/dav/Tracks/real.mp3":
+			u, pw, ok := r.BasicAuth()
+			mu.Lock()
+			sameOriginSawAuth = ok && u == user && pw == pass
+			sameOriginSawRef = r.Referer()
+			mu.Unlock()
+			w.Write([]byte("SAME-ORIGIN-MP3"))
+		case r.Method == http.MethodGet && r.URL.Path == "/dav/Tracks/fail.mp3":
+			http.Redirect(w, r, cdn.URL+"/storage/fail.mp3?"+signedQuery, http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloudreve.Close()
+
+	ctx := context.Background()
+
+	// 1. Bare HTML host and OpenList 405 root return ErrNotWebDAV and WebDAVProbeWebPage.
+	bare := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: cloudreve.URL + "/", Username: user, Password: pass, Enabled: true}, nil)
+	if lists, err := bare.Playlists(ctx); !errors.Is(err, ErrNotWebDAV) || len(lists) != 0 {
+		t.Fatalf("bare HTML host Playlists = (%v, %v), want ErrNotWebDAV", lists, err)
+	}
+	if got := bare.ProbeWebDAV(ctx); got != WebDAVProbeWebPage {
+		t.Fatalf("ProbeWebDAV(/) = %v, want WebDAVProbeWebPage", got)
+	}
+
+	openlist := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "PROPFIND" && (r.URL.Path == "/" || r.URL.Path == ""):
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		case r.Method == "PROPFIND" && strings.TrimSuffix(r.URL.Path, "/") == "/dav":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprint(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer openlist.Close()
+	olBare := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: openlist.URL, Username: user, Password: pass, Enabled: true}, nil)
+	if lists, err := olBare.Playlists(ctx); !errors.Is(err, ErrNotWebDAV) || len(lists) != 0 {
+		t.Fatalf("405 bare host Playlists = (%v, %v), want ErrNotWebDAV", lists, err)
+	}
+	if got := olBare.ProbeWebDAV(ctx); got != WebDAVProbeWebPage {
+		t.Fatalf("ProbeWebDAV(405 /) = %v, want WebDAVProbeWebPage", got)
+	}
+	olDAV := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: openlist.URL + "/dav/", Username: user, Password: pass, Enabled: true}, nil)
+	if got := olDAV.ProbeWebDAV(ctx); got != WebDAVProbeOK || !olDAV.ProbeWebDAVStrict207(ctx) {
+		t.Fatalf("ProbeWebDAV(openlist /dav/) = %v, strict207=%v", got, olDAV.ProbeWebDAVStrict207(ctx))
+	}
+
+	// 2. Listing and download on Cloudreve /dav/ carry no credentials or cookies to CDN.
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{cloudreve.URL, cdn.URL} {
+		u, _ := url.Parse(raw)
+		jar.SetCookies(u, []*http.Cookie{{Name: "cloudreve_session", Value: "secret-cookie-val"}})
+	}
+	cli := &http.Client{Jar: jar}
+	p := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: cloudreve.URL + "/dav/", Username: user, Password: pass, Enabled: true}, cli)
+	if got := p.ProbeWebDAV(ctx); got != WebDAVProbeOK || !p.ProbeWebDAVStrict207(ctx) {
+		t.Fatalf("ProbeWebDAV(/dav/) = %v, strict207=%v", got, p.ProbeWebDAVStrict207(ctx))
+	}
+	tracks, err := p.PlaylistTracks(ctx, "root")
+	if err != nil || len(tracks) != 1 || tracks[0].DurationMS < 59000 || tracks[0].DurationMS > 61000 {
+		t.Fatalf("PlaylistTracks(/dav/) = (%+v, %v), want DurationMS ~60000", tracks, err)
+	}
+	dest, err := p.DownloadTrack(ctx, "/dav/song.mp3", t.TempDir())
+	if err != nil {
+		t.Fatalf("DownloadTrack(/dav/song.mp3) failed: %v", err)
+	}
+	gotBytes, _ := os.ReadFile(dest)
+	if !bytes.Equal(gotBytes, mp3Bytes) {
+		t.Fatalf("DownloadTrack len = %d, want %d", len(gotBytes), len(mp3Bytes))
+	}
+	mu.Lock()
+	snapshot := append([]recordedReq(nil), cdnReqs...)
+	mu.Unlock()
+	if len(snapshot) != 2 {
+		t.Fatalf("expected 2 CDN requests (1 range probe + 1 download), got %d: %+v", len(snapshot), snapshot)
+	}
+	for _, r := range snapshot {
+		if r.auth != "" || r.cookie != "" || r.ref != "" {
+			t.Fatalf("CDN received leaked headers: %+v", r)
+		}
+	}
+
+	// 3. Same-origin redirect keeps Basic auth and strips Referer.
+	dest2, err := p.DownloadTrack(ctx, "/dav/Tracks/alias.mp3", t.TempDir())
+	if err != nil {
+		t.Fatalf("same-origin DownloadTrack failed: %v", err)
+	}
+	mu.Lock()
+	sawAuth, sawRef := sameOriginSawAuth, sameOriginSawRef
+	mu.Unlock()
+	if b, _ := os.ReadFile(dest2); string(b) != "SAME-ORIGIN-MP3" || !sawAuth || sawRef != "" {
+		t.Fatalf("same-origin redirect mismatch: body=%q auth=%v ref=%q", b, sawAuth, sawRef)
+	}
+
+	// 4. Signed redirect transport failure redacts query secrets.
+	_, err = p.DownloadTrack(ctx, "/dav/Tracks/fail.mp3", t.TempDir())
+	if err == nil || strings.Contains(err.Error(), "signed-secret") || strings.Contains(err.Error(), pass) {
+		t.Fatalf("failed download leaked secret or succeeded: %v", err)
+	}
+}
+
+func TestSelfHostedWebDAVDurationProbeFromHeader(t *testing.T) {
+	cbr120 := makeProviderTestCBRMP3(4600)                                           // ~120s
+	id3Jump := append(makeProviderTestID3(140<<10), makeProviderTestCBRMP3(1800)...) // ~47s
+	flac80 := makeProviderTestFLAC(80)
+
+	var cbrGets, id3Gets, flacGets, brokenGets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+  <D:response><D:href>/dav/cbr120.mp3</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength></D:prop></D:propstat></D:response>
+  <D:response><D:href>/dav/bigid3.mp3</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength></D:prop></D:propstat></D:response>
+  <D:response><D:href>/dav/track.flac</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength></D:prop></D:propstat></D:response>
+  <D:response><D:href>/dav/missing.mp3</D:href><D:propstat><D:prop><D:getcontentlength>1024</D:getcontentlength></D:prop></D:propstat></D:response>
+</D:multistatus>`, len(cbr120), len(id3Jump), len(flac80))
+		case http.MethodGet:
+			serveBytes := func(data []byte, count *atomic.Int32, ignoreRange bool) {
+				count.Add(1)
+				if !ignoreRange {
+					if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+						parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+						s, _ := strconv.Atoi(parts[0])
+						e, _ := strconv.Atoi(parts[1])
+						if s >= len(data) {
+							http.Error(w, "range", http.StatusRequestedRangeNotSatisfiable)
+							return
+						}
+						if e >= len(data) {
+							e = len(data) - 1
+						}
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(data)))
+						w.WriteHeader(http.StatusPartialContent)
+						w.Write(data[s : e+1])
+						return
+					}
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.WriteHeader(http.StatusOK)
+				w.Write(data)
+			}
+			switch r.URL.Path {
+			case "/dav/cbr120.mp3":
+				// Simulate a server that ignores Range and sends 200 OK; prober must still read only the header prefix.
+				serveBytes(cbr120, &cbrGets, true)
+			case "/dav/bigid3.mp3":
+				serveBytes(id3Jump, &id3Gets, false)
+			case "/dav/track.flac":
+				serveBytes(flac80, &flacGets, false)
+			case "/dav/missing.mp3":
+				brokenGets.Add(1)
+				http.NotFound(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	p := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: srv.URL + "/dav/", Enabled: true}, nil)
+	tracks, err := p.PlaylistTracks(context.Background(), "root")
+	if err != nil {
+		t.Fatalf("PlaylistTracks failed: %v", err)
+	}
+	if len(tracks) != 4 {
+		t.Fatalf("got %d tracks, want 4", len(tracks))
+	}
+	byID := map[string]Track{}
+	for _, tr := range tracks {
+		byID[tr.ID] = tr
+	}
+	if d := byID["/dav/cbr120.mp3"].DurationMS; d < 119000 || d > 121500 {
+		t.Fatalf("cbr120 DurationMS = %d, want ~120000", d)
+	}
+	if d := byID["/dav/bigid3.mp3"].DurationMS; d < 46000 || d > 48000 {
+		t.Fatalf("bigid3 DurationMS = %d, want ~47000", d)
+	}
+	if d := byID["/dav/track.flac"].DurationMS; d != 80000 {
+		t.Fatalf("track.flac DurationMS = %d, want 80000", d)
+	}
+	if d := byID["/dav/missing.mp3"].DurationMS; d != 0 {
+		t.Fatalf("missing.mp3 DurationMS = %d, want 0", d)
+	}
+	if id3Gets.Load() != 2 {
+		t.Fatalf("bigid3 range fetches = %d, want 2 (prefix + post-ID3 jump)", id3Gets.Load())
+	}
+
+	// Repeat listing must use cached durations for resolved tracks with zero extra GETs for them.
+	beforeCBR, beforeID3, beforeFLAC := cbrGets.Load(), id3Gets.Load(), flacGets.Load()
+	if _, err := p.PlaylistTracks(context.Background(), "root"); err != nil {
+		t.Fatalf("second PlaylistTracks failed: %v", err)
+	}
+	if cbrGets.Load() != beforeCBR || id3Gets.Load() != beforeID3 || flacGets.Load() != beforeFLAC {
+		t.Fatalf("cache miss on second listing: cbr +%d id3 +%d flac +%d",
+			cbrGets.Load()-beforeCBR, id3Gets.Load()-beforeID3, flacGets.Load()-beforeFLAC)
+	}
+}
+
+func TestSelfHostedWebDAVReviewFixes(t *testing.T) {
+	// 1. Strict 207 probe must reject non-DAV XML namespace.
+	nonDAVSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusMultiStatus)
+		fmt.Fprint(w, `<multistatus xmlns="urn:unrelated"/>`)
+	}))
+	defer nonDAVSrv.Close()
+	nonDAV := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: nonDAVSrv.URL + "/dav/", Enabled: true}, nil)
+	if nonDAV.ProbeWebDAVStrict207(context.Background()) {
+		t.Fatal("ProbeWebDAVStrict207 accepted non-DAV namespace")
+	}
+	if got := nonDAV.ProbeWebDAV(context.Background()); got == WebDAVProbeOK {
+		t.Fatalf("ProbeWebDAV accepted non-DAV 207 response: %v", got)
+	}
+
+	// 2. ProbeWebDAVDurationMS records GET size and invalidates on file replacement with changed size.
+	shortMP3 := makeProviderTestCBRMP3(80)   // ~2.09s
+	longerMP3 := makeProviderTestCBRMP3(240) // ~6.27s
+	var mu sync.Mutex
+	curMP3 := shortMP3
+	replSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		data := curMP3
+		mu.Unlock()
+		switch r.Method {
+		case "PROPFIND":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprintf(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+  <D:response><D:href>/dav/swap.mp3</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength></D:prop></D:propstat></D:response>
+  <D:response><D:href>/dav/unknownsz.mp3</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength></D:prop></D:propstat></D:response>
+</D:multistatus>`, len(data), len(data))
+		case http.MethodGet:
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(data)
+		}
+	}))
+	defer replSrv.Close()
+	rp := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: replSrv.URL + "/dav/", Enabled: true}, nil)
+	d1 := rp.ProbeWebDAVDurationMS(context.Background(), "/dav/swap.mp3")
+	if d1 < 2000 || d1 > 2200 {
+		t.Fatalf("initial ProbeWebDAVDurationMS = %d, want ~2090", d1)
+	}
+	// Unknown-size CacheWebDAVDurationMS entry (v.size == 0) must still miss when PROPFIND reports size.
+	rp.CacheWebDAVDurationMS("/dav/unknownsz.mp3", d1)
+	mu.Lock()
+	curMP3 = longerMP3
+	mu.Unlock()
+	tracks, err := rp.PlaylistTracks(context.Background(), "root")
+	if err != nil || len(tracks) != 2 {
+		t.Fatalf("PlaylistTracks after file replacement = (%+v, %v), want 2 tracks", tracks, err)
+	}
+	for _, tr := range tracks {
+		if tr.DurationMS < 6000 || tr.DurationMS > 6500 {
+			t.Fatalf("%s DurationMS = %d, want ~6270ms after size change/mismatch", tr.ID, tr.DurationMS)
+		}
+	}
+
+	// 3. Follow-up range GET enforces 256 KiB total cap (chunk1 + chunk2 <= 256 KiB)
+	// even when NextRangeHint requests a 256 KiB trailing moov atom after a 96 KiB prefix.
+	box := func(kind string, payload []byte) []byte {
+		out := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(out[:4], uint32(len(out)))
+		copy(out[4:8], kind)
+		copy(out[8:], payload)
+		return out
+	}
+	ftyp := box("ftyp", []byte("M4A \x00\x00\x00\x00M4A mp42isom"))
+	mdat := box("mdat", make([]byte, 120<<10))
+	moov := box("moov", box("free", make([]byte, 260<<10)))
+	m4aTail := bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+	var totalBytesRead atomic.Int64
+	capSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+		s, _ := strconv.Atoi(parts[0])
+		e, _ := strconv.Atoi(parts[1])
+		if e >= len(m4aTail) {
+			e = len(m4aTail) - 1
+		}
+		chunk := m4aTail[s : e+1]
+		totalBytesRead.Add(int64(len(chunk)))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(m4aTail)))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(chunk)
+	}))
+	defer capSrv.Close()
+	cp := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: capSrv.URL + "/dav/", Enabled: true}, nil)
+	_ = cp.ProbeWebDAVDurationMS(context.Background(), "/dav/cap.m4a")
+	if got := totalBytesRead.Load(); got > 256<<10 {
+		t.Fatalf("duration probe fetched %d bytes across range requests, want <= %d", got, 256<<10)
+	}
+
+	// 4. RedactURLError scrubs nested URLs, relative Location errors, and quoted malformed URLs.
+	for _, tc := range []struct {
+		err    error
+		forbid []string
+	}{
+		{
+			err: &url.Error{
+				Op:  "Get",
+				URL: "https://dj:topsecret@webdav.example/track.mp3?sig=leak1",
+				Err: fmt.Errorf(`parse "https://otheruser:othersecret@cdn.example/blob?token=leak2": invalid URL`),
+			},
+			forbid: []string{"topsecret", "leak1", "othersecret", "leak2"},
+		},
+		{
+			err: &url.Error{
+				Op:  "Get",
+				URL: "https://dj:topsecret@webdav.example/track.mp3?sig=leak1",
+				Err: errors.New(`failed to parse Location header "/signed/a.mp3?token=relsecret%zz": invalid URL escape "%zz"`),
+			},
+			forbid: []string{"topsecret", "leak1", "relsecret", "%zz"},
+		},
+		{
+			err: &url.Error{
+				Op:  "Get",
+				URL: "https://webdav.example/track.mp3",
+				Err: errors.New(`parse "https://u:spacepw@cdn.example/a b?tok=qsecret": net/url: invalid control character`),
+			},
+			forbid: []string{"spacepw", "qsecret"},
+		},
+	} {
+		redacted := RedactURLError(tc.err).Error()
+		for _, secret := range tc.forbid {
+			if strings.Contains(redacted, secret) {
+				t.Fatalf("RedactURLError(%q) leaked %q in %q", tc.err, secret, redacted)
+			}
+		}
+	}
+}
+
+func TestSelfHostedWebDAVChunkedOverflowCleanup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprint(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+  <D:response><D:href>/dav/big.mp3</D:href><D:propstat><D:prop><D:contenttype>audio/mpeg</D:contenttype></D:prop></D:propstat></D:response>
+</D:multistatus>`)
+			return
+		}
+		// Chunked response with no Content-Length exceeding the test limit.
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.WriteHeader(http.StatusOK)
+		chunk := bytes.Repeat([]byte("A"), 2048)
+		for i := 0; i < 32; i++ {
+			_, _ = w.Write(chunk)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	p := NewSelfHostedProvider(NASConfig{Protocol: "webdav", URL: srv.URL + "/dav/", Enabled: true}, nil)
+	p.SetMaxDownloadBytes(4096)
+	destDir := t.TempDir()
+	_, err := p.DownloadTrack(context.Background(), "/dav/big.mp3", destDir)
+	if !errors.Is(err, ErrDownloadTooLarge) {
+		t.Fatalf("chunked overflow DownloadTrack err=%v, want ErrDownloadTooLarge", err)
+	}
+	entries, rerr := os.ReadDir(destDir)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected partial temp cleanup on overflow, left files: %v", entries)
 	}
 }

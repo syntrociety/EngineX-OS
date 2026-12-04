@@ -290,3 +290,29 @@ func TestResolveWorkerPathKeepsLegacyInstallation(t *testing.T) {
 		t.Fatalf("explicit worker changed to %q", got)
 	}
 }
+
+// #197 round 3: preflight memory checks default off (0) on macOS for all backends,
+// 2048 MB for htdemucs and 512 MB for hpss on Linux/other OSes; explicit -min-free-mb > 0 overrides on every OS, 0 disables.
+func TestMinFreeByBackend(t *testing.T) {
+	for _, tc := range []struct {
+		mb      int
+		backend string
+		goos    string
+		want    uint64
+	}{
+		{-1, "htdemucs", "darwin", 0},
+		{-1, "hpss", "darwin", 0},
+		{-1, "htdemucs", "linux", 2048 << 20},
+		{-1, "htdemucs", "windows", 2048 << 20},
+		{-1, "hpss", "linux", 512 << 20},
+		{0, "htdemucs", "darwin", 0},
+		{0, "htdemucs", "linux", 0},
+		{1536, "htdemucs", "darwin", 1536 << 20},
+		{1024, "hpss", "darwin", 1024 << 20},
+		{4096, "hpss", "linux", 4096 << 20},
+	} {
+		if got := minFreeBytes(tc.mb, tc.backend, tc.goos); got != tc.want {
+			t.Fatalf("minFreeBytes(%d, %s, %s) = %d, want %d", tc.mb, tc.backend, tc.goos, got, tc.want)
+		}
+	}
+}

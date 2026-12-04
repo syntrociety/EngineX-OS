@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/Cd1s/EngineX-OS/internal/migration"
 	"io"
 	"log"
@@ -18,12 +20,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Cd1s/EngineX-OS/pkg/bridge"
 	"github.com/Cd1s/EngineX-OS/pkg/prolink"
 	"github.com/Cd1s/EngineX-OS/pkg/providers"
 	"github.com/skip2/go-qrcode"
@@ -60,6 +66,8 @@ type Config struct {
 	GitHubURL, VersionFile                                                string // tests; defaults are api.github.com and versionFile
 	// UIDir holds the deck UI settings; empty means the on-device default.
 	UIDir string
+	// StreamDir optionally overrides the cached streaming audio directory (tests).
+	StreamDir string
 	// USBPreparingPath is the mount hook runtime flag; empty uses /run.
 	USBPreparingPath string
 	// FXSelectorReadyFile overrides the tmpfs heartbeat path in sandbox tests.
@@ -79,10 +87,23 @@ type Config struct {
 	BPM *providers.BPMStore
 	// MediaRoot is where drives mount for OmniSource (#62); empty means /media.
 	MediaRoot string
+	// DataRoot is the deck's internal /data partition fallback for Wi-Fi Drop
+	// when firmware does not bind-mount /data under MediaRoot (e.g. AZ04).
+	// Empty uses /data when MediaRoot is empty, and stays off when MediaRoot is
+	// overridden in tests.
+	DataRoot string
 	// RestartEngine replaces "systemctl restart engine.service" in tests.
 	RestartEngine func() error
 	// SDHighSpeedRunDir overrides /run/enginex for SD high-speed state in tests.
 	SDHighSpeedRunDir string
+	// RekordboxOnDemandSock overrides /run/enginex/rb-ondemand.sock for the hook's local Unix socket ("-" disables).
+	RekordboxOnDemandSock string
+	// RBStageRoot overrides /data/enginex/rb-stage for filled.jsonl writes in tests.
+	RBStageRoot string
+	// LinkUUID optionally overrides this unit's Engine Link UUID (/Network/NetworkId) in tests.
+	LinkUUID string
+	// RequireOnDemandMountpoint enforces that resolved volumes are real mountpoints (used under /media or tests).
+	RequireOnDemandMountpoint bool
 	// ApplySDHighSpeed overrides invoking enginex-sd-highspeed in tests.
 	ApplySDHighSpeed func(enabled, playing bool) (pending bool, err error)
 	// ProlinkExport selects the optional read-only CDJ export; zero uses the
@@ -95,10 +116,53 @@ type Config struct {
 	TLSCertDir string
 	// Factory is useful for embedded integrations and deterministic tests.
 	Factory func(provider string, guest bool, userID string) (providers.Provider, error)
+
+	// Optional in-process callbacks used by stream-sync when hosting embedded services.
+	OnProlinkChange      func(bool)
+	OnHookFeaturesChange func()
+	OnModsChange         func()
 }
 type Server struct {
-	cfg           Config
-	jobs          *Jobs
+	cfg          Config
+	jobs         *Jobs
+	cueWatch     atomic.Pointer[bridge.CueWatcher] // #321: set by WatchCues
+	rbPriorityMu sync.Mutex
+	rbPriority   *bridge.PriorityQueue
+	rbDeckLoaded [5]string // per deck: last prioritized file path
+	rbDeckCue    [5]bool   // per deck: last CUE preview state
+
+	rbOnDemandMu          sync.Mutex
+	rbOnDemand            *bridge.OnDemandBuilder
+	rbOnDemandSrv         *http.Server
+	rbOnDemandLn          net.Listener
+	rbOnDemandSock        string
+	rbOnDemandWG          sync.WaitGroup
+	rbOnDemandCacheMu     sync.Mutex
+	rbOnDemandCache       map[onDemandVerifiedID]*rbOnDemandCacheEntry
+	rbOnDemandFlights     map[onDemandVerifiedID]*rbOnDemandFlight
+	rbOnDemandDBMeta      map[rbOnDemandDBKey]*rbOnDemandDBSnap
+	rbOnDemandBuildCount  atomic.Int64
+	rbOnDemandEncodeCount atomic.Int64
+	rbUUIDCacheMu         sync.Mutex
+	rbUUIDCache           map[string]rbMountUUIDCacheEntry
+	rbStickCache          map[string]rbStickSnapCacheEntry
+
+	rbLinkMu             sync.Mutex
+	rbLinkPeers          map[string]rbLinkPeerEntry // normalized Engine Link peer UUID -> IP/host:port
+	rbLinkPeerNeg        map[string]time.Time       // peer UUID -> negative-cache expiry (verified unsupported owner)
+	rbLinkPeerClient     *http.Client
+	rbLinkAnswerBudget   time.Duration                  // test override; 0 uses rbLinkAnswerBudgetDefault (750 ms)
+	rbLinkPeerCandidates func(context.Context) []string // test override for 2-deck TCP peer discovery
+	rbLinkARPCandidates  func(context.Context) []string // test override for 2-deck ARP peer discovery
+	rbLinkProcReadFile   func(string) ([]byte, error)   // test override for /proc file reads
+	rbLinkJournalMu      sync.Mutex                     // guards rbLinkJournals map lookup/eviction only (never held across I/O)
+	rbLinkJournals       map[string]*rbLinkStickJournal // per-stick bounded filled.jsonl dedup & append lock
+	rbLinkJournalCap     int                            // test override; 0 uses rbLinkMaxDedupPerStick
+	rbLinkLANQueued      atomic.Int32                   // bounded queued+active LAN /peer/rekordbox/* admission
+	rbLinkLANSem         chan struct{}                  // bounded concurrent active LAN /peer/rekordbox/* slots
+	rbLinkPeerHTTPCount  atomic.Int64                   // outbound LAN HTTP probes/fetches made by Link relay
+	rbLinkFilledCount    atomic.Int64                   // new remote filled.jsonl entries recorded on stick owner
+
 	mu            sync.Mutex
 	sessions      map[string]*Session
 	pending       map[string]pending
@@ -112,14 +176,55 @@ type Server struct {
 	logsMu        sync.Mutex
 	fxMu          sync.Mutex // transient FX commands never hold the settings lock
 	stemsMu       sync.Mutex // streaming-stems.json
+	stemsRoot     string     // under stemsMu: the NAS root whose NAS Stems entries are served (#335)
 	stemsImportMu sync.Mutex // one streamed row at a time is named, recorded and swept
-	rbxPresenceMu sync.Mutex
-	rbxPresence   map[string]*rbxPresence
+	serverState              // the WebDAV and NAS servers' connections
+	// slotUnknown: at start-up nas.json could not be read, or named no server in the
+	// NAS slot, so nothing says which root the slot's saved rows, downloads and Stems
+	// belong to. They are kept as saved and the slot is not served, until a save names
+	// its server (resetNASIfMoved); the next start reads the file again (WebDAV rounds
+	// 4 and 5).
+	slotUnknown atomic.Bool
+	// nasFileErrLogged: an unreadable nas.json was logged once.
+	nasFileErrLogged atomic.Bool
+	rbxPresenceMu    sync.Mutex
+	rbxPresence      map[string]*rbxPresence
 
-	prolinkExport *prolink.Exporter
-	closed        chan struct{}
-	closeOnce     sync.Once
-	lanProbeWG    sync.WaitGroup
+	uiWriteSeq       writeSeqTracker
+	btWriteSeq       writeSeqTracker
+	tunnelWriteMu    sync.Mutex
+	tunnelWriteSeq   writeSeqTracker
+	uiEpoch          string
+	uiEpochOnce      sync.Once
+	uiLiveMu         sync.Mutex
+	uiRevMu          sync.Mutex
+	uiRevInit        atomic.Bool
+	uiRev            atomic.Int64
+	uiLiveInit       bool
+	uiLiveRev        int64
+	uiLiveMembership string
+	uiMutActive      atomic.Int64
+	uiMutGen         atomic.Uint64
+
+	prolinkExport   *prolink.Exporter
+	prolinkWake     chan struct{}
+	prolinkRetryWG  sync.WaitGroup
+	closed          chan struct{}
+	closeOnce       sync.Once
+	lanProbeWG      sync.WaitGroup
+	spotifyMDNSMu   sync.Mutex
+	spotifyMDNSStop chan struct{}
+
+	callbacksMu            sync.RWMutex
+	onProlinkChange        func(bool)
+	onHookFeaturesChange   func()
+	onModsChange           func()
+	embeddedProlinkManaged atomic.Bool
+	prolinkShareOn         atomic.Bool
+
+	streamOvMu sync.Mutex
+	streamOv   *streamOverviewQueue
+	streamOvWG sync.WaitGroup
 
 	updateMu    sync.Mutex
 	updateCache updateStatus
@@ -137,6 +242,10 @@ type Server struct {
 	appleMusicHelperTokenCleared bool
 	shadow                       *shadowState // #49 shadow decks
 	remote                       *remoteLoader
+	offline                      *offlineLibrary
+	// board is this deck's image prefix (SC5000, PRIME4, ...; "" off a deck), read once in New: the
+	// device tree never changes while running, and background loadUI calls must not read it again.
+	board string
 
 	automixMu sync.Mutex
 	automix   *AutomixManager
@@ -154,6 +263,28 @@ type Server struct {
 	httpsLn   net.Listener
 	httpsPort int
 	httpsWG   sync.WaitGroup
+
+	shareApplyMu         sync.Mutex
+	shareMu              sync.Mutex
+	sharePeersMap        map[string]time.Time
+	shareBeaconConn      *net.UDPConn
+	shareChallenges      map[string]deckShareChallenge
+	shareVerifier        *deckShareVerifier // SRP verifier of the current access code, memory only
+	shareGrants          map[string]deckShareGrant
+	sharePeerPorts       map[string]int
+	shareLastProbe       time.Time
+	shareNeighborProbing bool
+	shareEnginePeers     map[string]time.Time
+	shareEnginePeersAt   time.Time
+	verifiedEngineXPeers map[string]time.Time
+	verifiedEngineXNeg   map[string]time.Time
+	peerSubnets          []*net.IPNet
+	peerTransportOnce    sync.Once
+	peerTransport        *http.Transport
+	peerTrackMaxBytes    int64
+	peerServers          peerServersState
+	peerTrackSem         chan struct{}
+	scopeAtom            atomic.Value
 }
 
 func New(cfg Config, jobs *Jobs) *Server {
@@ -167,36 +298,51 @@ func New(cfg Config, jobs *Jobs) *Server {
 	if cfg.AccessToken == "" {
 		cfg.AccessToken = GenerateAccessCode()
 	}
-	s := &Server{cfg: cfg, jobs: jobs, sessions: map[string]*Session{}, pending: map[string]pending{}, mux: http.NewServeMux(), ownerDeleted: map[string]bool{}, logins: map[string]*loginFlow{}, authFails: map[string]*authStrike{}}
+	s := &Server{
+		cfg:                  cfg,
+		jobs:                 jobs,
+		sessions:             map[string]*Session{},
+		pending:              map[string]pending{},
+		mux:                  http.NewServeMux(),
+		ownerDeleted:         map[string]bool{},
+		logins:               map[string]*loginFlow{},
+		authFails:            map[string]*authStrike{},
+		prolinkWake:          make(chan struct{}, 1),
+		closed:               make(chan struct{}),
+		onProlinkChange:      cfg.OnProlinkChange,
+		onHookFeaturesChange: cfg.OnHookFeaturesChange,
+		onModsChange:         cfg.OnModsChange,
+	}
+	s.uiEpoch = newUIEpoch()
+	s.initUIRev()
+	// A login copy cut off by a power loss is rolled back before anything reads
+	// the logins. One that cannot be rolled back keeps its file and blocks copies.
+	if _, err := s.recoverDeckSharePull(); err != nil {
+		log.Printf("stream-sync: an unfinished login copy could not be rolled back: %v", err)
+	}
 	s.shadow = newShadowState()
 	s.remote = newRemoteLoader(time.Now)
+	s.offline = newOfflineLibrary()
 	// The board never changes while running: read it once.
-	s.remote.setBoard(imagePrefix(deviceCompatible()))
-	if isDeckStateDir(cfg.StateDir) { // on the deck, not in tests
+	s.board = imagePrefix(deviceCompatible())
+	s.remote.setBoard(s.board)
+	s.uiMu.Lock()
+	s.migrateLinkedViewLocked()
+	initUI := s.loadUI()
+	s.uiMu.Unlock()
+	if isDeckStateDir(cfg.StateDir) && slices.Contains(initUI.Sources, "spotify") && !HookFeatureOff("gateway") { // on the deck, not in tests
 		go ensureSpotifyConnectService("/etc/avahi/services")
 	}
 	exportCfg := cfg.ProlinkExport
 	if exportCfg.MediaCache == nil {
-		exportCfg.MediaCache = &prolink.MediaCache{Dir: prolink.SharedMediaCacheDir(), Enabled: func() bool { return s.loadUI().ProlinkShare }}
+		exportCfg.MediaCache = &prolink.MediaCache{Dir: prolink.SharedMediaCacheDir(), Enabled: func() bool { return s.ProlinkShareEnabled() }}
 	}
 	if exportCfg.Observe == nil {
 		exportCfg.Observe = func(d prolink.Device) {
 			if d.Number < 1 || d.Number > 6 {
 				return
 			}
-			s.shadow.observe(d)
-			prolinkMu.Lock()
-			defer prolinkMu.Unlock()
-			for key, old := range postedDevices[s] {
-				if time.Since(old.LastSeen) > 10*time.Second {
-					delete(postedDevices[s], key)
-				}
-			}
-			if postedDevices[s] == nil {
-				postedDevices[s] = make(map[string]prolink.Device)
-			}
-			key := deviceKey(d)
-			postedDevices[s][key] = mergeDevice(postedDevices[s][key], d)
+			s.ObserveProlinkDevice(d)
 		}
 	}
 	if exportCfg.Peers == nil {
@@ -211,19 +357,19 @@ func New(cfg Config, jobs *Jobs) *Server {
 		}
 	}
 	s.prolinkExport = prolink.NewExporter(exportCfg)
-	s.closed = make(chan struct{})
-	if isDeckStateDir(cfg.StateDir) { // on the deck, not in tests
-		go serveSpotifyConnectMDNS(s.closed)
-	}
-	go s.retryExport(10 * time.Second)
-	if s.loadUI().ProlinkShare {
+	s.applyShadowFlags(initUI)
+	s.startDeckShareBeacon()
+	s.syncSpotifyMDNS(initUI)
+	s.prolinkRetryWG.Add(1)
+	go s.retryExport(10*time.Second, initUI.ProlinkShare)
+	if s.prolinkExportWant(initUI.ProlinkShare) {
 		// A missing drive or occupied port must not prevent the normal console
 		// from starting. The export status reports whether it actually started.
 		if err := s.prolinkExport.SetEnabled(true); err != nil {
 			log.Printf("stream-sync: experimental Pro DJ Link export not started: %v", err)
 		}
 	}
-	if s.loadUI().ConsoleHTTPS && cfg.HTTPSAddr != "" {
+	if initUI.ConsoleHTTPS && cfg.HTTPSAddr != "" {
 		if err := s.applyHTTPS(true); err != nil {
 			log.Printf("stream-sync: HTTPS listener not started: %v", err)
 		}
@@ -240,6 +386,8 @@ func New(cfg Config, jobs *Jobs) *Server {
 	s.mux.HandleFunc("POST /m/{provider}", s.phonePost)
 	s.mux.HandleFunc("GET /api/ui", s.uiStatus)
 	s.mux.HandleFunc("GET /api/logs", s.downloadLogs)
+	s.mux.HandleFunc("GET /api/audio-xruns", s.audioXruns)
+	s.mux.HandleFunc("GET /v1/enginex/audio-xruns", s.audioXruns)
 	s.mux.HandleFunc("GET /api/tracklists", s.tracklists)
 	s.mux.HandleFunc("GET /api/tracklists/export", s.exportTracklist)
 	s.mux.HandleFunc("GET /boot-status", s.bootStatus)
@@ -255,6 +403,16 @@ func New(cfg Config, jobs *Jobs) *Server {
 	s.mux.HandleFunc("POST /api/settings-copy", s.settingsCopyControl)
 	s.mux.HandleFunc("POST /peer/settings-copy/request", s.settingsCopyRequest)
 	s.mux.HandleFunc("GET /api/settings-copy/transfer", s.settingsCopyTransfer)
+	s.mux.HandleFunc("GET /api/deck-share", s.deckShareStatus)
+	s.mux.HandleFunc("POST /api/deck-share", s.deckShareControl)
+	s.mux.HandleFunc("POST /peer/deck-share/challenge", s.handlePeerDeckShareChallenge)
+	s.mux.HandleFunc("POST /peer/deck-share/request", s.handlePeerDeckShareRequest)
+	s.mux.HandleFunc("GET /peer/deck-share/transfer", s.handlePeerDeckShareTransfer)
+	s.mux.HandleFunc("GET /peer/servers", s.handlePeerServersList)
+	s.mux.HandleFunc("GET /peer/servers/{kind}/{id}/playlists", s.handlePeerServerPlaylists)
+	s.mux.HandleFunc("GET /peer/servers/{kind}/{id}/tracks", s.handlePeerServerTracks)
+	s.mux.HandleFunc("GET /peer/servers/{kind}/{id}/search", s.handlePeerServerSearch)
+	s.mux.HandleFunc("GET /peer/servers/{kind}/{id}/track", s.handlePeerServerTrack)
 	s.mux.HandleFunc("GET /api/console-qr", s.consoleQR)
 	s.mux.HandleFunc("POST /api/sessions", s.createSession)
 	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.deleteSession)
@@ -287,6 +445,7 @@ func New(cfg Config, jobs *Jobs) *Server {
 	s.mux.HandleFunc("GET /peer/decks", s.peerDecksGet)
 	s.mux.HandleFunc("GET /peer/decks/{n}/audio", s.peerAudioGet)
 	s.mux.HandleFunc("GET /peer/decks/{n}/perf", s.peerPerfGet)
+	s.mux.HandleFunc("GET /peer/decks/{n}/art", s.peerArtGet)
 	s.mux.HandleFunc("GET /peer/decks/{n}/display", s.peerDisplayGet)
 	s.mux.HandleFunc("POST /api/drop", s.drop)
 	s.mux.HandleFunc("POST /api/relocate", s.relocate)
@@ -301,6 +460,8 @@ func New(cfg Config, jobs *Jobs) *Server {
 	s.mux.HandleFunc("GET /v1/enginex/nas", s.handleNASConfig)
 	s.mux.HandleFunc("POST /v1/enginex/nas", s.handleNASConfig)
 	s.mux.HandleFunc("POST /v1/enginex/nas/test", s.handleNASTest)
+	s.mux.HandleFunc("GET /v1/enginex/servers/{kind}", s.handleServers)
+	s.mux.HandleFunc("POST /v1/enginex/servers/{kind}", s.handleServers)
 	s.mux.HandleFunc("GET /api/mods", s.handleMods)
 	s.mux.HandleFunc("POST /api/mods", s.handleMods)
 	s.mux.HandleFunc("POST /api/mods/upload", s.handleModsUpload)
@@ -311,6 +472,7 @@ func New(cfg Config, jobs *Jobs) *Server {
 	s.mux.HandleFunc("POST /api/hotcues", s.handleHotCues)
 	s.mux.HandleFunc("GET /v1/enginex/hotcues", s.handleHotCues)
 	s.mux.HandleFunc("POST /v1/enginex/hotcues", s.handleHotCues)
+	s.mux.HandleFunc("POST /v1/enginex/track-metadata", s.handleTrackMetadata)
 	s.mux.HandleFunc("GET /api/hook-features", s.handleHookFeatures)
 	s.mux.HandleFunc("POST /api/hook-features", s.handleHookFeatures)
 	s.mux.HandleFunc("GET /api/ssh", s.handleSSH)
@@ -350,6 +512,11 @@ func New(cfg Config, jobs *Jobs) *Server {
 	s.mux.HandleFunc("POST /v1/enginex/sampler/loop-to-pad", s.handleSamplerLoopToPad)
 	s.mux.HandleFunc("POST /api/rekordbox/writeback", s.handleRekordboxWriteback)
 	s.mux.HandleFunc("POST /v1/enginex/rekordbox/writeback", s.handleRekordboxWriteback)
+	s.mux.HandleFunc("POST "+RekordboxOnDemandRoute, s.handleRekordboxOnDemand)
+	s.mux.HandleFunc("POST "+RekordboxOnDemandFilledRoute, s.handleRekordboxOnDemandFilled)
+	s.mux.HandleFunc("GET "+RekordboxPeerOnDemandRoute, s.handlePeerRekordboxOnDemand)
+	s.mux.HandleFunc("POST "+RekordboxPeerOnDemandRoute, s.handlePeerRekordboxOnDemand)
+	s.mux.HandleFunc("POST "+RekordboxPeerFilledRoute, s.handlePeerRekordboxFilled)
 	s.automix = newAutomixManager(s.automixConfigPath())
 	s.soundCloudAuth = &providers.SoundCloudAuth{TokenURL: cfg.SoundCloudTokenURL, Path: filepath.Join(cfg.StateDir, "soundcloud-token.json"), HTTP: cfg.HTTP}
 	if cfg.BPM != nil {
@@ -361,7 +528,34 @@ func New(cfg Config, jobs *Jobs) *Server {
 	s.loadAppleMusicHelper()
 	s.appleMusic.OwnerPath = filepath.Join(cfg.StateDir, "applemusic-owner.json")
 	_ = s.appleMusic.Load()
+	// The NAS slot's root before any request. Start-up drops nothing of any server,
+	// whatever nas.json holds (WebDAV round 5): a server's rows, downloads and Stems
+	// entries name its own identity, which no other server gets, so they are served
+	// only for that server and need no clean-up; only the action that removes a server
+	// clears them (forgetServersLocked). The NAS slot's bare rows (#335: SMB, Subsonic,
+	// Plex) name no server but a root: they are kept as saved unless nas.json was read in
+	// full and names the slot's server.
+	s.uiMu.Lock()
+	startNAS, startErr := s.readNASFileLocked()
+	startUI := s.loadUI()
+	s.uiMu.Unlock()
+	if startErr == nil {
+		s.setPeerLocalTargets(s.localEnabledTargetHashesLocked(startUI, startNAS))
+	}
+	if startErr != nil {
+		log.Printf("webui: %v at start-up: NAS and server state kept as saved, the NAS slot is off in this run", startErr)
+	}
+	if startErr != nil || !slotNamed(startNAS.NASConfig) {
+		s.slotUnknown.Store(true)
+		s.stemsRoot = unknownNASRoot
+	} else {
+		s.stemsRoot = nasRootID(startNAS.NASConfig)
+	}
+	s.stemsMu.Lock()
+	s.scrubStems() // a released file's credentials go before any request
+	s.stemsMu.Unlock()
 	s.tidal = newTidalGateway(s)
+	s.startRekordboxOnDemand()
 	s.RegisterTunnelRoutes()
 	// Resume before accepting requests: a delayed resume could see a newly
 	// enabled tunnel and restart it underneath its first Configure call.
@@ -377,6 +571,17 @@ func New(cfg Config, jobs *Jobs) *Server {
 		jobs.spotify = s.ownerSpotify
 		jobs.applemusic = func() *providers.AppleMusic { return s.appleMusic }
 		jobs.selfHosted = s.ownerSelfHosted
+		jobs.server = s.serverLookup
+		jobs.peerServer = s.downloadPeerServerTrack
+		jobs.peerAlive = s.peerTrackLive
+		jobs.onFetched = s.recordOfflineTrack
+		if s.slotUnknown.Load() {
+			// The slot's root is not known: the index keeps the root it was filed under
+			// (its NAS entries stay on disk) and none of them is used in this run.
+			jobs.keepNASAsSavedLocked()
+		} else {
+			jobs.nasRoot = s.stemsRoot
+		}
 		jobs.bpm = cfg.BPM
 		if jobs.p.Deemix != nil {
 			jobs.p.Deemix.PreferMP3 = func() bool { return s.quality() == quality320k }
@@ -386,26 +591,229 @@ func New(cfg Config, jobs *Jobs) *Server {
 	return s
 }
 
-// retryExport starts a saved-ON export once a Rekordbox USB is mounted (#63).
-func (s *Server) retryExport(every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
+// wakeProlinkExport nudges retryExport when ProlinkShare transitions on.
+func (s *Server) wakeProlinkExport() {
+	if s == nil || s.prolinkWake == nil {
+		return
+	}
+	select {
+	case s.prolinkWake <- struct{}{}:
+	default:
+	}
+}
+
+// retryExport starts a saved-ON export once a Rekordbox USB is mounted (#63),
+// staying parked with zero wakeups while ProlinkShare is off.
+func (s *Server) retryExport(every time.Duration, initOn bool) {
+	defer s.prolinkRetryWG.Done()
+	var t *time.Ticker
+	var tickC <-chan time.Time
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
+	startTick := func() {
+		if t == nil {
+			t = time.NewTicker(every)
+			tickC = t.C
+		}
+	}
+	stopTick := func() {
+		if t != nil {
+			t.Stop()
+			t = nil
+			tickC = nil
+		}
+	}
+	if initOn {
+		startTick()
+	}
 	for {
 		select {
 		case <-s.closed:
 			return
-		case <-t.C:
-			s.tryExport()
+		case <-s.prolinkWake:
+			if s.tryExport() {
+				startTick()
+			} else {
+				stopTick()
+			}
+		case <-tickC:
+			if !s.tryExport() {
+				stopTick()
+			}
 		}
 	}
 }
 
-func (s *Server) tryExport() {
+// SetOnProlinkChange registers a non-blocking callback invoked when prolinkShare changes.
+func (s *Server) SetOnProlinkChange(fn func(bool)) {
+	s.callbacksMu.Lock()
+	s.onProlinkChange = fn
+	s.callbacksMu.Unlock()
+}
+
+// SetOnHookFeaturesChange registers a non-blocking callback invoked when hook-disable.conf changes.
+func (s *Server) SetOnHookFeaturesChange(fn func()) {
+	s.callbacksMu.Lock()
+	s.onHookFeaturesChange = fn
+	s.callbacksMu.Unlock()
+}
+
+// SetOnModsChange registers a non-blocking callback invoked when a mod toggles.
+func (s *Server) SetOnModsChange(fn func()) {
+	s.callbacksMu.Lock()
+	s.onModsChange = fn
+	s.callbacksMu.Unlock()
+}
+
+func (s *Server) notifyProlinkChange(on bool) {
+	s.callbacksMu.RLock()
+	fn := s.onProlinkChange
+	s.callbacksMu.RUnlock()
+	if fn != nil {
+		fn(on)
+	}
+}
+
+func (s *Server) notifyHookFeaturesChange() {
+	s.wakeProlinkExport()
+	s.callbacksMu.RLock()
+	fn := s.onHookFeaturesChange
+	s.callbacksMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *Server) notifyModsChange() {
+	s.callbacksMu.RLock()
+	fn := s.onModsChange
+	s.callbacksMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// SettingsConfPath returns the active settings.conf file path.
+func (s *Server) SettingsConfPath() string {
+	return filepath.Join(s.uiDir(), "settings.conf")
+}
+
+// ProlinkShareEnabled reports whether Pro DJ Link sharing/discovery is currently enabled.
+func (s *Server) ProlinkShareEnabled() bool {
 	s.uiMu.Lock()
-	on := s.loadUI().ProlinkShare
-	s.uiMu.Unlock()
-	if !on {
+	defer s.uiMu.Unlock()
+	return s.loadUI().ProlinkShare
+}
+
+// ObserveProlinkDevice records an in-process Pro DJ Link device observation and feeds shadow decks.
+func (s *Server) ObserveProlinkDevice(d prolink.Device) {
+	if s == nil {
 		return
+	}
+	if d.Number >= 1 && d.Number <= 6 {
+		s.shadow.observe(d)
+	}
+	if d.Number == 0 && d.Address == "" && d.Name == "" {
+		return
+	}
+	prolinkMu.Lock()
+	defer prolinkMu.Unlock()
+	for key, old := range postedDevices[s] {
+		if time.Since(old.LastSeen) > postedDeviceTTL {
+			delete(postedDevices[s], key)
+		}
+	}
+	if postedDevices[s] == nil {
+		postedDevices[s] = make(map[string]prolink.Device)
+	}
+	key := deviceKey(d)
+	postedDevices[s][key] = mergeDevice(postedDevices[s][key], d)
+}
+
+// SetEmbeddedProlinkManaged records whether in-process Pro DJ Link management
+// owns liveProlinkStatePath, so stale snapshots are ignored when prolink_share=0.
+func (s *Server) SetEmbeddedProlinkManaged(on bool) {
+	if s == nil {
+		return
+	}
+	s.embeddedProlinkManaged.Store(on)
+}
+
+// ClearEmbeddedProlink releases Pro DJ Link device tables and CDJ shadow state on disable.
+func (s *Server) ClearEmbeddedProlink() {
+	if s == nil {
+		return
+	}
+	prolinkMu.Lock()
+	delete(postedDevices, s)
+	prolinkMu.Unlock()
+	if s.cfg.StateDir != "" {
+		_ = os.Remove(filepath.Join(s.cfg.StateDir, "prolink.json"))
+	}
+	if s.shadow != nil {
+		s.shadow.clearCDJ()
+	}
+	debug.FreeOSMemory()
+}
+
+func (s *Server) releaseBrowseCaches() {
+	if s == nil || s.tidal == nil {
+		return
+	}
+	if s.tidal.browse != nil {
+		s.tidal.browse.clearMemory()
+	}
+	if s.tidal.searches != nil {
+		s.tidal.searches.clear()
+	}
+	s.tidal.clearArtCache()
+	debug.FreeOSMemory()
+}
+
+func (s *Server) syncSpotifyMDNS(v uiSettings) {
+	if s == nil {
+		return
+	}
+	want := isDeckStateDir(s.cfg.StateDir) && slices.Contains(v.Sources, "spotify") && !HookFeatureOff("gateway")
+	s.spotifyMDNSMu.Lock()
+	running := s.spotifyMDNSStop != nil
+	if want && !running {
+		stop := make(chan struct{})
+		s.spotifyMDNSStop = stop
+		s.spotifyMDNSMu.Unlock()
+		go serveSpotifyConnectMDNS(stop)
+		return
+	}
+	if !want && running {
+		stop := s.spotifyMDNSStop
+		s.spotifyMDNSStop = nil
+		s.spotifyMDNSMu.Unlock()
+		close(stop)
+		debug.FreeOSMemory()
+		return
+	}
+	s.spotifyMDNSMu.Unlock()
+}
+
+func (s *Server) prolinkExportWant(share bool) bool {
+	if !share {
+		return false
+	}
+	if s.cfg.ProlinkExport.AllowLinkOnly && HookFeatureOff("rb-bridge") {
+		return false
+	}
+	return true
+}
+
+func (s *Server) tryExport() bool {
+	if !s.prolinkExportWant(s.ProlinkShareEnabled()) {
+		if s.prolinkExport != nil && s.prolinkExport.Status().Enabled {
+			_ = s.prolinkExport.SetEnabled(false)
+		}
+		return false
 	}
 	if s.prolinkExport.Status().Enabled {
 		if err := s.prolinkExport.Rebind(); err != nil {
@@ -414,11 +822,21 @@ func (s *Server) tryExport() {
 	} else if s.prolinkExport.SetEnabled(true) == nil {
 		log.Printf("stream-sync: Pro DJ Link export started")
 	}
+	return true
 }
 
 // Close releases optional network exports, including active dbserver clients.
 func (s *Server) Close() {
 	s.closeOnce.Do(func() { close(s.closed) })
+	s.prolinkRetryWG.Wait()
+	s.spotifyMDNSMu.Lock()
+	if s.spotifyMDNSStop != nil {
+		close(s.spotifyMDNSStop)
+		s.spotifyMDNSStop = nil
+	}
+	s.spotifyMDNSMu.Unlock()
+	s.askClose() // Line In's and Share Decks' listener (#329)
+	s.closeDeckShareBeacon()
 	s.lanProbeWG.Wait()
 	s.mu.Lock()
 	var closers []interface{ Close() }
@@ -441,8 +859,14 @@ func (s *Server) Close() {
 	delete(postedDevices, s)
 	prolinkMu.Unlock()
 	s.closeBroadcast()
+	if m, ok := tunnelManagers.LoadAndDelete(s); ok {
+		m.(*TunnelManager).Stop() // its helper process does not outlive the server
+	}
 	s.stopHTTPS(true)
 	s.httpsWG.Wait()
+	s.stopRekordboxOnDemand()
+	s.stopStreamOverview()
+	s.offline.wait()
 }
 
 // isDeckStateDir reports whether dir is the deck's own state dir (not a test's): the default,
@@ -603,12 +1027,17 @@ func authKey(r *http.Request) string {
 	return host
 }
 
-// tryCode checks code against the access code. authMaxFails wrong codes from one
-// client within authWindow lock it out for authLockout, even with the right code.
-func (s *Server) tryCode(r *http.Request, code string) (ok, locked bool) {
-	if code == "" { // no credential sent is not a guess
-		return false, false
-	}
+// isAuthLocked reports whether r's client network is currently locked out for wrong codes.
+func (s *Server) isAuthLocked(r *http.Request) bool {
+	key, now := authKey(r), time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	f := s.authFails[key]
+	return f != nil && now.Before(f.until)
+}
+
+// tryAuthCheck evaluates match under the shared auth rate limiter.
+func (s *Server) tryAuthCheck(r *http.Request, match func() bool) (ok, locked bool) {
 	key, now := authKey(r), time.Now()
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
@@ -616,7 +1045,7 @@ func (s *Server) tryCode(r *http.Request, code string) (ok, locked bool) {
 	if f != nil && now.Before(f.until) {
 		return false, true
 	}
-	if subtle.ConstantTimeCompare([]byte(normalizeAccessCode(code)), []byte(normalizeAccessCode(s.cfg.AccessToken))) == 1 {
+	if match() {
 		delete(s.authFails, key)
 		return true, false
 	}
@@ -636,6 +1065,17 @@ func (s *Server) tryCode(r *http.Request, code string) (ok, locked bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// tryCode checks code against the access code. authMaxFails wrong codes from one
+// client within authWindow lock it out for authLockout, even with the right code.
+func (s *Server) tryCode(r *http.Request, code string) (ok, locked bool) {
+	if code == "" { // no credential sent is not a guess
+		return false, false
+	}
+	return s.tryAuthCheck(r, func() bool {
+		return subtle.ConstantTimeCompare([]byte(normalizeAccessCode(code)), []byte(normalizeAccessCode(s.cfg.AccessToken))) == 1
+	})
 }
 
 // authorized checks the bearer header or console cookie. A wrong cookie is
@@ -679,6 +1119,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.tidal.ServeHTTP(w, r)
 		return
 	}
+	if lanOnly(r.URL.Path) && relayedFromOutside(r) {
+		http.NotFound(w, r) // a tunnel set up to reach this listener: its callers are not on the LAN
+		return
+	}
 	if r.Method != "GET" && r.Method != "HEAD" {
 		// Phone pages carry a one-time token instead of a cookie, and iOS web
 		// views send "Origin: null". The console cookie is SameSite=Strict, so a
@@ -686,7 +1130,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && origin != "null" && !strings.HasPrefix(r.URL.Path, "/m/") && r.URL.Path != "/spotify-connect" {
 			u, e := url.Parse(origin)
 			if e != nil || u.Host != r.Host {
-				fail(w, 403, errors.New("same-origin request required"))
+				if isUIServicesRoute(r.URL.Path) {
+					s.failUI(w, 403, errors.New("same-origin request required"))
+				} else {
+					fail(w, 403, errors.New("same-origin request required"))
+				}
 				return
 			}
 		}
@@ -695,10 +1143,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// after the source screen authenticates and approves this exact request.
 	if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/settings-copy/transfer" {
 		if ok, locked := s.authorized(w, r); locked {
-			fail(w, http.StatusTooManyRequests, errAuthLocked)
+			if isUIServicesRoute(r.URL.Path) {
+				s.failUI(w, http.StatusTooManyRequests, errAuthLocked)
+			} else {
+				fail(w, http.StatusTooManyRequests, errAuthLocked)
+			}
 			return
 		} else if !ok {
-			fail(w, 401, errors.New("console login required"))
+			if isUIServicesRoute(r.URL.Path) {
+				s.failUI(w, 401, errors.New("console login required"))
+			} else {
+				fail(w, 401, errors.New("console login required"))
+			}
 			return
 		}
 	}
@@ -730,7 +1186,7 @@ func input(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-const consoleLoginPage = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Stream Sync</title><style>body{background:#111;color:#eee;font:16px/1.5 system-ui,sans-serif;margin:0;padding:24px}main{max-width:460px;margin:12vh auto}h1{font-size:28px}label{display:block;font-weight:600}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:10px;border-radius:6px;font:inherit}input{background:#222;color:#fff;border:1px solid #555}button{background:#287e60;color:white;border:0;font-weight:600;cursor:pointer}p{color:#bbb}</style><main><h1>Stream Sync</h1><form method="post" action="/login"><label for="token" id="label">Console Access Code</label><input id="token" name="token" type="text" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" required><button id="submit">Sign in</button></form><p id="bootFallback" hidden></p><p id="hint">The Console Access Code is shown on the deck screen under Settings → About.</p></main><script>const l=(navigator.language||'en').toLowerCase();const t=l.startsWith('zh')?(l.includes('hant')||/-(tw|hk|mo)/.test(l)?['控制台存取碼','登入','控制台存取碼顯示在碟機螢幕的「設定 → 關於」中。']:['控制台访问码','登录','控制台访问码显示在碟机屏幕的「设置 → 关于」中。']):l.startsWith('es')?['Código de acceso a la consola','Iniciar sesión','El código de acceso a la consola se muestra en la pantalla del deck en Ajustes → Acerca de.']:null;if(t){document.documentElement.lang=l;document.getElementById('label').textContent=t[0];document.getElementById('submit').textContent=t[1];document.getElementById('hint').textContent=t[2]}` + bootLoginNoticeScript + `</script></html>`
+const consoleLoginPage = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Stream Sync</title><style>body{background:#111;color:#eee;font:16px/1.5 system-ui,sans-serif;margin:0;padding:24px}main{max-width:460px;margin:12vh auto}h1{font-size:28px}label{display:block;font-weight:600}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:10px;border-radius:6px;font:inherit}input{background:#222;color:#fff;border:1px solid #555}button{background:#287e60;color:white;border:0;font-weight:600;cursor:pointer}p{color:#bbb}#loginError{color:#ff8f80}</style><main><h1>Stream Sync</h1><form id="login" method="post" action="/login"><label for="token" id="label">Console Access Code</label><input id="token" name="token" type="text" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" required><button id="submit">Sign in</button></form><p id="loginError" role="alert" hidden></p><p id="bootFallback" hidden></p><p id="hint">The Console Access Code is shown on the deck screen under Settings → About.</p></main><script>const l=(navigator.language||'en').toLowerCase();const t=l.startsWith('zh')?(l.includes('hant')||/-(tw|hk|mo)/.test(l)?['控制台存取碼','登入','控制台存取碼顯示在碟機螢幕的「設定 → 關於」中。']:['控制台访问码','登录','控制台访问码显示在碟机屏幕的「设置 → 关于」中。']):l.startsWith('es')?['Código de acceso a la consola','Iniciar sesión','El código de acceso a la consola se muestra en la pantalla del deck en Ajustes → Acerca de.']:null;if(t){document.documentElement.lang=l;document.getElementById('label').textContent=t[0];document.getElementById('submit').textContent=t[1];document.getElementById('hint').textContent=t[2]}` + consoleLoginScript + bootLoginNoticeScript + `</script></html>`
 
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -879,6 +1335,295 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, out)
 }
+
+var (
+	uiEpochCounter  atomic.Uint64
+	uiRevDefaultDir = defaultUIDir
+)
+
+func newUIEpoch() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return fmt.Sprintf("%x-%s", time.Now().UnixNano(), hex.EncodeToString(b[:]))
+	}
+	return fmt.Sprintf("%x-%x", time.Now().UnixNano(), uiEpochCounter.Add(1))
+}
+
+func isUIServicesRoute(path string) bool {
+	return path == "/v1/enginex/ui" || path == "/api/ui" || path == "/v1/enginex/login"
+}
+
+func (s *Server) currentUIEpoch() string {
+	s.uiEpochOnce.Do(func() {
+		if s.uiEpoch == "" {
+			s.uiEpoch = newUIEpoch()
+		}
+	})
+	return s.uiEpoch
+}
+
+func (s *Server) uiRevPath() string {
+	if s.cfg.UIDir != "" {
+		return filepath.Join(s.cfg.UIDir, "ui.rev")
+	}
+	if s.cfg.StateDir != "" && !isDeckStateDir(s.cfg.StateDir) {
+		return ""
+	}
+	return filepath.Join(uiRevDefaultDir, "ui.rev")
+}
+
+func (s *Server) persistUIRevLocked(rev int64) {
+	path := s.uiRevPath()
+	if path == "" || rev <= 0 {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".ui-rev-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err = tmp.WriteString(strconv.FormatInt(rev, 10) + "\n"); err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmpName, 0o644)
+	}
+	if err != nil {
+		return
+	}
+	_ = os.Rename(tmpName, path)
+}
+
+func (s *Server) initUIRevLocked() {
+	if s.uiRevInit.Load() {
+		return
+	}
+	seed := int64(1)
+	persisted := false
+	if path := s.uiRevPath(); path != "" {
+		if b, err := os.ReadFile(path); err == nil {
+			if n, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil && n > 0 {
+				seed = n + 1
+				persisted = true
+			}
+		}
+	}
+	if cur := s.uiRev.Load(); cur < seed {
+		s.uiRev.Store(seed)
+	}
+	if persisted {
+		s.persistUIRevLocked(s.uiRev.Load())
+	}
+	s.uiRevInit.Store(true)
+}
+
+func (s *Server) initUIRev() {
+	if s.uiRevInit.Load() {
+		return
+	}
+	s.uiRevMu.Lock()
+	s.initUIRevLocked()
+	s.uiRevMu.Unlock()
+}
+
+func (s *Server) currentUIRev() int64 {
+	if !s.uiRevInit.Load() {
+		s.initUIRev()
+	}
+	if cur := s.uiRev.Load(); cur > 0 {
+		return cur
+	}
+	s.uiRevMu.Lock()
+	defer s.uiRevMu.Unlock()
+	s.initUIRevLocked()
+	if cur := s.uiRev.Load(); cur > 0 {
+		return cur
+	}
+	s.uiRev.Store(1)
+	return 1
+}
+
+func (s *Server) bumpUIRev() int64 {
+	s.uiRevMu.Lock()
+	defer s.uiRevMu.Unlock()
+	s.initUIRevLocked()
+	cur := s.uiRev.Load()
+	next := cur + 1
+	if cur <= 0 {
+		next = 2
+	}
+	s.uiRev.Store(next)
+	s.persistUIRevLocked(next)
+	return next
+}
+
+// beginUIMutation brackets any mutation that changes state visible in uiStatus
+// or login replies. Readers retry if a mutation overlaps snapshot collection.
+func (s *Server) beginUIMutation() func(commit bool) {
+	s.uiMutActive.Add(1)
+	s.uiMutGen.Add(1)
+	done := false
+	return func(commit bool) {
+		if done {
+			return
+		}
+		done = true
+		if commit {
+			s.bumpUIRev()
+		}
+		s.uiMutGen.Add(1)
+		s.uiMutActive.Add(-1)
+	}
+}
+
+func uiLiveMembershipKey(sources, loggedIn []string) string {
+	s := slices.Clone(sources)
+	l := slices.Clone(loggedIn)
+	slices.Sort(s)
+	slices.Sort(l)
+	return strings.Join(s, "\x1f") + "\x00" + strings.Join(l, "\x1f")
+}
+
+// reconcileUILiveMembership keeps live-discovered source/login membership (such as
+// rekordbox peers from prolink.json) strictly ordered under uiRevMu. Steady-state
+// unchanged polls do zero revision bump and zero ui.rev disk writes.
+func (s *Server) reconcileUILiveMembership(rev int64, g1 uint64, sources, loggedIn []string) (int64, bool) {
+	key := uiLiveMembershipKey(sources, loggedIn)
+	s.uiRevMu.Lock()
+	defer s.uiRevMu.Unlock()
+	s.initUIRevLocked()
+	if s.uiMutActive.Load() != 0 || s.uiMutGen.Load() != g1 || s.uiRev.Load() != rev {
+		return 0, false
+	}
+	if !s.uiLiveInit {
+		s.uiLiveInit = true
+		s.uiLiveRev = rev
+		s.uiLiveMembership = key
+		return rev, true
+	}
+	if s.uiLiveMembership == key {
+		s.uiLiveRev = rev
+		return rev, true
+	}
+	if rev > s.uiLiveRev {
+		s.uiLiveRev = rev
+		s.uiLiveMembership = key
+		return rev, true
+	}
+	next := rev + 1
+	if rev <= 0 {
+		next = 2
+	}
+	s.uiRev.Store(next)
+	s.persistUIRevLocked(next)
+	s.uiLiveRev = next
+	s.uiLiveMembership = key
+	return next, true
+}
+
+func (s *Server) readUISnapshotWithLive(collect func(epoch string) (sources, loggedIn []string, setRev func(int64))) {
+	s.uiLiveMu.Lock()
+	defer s.uiLiveMu.Unlock()
+	epoch := s.currentUIEpoch()
+	for spins := 0; ; spins++ {
+		if s.uiMutActive.Load() != 0 {
+			if spins < 8 {
+				runtime.Gosched()
+			} else {
+				time.Sleep(time.Millisecond)
+			}
+			continue
+		}
+		g1 := s.uiMutGen.Load()
+		if s.uiMutActive.Load() != 0 {
+			continue
+		}
+		rev := s.currentUIRev()
+		sources, loggedIn, setRev := collect(epoch)
+		if s.uiMutActive.Load() != 0 || s.uiMutGen.Load() != g1 {
+			if spins < 8 {
+				runtime.Gosched()
+			} else {
+				time.Sleep(time.Millisecond)
+			}
+			continue
+		}
+		if finalRev, ok := s.reconcileUILiveMembership(rev, g1, sources, loggedIn); ok {
+			setRev(finalRev)
+			return
+		}
+		if spins < 8 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+func (s *Server) readUISnapshot(collect func(rev int64, epoch string)) {
+	epoch := s.currentUIEpoch()
+	for spins := 0; ; spins++ {
+		if s.uiMutActive.Load() != 0 {
+			if spins < 8 {
+				runtime.Gosched()
+			} else {
+				time.Sleep(time.Millisecond)
+			}
+			continue
+		}
+		g1 := s.uiMutGen.Load()
+		if s.uiMutActive.Load() != 0 {
+			continue
+		}
+		rev := s.currentUIRev()
+		collect(rev, epoch)
+		if s.uiMutActive.Load() == 0 && s.uiMutGen.Load() == g1 {
+			return
+		}
+		if spins < 8 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+func (s *Server) snapshotUIRevEpoch() (int64, string) {
+	var rev int64
+	var epoch string
+	s.readUISnapshot(func(r int64, e string) {
+		rev, epoch = r, e
+	})
+	return rev, epoch
+}
+
+func (s *Server) setUIRevHeaders(w http.ResponseWriter, rev int64, epoch string) {
+	w.Header().Set("X-UI-Rev", strconv.FormatInt(rev, 10))
+	if epoch != "" {
+		w.Header().Set("X-UI-Epoch", epoch)
+	}
+}
+
+func (s *Server) failUI(w http.ResponseWriter, status int, err error) {
+	rev, epoch := s.snapshotUIRevEpoch()
+	w.Header().Set("Content-Type", "application/json")
+	s.setUIRevHeaders(w, rev, epoch)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{
+		"error": err.Error(),
+		"rev":   rev,
+		"epoch": epoch,
+	})
+}
+
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	var v struct {
 		Provider string `json:"provider"`
@@ -911,16 +1656,54 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	// One owner per service prevents concurrent credential replacement; guests
 	// are independent and cannot reuse the owner's cookie/token file.
 	if !v.Guest {
+		endMut := s.beginUIMutation()
+		committed := false
+		defer func() { endMut(committed) }()
+		wasDeleted := s.ownerDeleted[v.Provider]
 		delete(s.ownerDeleted, v.Provider)
 		for _, old := range s.sessions {
 			if !old.Guest && old.Provider == v.Provider {
+				wasReady := old.Ready
 				if ready(old.p) {
 					old.Ready = true
 				}
+				if (old.Ready && !wasReady) || wasDeleted {
+					committed = true
+				}
+				endMut(committed)
 				respond(w, old)
 				return
 			}
 		}
+		p, err := s.makeProvider(v.Provider, v.Guest, v.UserID)
+		if err != nil {
+			if wasDeleted {
+				committed = true
+			}
+			endMut(committed)
+			fail(w, 400, err)
+			return
+		}
+		session := &Session{ID: providers.RandomID(), Provider: v.Provider, Guest: v.Guest, p: p, tracks: map[string]providers.Track{}, expires: time.Now().Add(8 * time.Hour), Ready: v.Provider == "deezer"}
+		if sp, ok := p.(*providers.Spotify); ok {
+			session.Ready = ready(sp)
+		}
+		if np, ok := p.(*providers.Netease); ok {
+			session.Ready = np.LoggedIn()
+		}
+		if bp, ok := p.(*providers.Beatport); ok {
+			session.Ready = bp.Ready()
+		}
+		if am, ok := p.(*providers.AppleMusic); ok {
+			session.Ready = am.Ready()
+		}
+		s.sessions[session.ID] = session
+		if session.Ready || wasDeleted {
+			committed = true
+		}
+		endMut(committed)
+		respond(w, session)
+		return
 	}
 	p, err := s.makeProvider(v.Provider, v.Guest, v.UserID)
 	if err != nil {
@@ -947,7 +1730,9 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	id := r.PathValue("id")
 	session := s.sessions[id]
+	var endMut func(bool)
 	if session != nil && !session.Guest {
+		endMut = s.beginUIMutation()
 		s.ownerDeleted[session.Provider] = true
 		if session.Provider == "spotify" {
 			s.spotifyOwnerClosing = true
@@ -965,6 +1750,9 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
+	if endMut != nil {
+		defer endMut(true)
+	}
 	if session != nil && !session.Guest && session.Provider == "spotify" {
 		defer func() { s.mu.Lock(); s.spotifyOwnerClosing = false; s.mu.Unlock() }()
 	}
@@ -1052,9 +1840,13 @@ func (s *Server) pollLogin(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, err)
 		return
 	}
+	endMut := s.beginUIMutation()
 	s.mu.Lock()
+	wasReady := v.Ready
 	v.Ready = code == 803
+	committed := !v.Guest && v.Ready && !wasReady
 	s.mu.Unlock()
+	endMut(committed)
 	respond(w, map[string]int{"code": code})
 }
 func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
@@ -1099,9 +1891,12 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, err)
 		return
 	}
+	endMut := s.beginUIMutation()
 	s.mu.Lock()
 	v.Ready = true
+	committed := !v.Guest
 	s.mu.Unlock()
+	endMut(committed)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	io.WriteString(w, "<meta name=viewport content=width=device-width><p>Spotify 已登录，可以回到 EngineX OS 控制台浏览歌单。</p>")
 }
@@ -1205,6 +2000,23 @@ func (s *Server) waveform(w http.ResponseWriter, r *http.Request) {
 func ShutdownContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 5*time.Second)
 }
+
+// The sign-in form posts with fetch, so a refused code shows a short message in the page's language instead of
+// the API's JSON (#344). /login itself still answers JSON (401 wrong code, 429 too many tries, 5xx deck busy) for
+// other clients; a failed request means the deck cannot be reached. Order: en, zh-Hans, zh-Hant, es.
+const consoleLoginScript = `
+const loginLang=l.startsWith('zh')?(l.includes('hant')||/-(tw|hk|mo)/.test(l)?2:1):l.startsWith('es')?3:0;
+const loginErrors={
+wrong:['That access code is not right. Check the code on the deck under Settings → About and try again.','访问码不正确。请在碟机的「设置 → 关于」中核对后重试。','存取碼不正確。請在碟機的「設定 → 關於」中核對後重試。','El código de acceso no es correcto. Compruébalo en el deck en Ajustes → Acerca de y vuelve a intentarlo.'],
+locked:['Too many wrong codes. Wait a minute, then try again.','错误次数过多，请等一分钟后再试。','錯誤次數過多，請等一分鐘後再試。','Demasiados códigos incorrectos. Espera un minuto y vuelve a intentarlo.'],
+busy:['The deck is busy or cannot be reached. Check that it is on and connected, then try again.','碟机正忙或无法连接。请确认碟机已开机并已联网，然后重试。','碟機忙碌中或無法連線。請確認碟機已開機並已連上網路，然後重試。','El deck está ocupado o no responde. Comprueba que está encendido y conectado, y vuelve a intentarlo.'],
+failed:['Sign-in failed. Reload the page and try again.','登录失败，请刷新页面后重试。','登入失敗，請重新整理頁面後再試。','No se pudo iniciar sesión. Recarga la página y vuelve a intentarlo.']};
+function showLoginError(kind){const e=document.getElementById('loginError');e.textContent=loginErrors[kind][loginLang];e.hidden=false}
+document.getElementById('login').addEventListener('submit',async function(ev){ev.preventDefault();const button=document.getElementById('submit');button.disabled=true;document.getElementById('loginError').hidden=true;
+try{const r=await fetch('/login',{method:'POST',body:new URLSearchParams({token:document.getElementById('token').value}),redirect:'manual',cache:'no-store'});
+if(r.type==='opaqueredirect'||r.ok){location.replace('/');return}
+showLoginError(r.status===401?'wrong':r.status===429?'locked':r.status>=500?'busy':'failed')}catch(e){showLoginError('busy')}finally{button.disabled=false}});
+`
 
 // Public notice uses only the fixed booleans from /boot-status.
 const bootLoginNoticeScript = `

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-QRC = Path(legacy.LAB) / '5.3.0/qrc'
+QRC = Path(legacy.LAB) / '5.4.0/qrc'
 
 
 class ShiftViewTest(unittest.TestCase):

@@ -34,9 +34,6 @@ for arch in AZ04 armhf; do
     echo "test_ms_master_hook $arch PASS"
     for contract in fast off; do
         define=(); if [ "$contract" = off ]; then define=(-DGOLDEN_FP_OFF); fi
-        "$compiler" -O2 "${define[@]}" -ffp-contract="$contract" "$repo/tools/ui-mod/test_master_golden.c" -ldl -lpthread -o "$work/test_master_golden-$arch-$contract"
-        "$work/test_master_golden-$arch-$contract" > "$work/test_master_golden-$arch-$contract.log" 2>&1
-        echo "test_master_golden $arch $contract PASS"
         "$compiler" -O2 "${define[@]}" -ffp-contract="$contract" "$repo/tools/ui-mod/test_px_off_golden.c" -lm -o "$work/test_px_off_golden-$arch-$contract"
         "$work/test_px_off_golden-$arch-$contract" > "$work/test_px_off_golden-$arch-$contract.log" 2>&1
         echo "test_px_off_golden $arch $contract PASS"

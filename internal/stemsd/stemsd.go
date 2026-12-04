@@ -46,6 +46,7 @@ func Main() {
 	backend := flag.String("backend", defaultBackend(), "separator: htdemucs, demucs, auto or hpss")
 	sessions := flag.Int("sessions", 1, "concurrent Stems sessions")
 	announce := flag.Bool("lan-announce", true, "answer LAN discovery probes on UDP 17891 (never when listening on loopback)")
+	minFree := flag.Int("min-free-mb", -1, "free memory a render needs to start, in MB (default off on macOS; 2048 for htdemucs and 512 for hpss on other OSes; 0: off)")
 	flag.Parse()
 	set := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -66,7 +67,8 @@ func Main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	b := &stems.Backend{Secret: secret, Worker: args, Slot: make(chan struct{}, max(1, *sessions)), Log: os.Stderr, Name: name}
+	b := &stems.Backend{Secret: secret, Worker: args, Slot: make(chan struct{}, max(1, *sessions)), Log: os.Stderr, Name: name,
+		MinFree: minFreeBytes(*minFree, name, runtime.GOOS)}
 	server := &http.Server{Addr: *listen, Handler: b, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -264,6 +266,24 @@ func resolveListenAndToken(listen, token string, set map[string]bool, errOut io.
 		}
 	}
 	return listen, token
+}
+
+// minFreeBytes returns the free memory a render needs before starting (-min-free-mb; -1: OS/backend default).
+// On macOS (darwin), dynamic memory compression frees memory as a render starts, so preflight checking is disabled (0)
+// by default for all backends; Linux and other OSes keep 2048 MB for htdemucs (1.9 GB resident peak measured) and 512 MB for hpss.
+// Explicit -min-free-mb > 0 overrides on every OS; 0 disables.
+func minFreeBytes(mb int, backend, goos string) uint64 {
+	if mb < 0 {
+		if goos == "darwin" {
+			return 0
+		}
+		if backend == "hpss" {
+			mb = 512
+		} else {
+			mb = 2048
+		}
+	}
+	return uint64(mb) << 20
 }
 
 // defaultToken prefers the EngineX token paths and falls back to the legacy one.

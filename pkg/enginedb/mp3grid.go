@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Cd1s/EngineX-OS/internal/audioheader"
+	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
 	_ "modernc.org/sqlite"
 )
 
@@ -90,6 +91,17 @@ func hasMP3GridStamp(path string) bool {
 	return s == mp3GridStampVersion || strings.HasPrefix(s, mp3GridStampVersion+" ")
 }
 
+// WriteCleanMP3GridStamp marks dbDir/m.db as free of EngineX double-shifted MP3 grids so fresh
+// rekordbox mounts skip a full Track scan during insert chores.
+func WriteCleanMP3GridStamp(dbDir string) error {
+	ok, err := pathWritable(filepath.Join(dbDir, "m.db"))
+	if err != nil || !ok {
+		return err
+	}
+	_ = os.Remove(filepath.Join(dbDir, MP3GridCursorFile))
+	return writeMP3GridStamp(filepath.Join(dbDir, MP3GridStampFile), MP3GridReport{})
+}
+
 func writeMP3GridStamp(path string, r MP3GridReport) error {
 	content := fmt.Sprintf("%s candidates=%d corrected=%d unchanged=%d skipped=%d\n",
 		mp3GridStampVersion, r.Candidates, r.Corrected, r.Unchanged, r.Skipped)
@@ -156,29 +168,33 @@ func writeMP3GridCursor(path string, c mp3GridCursor) error {
 	return err
 }
 
-func bridgeOwnedTracks(ctx context.Context, dbDir string) map[int64]bool {
-	statePath := filepath.Join(dbDir, stateFile)
-	if st, err := os.Stat(statePath); err != nil || !st.Mode().IsRegular() || safeFile(statePath) != nil {
-		return nil
+// bridgeOwnedTracks are the rows the rekordbox bridge wrote, by its snapshot beside m.db.
+func bridgeOwnedTracks(dbDir string) map[int64]bool {
+	if snap, err := rbstate.Load(dbDir); err == nil {
+		return snap.EngineIDs()
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: statePath}).String()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1000)")
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(dbDir, ".rb-bridge-state.db"), RawQuery: "mode=ro"}).String())
 	if err != nil {
 		return nil
 	}
 	defer db.Close()
-	rows, err := db.QueryContext(ctx, `SELECT trackId FROM BridgeState`)
+	rows, err := db.Query(`SELECT trackId FROM BridgeState`)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
-	owned := map[int64]bool{}
+	ids := map[int64]bool{}
 	for rows.Next() {
 		var id int64
-		if rows.Scan(&id) == nil {
-			owned[id] = true
+		if rows.Scan(&id) != nil {
+			return nil
 		}
+		ids[id] = true
 	}
-	return owned
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
 }
 
 func resolveTrackAudioPath(root, rootReal, trackPath string) (string, error) {
@@ -286,7 +302,7 @@ func shiftQuickCues(blob []byte, shift float64) ([]byte, bool, error) {
 		}
 		off += lLen
 		pos := math.Float64frombits(big.Uint64(out[off : off+8]))
-		if finiteFloat(pos) && pos != -1 {
+		if finiteFloat(pos) && pos >= 0 {
 			next := max(0.0, pos-shift)
 			if next != pos {
 				big.PutUint64(out[off:off+8], math.Float64bits(next))
@@ -300,7 +316,7 @@ func shiftQuickCues(blob []byte, shift float64) ([]byte, bool, error) {
 	}
 	for _, cueOff := range []int{off, off + 9} {
 		pos := math.Float64frombits(big.Uint64(out[cueOff : cueOff+8]))
-		if finiteFloat(pos) && pos != -1 {
+		if finiteFloat(pos) && pos >= 0 {
 			next := max(0.0, pos-shift)
 			if next != pos {
 				big.PutUint64(out[cueOff:cueOff+8], math.Float64bits(next))
@@ -347,13 +363,13 @@ func shiftLoops(blob []byte, shift, sampleLen float64) ([]byte, bool) {
 			return blob, false
 		}
 		newStart, newEnd := start, end
-		if startSet == 1 && finiteFloat(start) && start != -1 {
+		if startSet == 1 && finiteFloat(start) && start >= 0 {
 			newStart = max(0.0, start-shift)
 		}
-		if endSet == 1 && finiteFloat(end) && end != -1 {
+		if endSet == 1 && finiteFloat(end) && end >= 0 {
 			newEnd = max(0.0, end-shift)
 		}
-		if startSet == 1 && endSet == 1 && finiteFloat(start) && finiteFloat(end) && end > start && newEnd <= newStart {
+		if startSet == 1 && endSet == 1 && finiteFloat(start) && finiteFloat(end) && start >= 0 && end >= 0 && end > start && newEnd <= newStart {
 			newEnd = newStart + max(1.0, end-start)
 			if sampleLen > 0 && newStart < sampleLen {
 				newEnd = min(sampleLen, newEnd)
@@ -411,6 +427,13 @@ func FixMP3Grids(ctx context.Context, root string, opts MP3GridOptions) (MP3Grid
 		r.Bypassed = true
 		return r, nil
 	}
+	// The grids are written in place, batch after batch: all of it under the volume's lock.
+	ctx, release, err := HoldForEdit(ctx, root)
+	if err != nil {
+		r.Interrupted = true
+		return r, err
+	}
+	defer release()
 	if LibraryInUse(root) {
 		r.Interrupted = true
 		return r, ErrLibraryInUse
@@ -438,8 +461,7 @@ func FixMP3Grids(ctx context.Context, root string, opts MP3GridOptions) (MP3Grid
 		rootReal = rootAbs
 	}
 
-	u := url.URL{Scheme: "file", Path: dbPath}
-	db, err := sql.Open("sqlite", u.String()+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(3000)")
+	db, err := OpenLibraryRW(ctx, root, "_pragma=foreign_keys(1)&_pragma=busy_timeout(3000)")
 	if err != nil {
 		return r, err
 	}
@@ -447,7 +469,7 @@ func FixMP3Grids(ctx context.Context, root string, opts MP3GridOptions) (MP3Grid
 	db.SetMaxOpenConns(1)
 
 	var major, minor, patch int
-	if err := db.QueryRowContext(ctx, `SELECT schemaVersionMajor,schemaVersionMinor,schemaVersionPatch FROM Information LIMIT 1`).Scan(&major, &minor, &patch); err != nil || major != 3 || minor != 0 || patch != 2 {
+	if err := db.QueryRowContext(ctx, `SELECT schemaVersionMajor,schemaVersionMinor,schemaVersionPatch FROM Information LIMIT 1`).Scan(&major, &minor, &patch); err != nil || !SupportedSchema(major, minor, patch) {
 		r.Bypassed = true
 		return r, nil
 	}
@@ -457,7 +479,8 @@ func FixMP3Grids(ctx context.Context, root string, opts MP3GridOptions) (MP3Grid
 		return r, nil
 	}
 
-	bridgeOwned := bridgeOwnedTracks(ctx, dbDir)
+	var bridgeOwned map[int64]bool
+	bridgeLoaded := false
 	cursor := readMP3GridCursor(cursorPath)
 
 	type candidate struct {
@@ -518,7 +541,7 @@ func FixMP3Grids(ctx context.Context, root string, opts MP3GridOptions) (MP3Grid
 			       substr(p.quickCues,1,65537),
 			       substr(p.loops,1,65537)
 			FROM Track t
-			JOIN PerformanceData p ON p.trackId = t.id
+			CROSS JOIN PerformanceData p ON p.trackId = t.id
 			WHERE t.id > ?
 			  AND coalesce(t.isAnalyzed, 0) = 1
 			  AND coalesce(t.isBeatGridLocked, 0) = 0
@@ -568,6 +591,10 @@ func FixMP3Grids(ctx context.Context, root string, opts MP3GridOptions) (MP3Grid
 				committedUnch = r.Unchanged
 				committedSkip = r.Skipped
 			}
+		}
+		if !bridgeLoaded {
+			bridgeOwned = bridgeOwnedTracks(dbDir)
+			bridgeLoaded = true
 		}
 		for _, c := range page {
 			lastID = c.id

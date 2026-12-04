@@ -5,18 +5,23 @@
 // is a synthetic stereo tone; output is checked with stems.Session.
 //
 //	stems-probe -seconds 20 -block 1024 /usr/local/bin/stems-processor
+//
+// With -loopback the probe also runs an instant renderer of its own (loopback.go), so the time it reports is
+// the deck's side alone; -pace-ms stands in for Engine's own decode time per block.
 package main
 
 import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +32,26 @@ import (
 func main() {
 	seconds := flag.Float64("seconds", 20, "audio length")
 	block := flag.Int("block", 1024, "frames per block (Engine's maxBlockSize)")
+	flag.Float64Var(&paceMS, "pace-ms", 0, "wait this long before each block, standing in for Engine's own decode time")
+	loopback := flag.Bool("loopback", false, "serve an instant renderer on 127.0.0.1 and point the client at it")
+	latency := flag.Float64("latency", 10, "with -loopback: seconds of audio the renderer holds back, like the 10 s window")
+	null := flag.Bool("null-worker", false, "internal: act as the renderer's worker (used by -loopback)")
 	flag.Parse()
+	if *null {
+		if err := nullWorker(os.Stdin, os.Stdout, *latency); err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintln(os.Stderr, "null worker:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *loopback {
+		env, stop, err := startLoopback(*latency)
+		if err != nil {
+			fail(err)
+		}
+		defer stop()
+		childEnv = env
+	}
 	if flag.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: stems-probe [-seconds N] [-block N] <client>")
 		os.Exit(2)
@@ -37,9 +61,16 @@ func main() {
 	}
 }
 
+// paceMS is the stand-in for Engine's decode and resampling time per block.
+var paceMS float64
+
+// childEnv is added to the client's environment (-loopback points it at the renderer).
+var childEnv []string
+
 func runProbe(bin string, args []string, seconds float64, block int, report io.Writer) error {
 	const rate, channels = 44100, 2
 	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), childEnv...)
 	cmd.Stderr = os.Stderr
 	stdin, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
@@ -108,8 +139,12 @@ func runProbe(bin string, args []string, seconds float64, block int, report io.W
 	total := int(seconds * rate)
 	pcm := make([]byte, block*channels*4)
 	var wait time.Duration
+	var waits []time.Duration
 	for sent := 0; sent < total; sent += block {
 		n := min(block, total-sent)
+		if paceMS > 0 {
+			time.Sleep(time.Duration(paceMS * float64(time.Millisecond)))
+		}
 		for c := 0; c < channels; c++ {
 			for i := 0; i < n; i++ {
 				v := float32(0.3 * math.Sin(2*math.Pi*220*float64(sent+i)/rate))
@@ -124,7 +159,9 @@ func runProbe(bin string, args []string, seconds float64, block int, report io.W
 			_ = cmd.Wait()
 			return err
 		}
-		wait += time.Since(t)
+		w := time.Since(t)
+		wait += w
+		waits = append(waits, w)
 	}
 	fmt.Fprint(in, "action=done\n\n")
 	for {
@@ -154,7 +191,16 @@ func runProbe(bin string, args []string, seconds float64, block int, report io.W
 	if e := sess.Complete(); e != nil {
 		status = e.Error()
 	}
+	slices.Sort(waits)
+	pct := func(q float64) float64 {
+		if len(waits) == 0 {
+			return 0
+		}
+		return waits[min(len(waits)-1, int(q*float64(len(waits))))].Seconds() * 1000
+	}
 	json.NewEncoder(report).Encode(map[string]any{
+		"child_user_s": cmd.ProcessState.UserTime().Seconds(), "child_sys_s": cmd.ProcessState.SystemTime().Seconds(),
+		"reply_p50_ms": pct(0.5), "reply_p99_ms": pct(0.99), "reply_max_ms": pct(1), "pace_ms": paceMS,
 		"audio_seconds": seconds, "block": block, "blocks": sess.Blocks, "frames_in": sess.FramesIn, "frames_out": sess.FramesOut,
 		"connect_s": connected.Seconds(), "reply_wait_s": wait.Seconds(), "drained_s": drained.Seconds(),
 		"exit_after_drain_s": (time.Since(start) - drained).Seconds(), "exit": fmt.Sprint(err), "protocol": status,

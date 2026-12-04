@@ -1,5 +1,5 @@
 // The overview band maxima engine_ui_hook.c fills where Engine decompresses overviewWaveFormData.
-// Native (AArch64 = AZ04's table) and armhf (5.3.0 / 5.0.4 tables), from the repository root:
+// Native (AArch64 = AZ04's table) and armhf (5.4.0 table), from the repository root:
 //   cc -O2 -Wall -Wextra -Itools/ui-mod tools/ui-mod/test_overview_maxima.c -ldl -lpthread -lm -o out/test_overview_maxima
 //   arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Itools/ui-mod tools/ui-mod/test_overview_maxima.c -ldl -lpthread -lm -o out/test_overview_maxima32
 #define ENGINE_UI_HOOK_TEST
@@ -45,12 +45,6 @@ static int changed(const uchar *blob, size_t len) {
     return memcmp(result, blob, len) != 0;
 }
 
-static const struct engine_build *find_build(int old) {
-    for (size_t i = 0; i < sizeof engine_builds / sizeof *engine_builds; i++)
-        if ((strcmp(engine_builds[i].name, "5.0.4") == 0) == old) return &engine_builds[i];
-    return NULL;
-}
-
 int main(void) {
     q_uncompress_cache = (void *)fake_uncompress;
     uchar blob[128];
@@ -58,7 +52,7 @@ int main(void) {
 
     build = NULL; // not Engine, or a build the hook does not know
     assert(!changed(blob, len));
-    build = find_build(0);
+    build = &engine_builds[0];
     assert(build);
     // A zero trailer becomes each band's maximum; nothing else changes.
     assert(changed(blob, len));
@@ -95,10 +89,8 @@ int main(void) {
     refs = 2;
     struct oa_bytes shared = q_uncompress(blob, (ssize_t)len);
     assert(shared.size == (ssize_t)len && !memcmp(result, blob, len));
-    // Engine 5.0.4 is left as it is (armhf table only).
-    if ((build = find_build(1))) assert(!changed(blob, len));
     // Without Qt's qUncompress it returns an empty QByteArray.
-    build = find_build(0);
+    build = &engine_builds[0];
     q_uncompress_cache = NULL;
     struct oa_bytes none = q_uncompress(blob, (ssize_t)len);
     assert(!none.d && !none.ptr && !none.size);

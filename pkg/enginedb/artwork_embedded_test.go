@@ -2,7 +2,9 @@ package enginedb
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -155,61 +157,127 @@ func wrapAtom(fourcc string, payload []byte) []byte {
 func TestExtractEmbeddedArtwork(t *testing.T) {
 	tmp := t.TempDir()
 
-	// 1. MP3 ID3v2.3 with JPEG
 	mp3v3 := filepath.Join(tmp, "test_v3.mp3")
 	createTestMP3(t, mp3v3, 3, testJPEG)
-	art, err := ExtractEmbeddedArtwork(mp3v3)
-	if err != nil {
-		t.Fatalf("MP3 v2.3 failed: %v", err)
-	}
-	if !bytes.Equal(art, testJPEG) {
-		t.Fatalf("MP3 v2.3 art mismatch")
-	}
-
-	// 2. MP3 ID3v2.4 with PNG
 	mp3v4 := filepath.Join(tmp, "test_v4.mp3")
 	createTestMP3(t, mp3v4, 4, testPNG)
-	art, err = ExtractEmbeddedArtwork(mp3v4)
-	if err != nil {
-		t.Fatalf("MP3 v2.4 failed: %v", err)
-	}
-	if !bytes.Equal(art, testPNG) {
-		t.Fatalf("MP3 v2.4 art mismatch")
-	}
-
-	// 3. FLAC with JPEG
 	flacPath := filepath.Join(tmp, "test.flac")
 	createTestFLAC(t, flacPath, testJPEG)
-	art, err = ExtractEmbeddedArtwork(flacPath)
-	if err != nil {
-		t.Fatalf("FLAC failed: %v", err)
-	}
-	if !bytes.Equal(art, testJPEG) {
-		t.Fatalf("FLAC art mismatch")
-	}
-
-	// 4. MP4/M4A with PNG
 	m4aPath := filepath.Join(tmp, "test.m4a")
 	createTestMP4(t, m4aPath, testPNG)
-	art, err = ExtractEmbeddedArtwork(m4aPath)
-	if err != nil {
-		t.Fatalf("MP4/M4A failed: %v", err)
-	}
-	if !bytes.Equal(art, testPNG) {
-		t.Fatalf("MP4/M4A art mismatch")
-	}
-
-	// 5. File without artwork
 	noArtPath := filepath.Join(tmp, "no_art.mp3")
 	if err := os.WriteFile(noArtPath, []byte("fake-audio-only"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ExtractEmbeddedArtwork(noArtPath); err == nil {
-		t.Errorf("expected error for file without artwork")
+	missingPath := filepath.Join(tmp, "does_not_exist.mp3")
+
+	for _, entry := range []struct {
+		name string
+		fn   func(string) ([]byte, error)
+	}{
+		{name: "ExtractEmbeddedArtwork", fn: ExtractEmbeddedArtwork},
+		{name: "embeddedCover", fn: func(p string) ([]byte, error) { return embeddedCover(p, ReadOptions{}) }},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			if art, err := entry.fn(mp3v3); err != nil || !bytes.Equal(art, testJPEG) {
+				t.Fatalf("MP3 v2.3 failed: err=%v len=%d", err, len(art))
+			}
+			if art, err := entry.fn(mp3v4); err != nil || !bytes.Equal(art, testPNG) {
+				t.Fatalf("MP3 v2.4 failed: err=%v len=%d", err, len(art))
+			}
+			if art, err := entry.fn(flacPath); err != nil || !bytes.Equal(art, testJPEG) {
+				t.Fatalf("FLAC failed: err=%v len=%d", err, len(art))
+			}
+			if art, err := entry.fn(m4aPath); err != nil || !bytes.Equal(art, testPNG) {
+				t.Fatalf("MP4/M4A failed: err=%v len=%d", err, len(art))
+			}
+			if _, err := entry.fn(noArtPath); err == nil {
+				t.Errorf("expected error for file without artwork")
+			}
+			if _, err := entry.fn(missingPath); err == nil {
+				t.Errorf("expected error for missing file")
+			}
+		})
+	}
+}
+
+type cancelAfterReadsSeeker struct {
+	*bytes.Reader
+	cancelAt int
+	reads    int
+	cancel   context.CancelFunc
+}
+
+func (c *cancelAfterReadsSeeker) Read(p []byte) (int, error) {
+	c.reads++
+	if c.reads >= c.cancelAt {
+		c.cancel()
+	}
+	return c.Reader.Read(p)
+}
+
+func TestExtractEmbeddedArtworkContextCancelsMidRead(t *testing.T) {
+	tmp := t.TempDir()
+	mp3Path := filepath.Join(tmp, "big.mp3")
+	largePayload := append(append([]byte(nil), testJPEG...), bytes.Repeat([]byte{0x11}, 512<<10)...)
+	createTestMP3(t, mp3Path, 3, largePayload)
+
+	// 1. Pre-canceled context returns context.Canceled immediately without opening.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ExtractEmbeddedArtworkContext(canceled, mp3Path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled ExtractEmbeddedArtworkContext err=%v, want context.Canceled", err)
 	}
 
-	// 6. Nonexistent file
-	if _, err := ExtractEmbeddedArtwork(filepath.Join(tmp, "does_not_exist.mp3")); err == nil {
-		t.Errorf("expected error for missing file")
+	// 2. Active context extracts cleanly.
+	got, err := ExtractEmbeddedArtworkContext(context.Background(), mp3Path)
+	if err != nil || !bytes.Equal(got, largePayload) {
+		t.Fatalf("ExtractEmbeddedArtworkContext active failed: len=%d err=%v", len(got), err)
+	}
+
+	// 3. Mid-read cancellation during chunked MP3 ID3 tag read stops promptly without reading whole tag.
+	mp3Bytes, err := os.ReadFile(mp3Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxMP3, cancelMP3 := context.WithCancel(context.Background())
+	crsMP3 := &cancelAfterReadsSeeker{Reader: bytes.NewReader(mp3Bytes), cancelAt: 3, cancel: cancelMP3}
+	if _, err := extractEmbeddedArtworkFromReadSeeker(ctxMP3, crsMP3, ".mp3"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-read MP3 cancellation err=%v, want context.Canceled", err)
+	}
+	if crsMP3.reads > 4 {
+		t.Fatalf("MP3 reader did not stop promptly after cancel: reads=%d", crsMP3.reads)
+	}
+
+	// 4. Mid-read cancellation during chunked FLAC METADATA_BLOCK_PICTURE read stops promptly.
+	flacPath := filepath.Join(tmp, "big.flac")
+	createTestFLAC(t, flacPath, largePayload)
+	flacBytes, err := os.ReadFile(flacPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxFLAC, cancelFLAC := context.WithCancel(context.Background())
+	crsFLAC := &cancelAfterReadsSeeker{Reader: bytes.NewReader(flacBytes), cancelAt: 4, cancel: cancelFLAC}
+	if _, err := extractEmbeddedArtworkFromReadSeeker(ctxFLAC, crsFLAC, ".flac"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-read FLAC cancellation err=%v, want context.Canceled", err)
+	}
+	if crsFLAC.reads > 5 {
+		t.Fatalf("FLAC reader did not stop promptly after cancel: reads=%d", crsFLAC.reads)
+	}
+
+	// 5. Mid-read cancellation during MP4 atom / covr read stops promptly.
+	m4aPath := filepath.Join(tmp, "big.m4a")
+	createTestMP4(t, m4aPath, largePayload)
+	m4aBytes, err := os.ReadFile(m4aPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxMP4, cancelMP4 := context.WithCancel(context.Background())
+	crsMP4 := &cancelAfterReadsSeeker{Reader: bytes.NewReader(m4aBytes), cancelAt: 6, cancel: cancelMP4}
+	if _, err := extractEmbeddedArtworkFromReadSeeker(ctxMP4, crsMP4, ".m4a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-read MP4 cancellation err=%v, want context.Canceled", err)
+	}
+	if crsMP4.reads > 7 {
+		t.Fatalf("MP4 reader did not stop promptly after cancel: reads=%d", crsMP4.reads)
 	}
 }

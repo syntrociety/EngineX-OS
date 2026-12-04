@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 var relocateExts = map[string]bool{".mp3": true, ".flac": true, ".wav": true, ".aiff": true, ".aif": true, ".m4a": true, ".aac": true, ".ogg": true, ".opus": true}
@@ -112,17 +114,23 @@ func Relocate(ctx context.Context, opts RelocateOptions) (RelocateResult, error)
 	if opts.DryRun || len(res.Moves) == 0 {
 		return res, nil
 	}
+	// The scan only read. The write, or the queue entry, is made under the volume's lock.
+	ctx, release, err := HoldForEdit(ctx, opts.Root)
+	if err != nil {
+		return res, err
+	}
+	defer release()
 	// Engine may have opened the drive while it was scanned.
 	if LibraryInUse(opts.Root) {
 		// No write while Engine has m.db open (BH-GC1-3).
-		if err = QueuePending(opts.Root, func(p *Pending) { p.Relocate = append(p.Relocate, res.Moves...) }); err != nil {
+		if err = QueuePending(ctx, opts.Root, func(p *Pending) { p.Relocate = append(p.Relocate, res.Moves...) }); err != nil {
 			return res, err
 		}
 		res.Queued = true
 		return res, nil
 	}
 	ro.Close()
-	if db, err = sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)"); err != nil {
+	if db, err = OpenLibraryRW(ctx, opts.Root, "_pragma=busy_timeout(5000)"); err != nil {
 		return res, err
 	}
 	defer db.Close()
@@ -247,7 +255,7 @@ func scanDrive(ctx context.Context, root string) ([]driveFile, error) {
 // "artist song 1" meet.
 func clean(s string) string {
 	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
+	for _, r := range strings.ToLower(norm.NFC.String(s)) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
 		}
@@ -264,8 +272,10 @@ func match(missing []missingTrack, files []driveFile, taken map[string]bool) []M
 			continue
 		}
 		base := filepath.Base(f.rel)
-		byName[base] = append(byName[base], f)
-		byLower[strings.ToLower(base)] = append(byLower[strings.ToLower(base)], f)
+		nfcBase := norm.NFC.String(base)
+		byName[nfcBase] = append(byName[nfcBase], f)
+		lowerBase := strings.ToLower(nfcBase)
+		byLower[lowerBase] = append(byLower[lowerBase], f)
 		c, ext := clean(stem(base)), strings.ToLower(filepath.Ext(base))+"\x00"
 		byClean[ext+c] = append(byClean[ext+c], f)
 		// "01 - Song" is also filed as "song": folders get sorted with track numbers added.
@@ -295,9 +305,10 @@ func match(missing []missingTrack, files []driveFile, taken map[string]bool) []M
 		var f driveFile
 		var tier int
 		var ok bool
-		if f, ok = free(byName[old], t.bytes); ok {
+		oldNFC := norm.NFC.String(old)
+		if f, ok = free(byName[oldNFC], t.bytes); ok {
 			tier = TierExact
-		} else if f, ok = free(byLower[strings.ToLower(old)], 0); ok {
+		} else if f, ok = free(byLower[strings.ToLower(oldNFC)], 0); ok {
 			tier = TierNoCase
 		} else {
 			ext := strings.ToLower(filepath.Ext(old)) + "\x00"

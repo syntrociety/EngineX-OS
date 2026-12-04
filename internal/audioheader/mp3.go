@@ -64,10 +64,12 @@ type MP3Info struct {
 	EndPadding         int    // 12-bit end_pad
 	StartOffsetSamples int    // what Engine's decoder leaves out at the start; pkg/analyzer's plays it (>= 0)
 	// RekordboxOffsetSamples is rekordbox sample - Engine sample, for every way a
-	// rekordbox position reaches a deck (USB import, Link, a CDJ's copy). rekordbox does
-	// not play the Info frame of a file with a LAME/Lavf/Lavc extension: measured on a
-	// real Info + Lavc file, whose kicks sit at rekordbox - (start_pad + 529) in Engine's
-	// decode. The other classes are as #178 calibrated them.
+	// rekordbox position reaches a deck (USB import, Link, a CDJ's copy). Rekordbox
+	// skips the Info/Xing header frame on Lavc/Lavf-tagged MP3s (start_pad + 529,
+	// 1105 for 576) and plays it on LAME-tagged MP3s (1152 + start_pad + 529, 2257
+	// for 576), settled across (LAME vs Lavc) x (CBR Info vs VBR Xing) x (ID3v2 vs
+	// none) at 44.1 and 48 kHz (#318), while StartOffsetSamples remains the decoder
+	// start trimmed by pkg/analyzer.
 	RekordboxOffsetSamples int
 	OffsetClass            string // "", "xing:<samples>", or "lame:<samples>"
 }
@@ -476,7 +478,7 @@ func finalizeMP3Info(info MP3Info, audio mpegHeader, vbrKbps, xingSkip, lameSkip
 		}
 	}
 	info.StartOffsetSamples = xingSkip + lameSkip
-	if info.Tag == "Info" && info.LAMEApplied {
+	if info.LAMEApplied && !strings.HasPrefix(info.Encoder, "LAME") {
 		info.RekordboxOffsetSamples = lameSkip
 	} else {
 		info.RekordboxOffsetSamples = info.StartOffsetSamples

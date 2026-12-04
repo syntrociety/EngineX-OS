@@ -237,3 +237,33 @@ func TestBootNoticePollerOnceAndWordingShared(t *testing.T) {
 		}
 	}
 }
+
+func TestBootReadyFallsBackToGuardRunDirWhenUIDirFull(t *testing.T) {
+	s, dir, _ := bootTestServer(t)
+	runDir := filepath.Join(t.TempDir(), "guard")
+	t.Setenv("ENGINEX_GUARD_RUN_DIR", runDir)
+	putBootTestFile(t, dir, "boot-token", "attempt-full\n")
+
+	prev := writeBootErrForTest
+	writeBootErrForTest = func(targetDir, name string) error {
+		if targetDir == dir {
+			return unix.ENOSPC
+		}
+		return nil
+	}
+	t.Cleanup(func() { writeBootErrForTest = prev })
+
+	w := bootRequest(s, "POST", "/v1/enginex/boot/ready", `{"token":"attempt-full"}`, "127.0.0.1:7", "")
+	if w.Code != 200 {
+		t.Fatalf("expected 200 when guard run dir accepts fallback, got %d: %s", w.Code, w.Body)
+	}
+	b, err := os.ReadFile(filepath.Join(runDir, "boot-ready"))
+	if err != nil || string(b) != "attempt-full\n" {
+		t.Fatalf("runDir boot-ready = %q (%v)", b, err)
+	}
+	sw := bootRequest(s, "GET", "/boot-status", "", "192.0.2.9:7", "")
+	var status map[string]any
+	if sw.Code != 200 || json.Unmarshal(sw.Body.Bytes(), &status) != nil || status["preparing"] != false {
+		t.Fatalf("status after runDir boot-ready = %d %s", sw.Code, sw.Body)
+	}
+}

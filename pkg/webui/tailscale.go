@@ -170,7 +170,8 @@ func (s *Server) tailscaleStart(ctx context.Context) error {
 	_, _ = run(ctx, "systemctl", "reset-failed", tailscaleUnit)
 	// A transient unit works on both the image and the read-only-root /data bundle decks.
 	out, err := run(ctx, "systemd-run", "--unit="+tailscaleUnit, "--slice=enginex-background.slice",
-		"--property=Nice=19", "--property=MemoryMax=128M", "--property=Restart=on-failure",
+		"--property=CPUAffinity=3", "--property=Nice=19", "--property=IOSchedulingClass=idle",
+		"--property=MemoryMax=128M", "--property=Restart=on-failure",
 		"--setenv=GOMEMLIMIT=64MiB", s.tailscaleBin(),
 		"--tun=userspace-networking", "--statedir="+filepath.Join(s.tailscaleRoot(), "state"),
 		"--socket="+tailscaleSocket, "--port=0")

@@ -167,12 +167,17 @@ static void test_bypass_and_flush(void) {
         block(l, r, 0.5f, 1.0f, 1.0f);
         for (unsigned i = 0; i < BLOCK; ++i) CHECK(l[i] == 0 && r[i] == 0);
     }
-    /* A mode the selector does not have is off, not this effect. */
-    float l[BLOCK], r[BLOCK], d[BLOCK];
-    for (unsigned i = 0; i < BLOCK; ++i) d[i] = l[i] = r[i] = 0.5f * noise();
-    memset(&fx, 0, sizeof fx);
-    for (unsigned n = 0; n < 8; ++n) { sc_pfx_instance_prepare(&fx); sc_pfx_process(&fx, l, r, BLOCK, SC_PFX_FLANGER + 1, 0.5f, 0.5f, 1.0f); }
-    CHECK(!memcmp(l, d, sizeof l));
+    /* A mode past the last one (SC_PFX_FILTER, the Color FX filter) is off, not this effect;
+     * so is a negative one. */
+    const int unknown[] = {SC_PFX_FILTER + 1, -1};
+    for (unsigned u = 0; u < sizeof unknown / sizeof *unknown; ++u) {
+        float l[BLOCK], r[BLOCK], d[BLOCK];
+        for (unsigned i = 0; i < BLOCK; ++i) d[i] = l[i] = r[i] = 0.5f * noise();
+        memset(&fx, 0, sizeof fx);
+        for (unsigned n = 0; n < 8; ++n) { sc_pfx_instance_prepare(&fx); sc_pfx_process(&fx, l, r, BLOCK, unknown[u], 0.5f, 0.5f, 1.0f); }
+        CHECK(!memcmp(l, d, sizeof l));
+    }
+    /* The selector itself stops at the flanger: the filter belongs to Color FX, not to it. */
     sc_pfx_select(0, SC_PFX_FLANGER);
     CHECK((sc_pfx_routes[0].route & 7) == SC_PFX_FLANGER);
     sc_pfx_select(0, SC_PFX_FLANGER + 1);

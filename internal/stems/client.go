@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Cd1s/EngineX-OS/internal/migration"
+	"github.com/Cd1s/EngineX-OS/internal/redirect"
 	"io"
 	"net"
 	"net/http"
@@ -24,27 +25,41 @@ import (
 // measured better than a renderer's hpss (#238).
 const Neural = "htdemucs"
 
+// Offer describes what a remote renderer advertises on /healthz.
+type Offer struct {
+	Backend string
+	AAC2    bool
+}
+
 // Offers asks the renderer which separator it has free: Neural or "hpss"
 // (also when it does not say: such a renderer only had hpss). A relay answers
 // on /healthz/stems, a renderer addressed directly on /healthz.
 func (c Client) Offers(ctx context.Context) (string, error) {
+	o, err := c.Probe(ctx)
+	return o.Backend, err
+}
+
+// Probe asks the renderer for both its separator backend and optional protocol extensions (aac2).
+func (c Client) Probe(ctx context.Context) (Offer, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	for path := "/healthz/stems"; ; {
 		req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(c.Endpoint, "/")+path, nil)
 		if err != nil {
-			return "", err
+			return Offer{}, err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.Secret)
-		// One-shot probe: no keep-alive, so no idle socket outlives it (#42).
-		resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
+		// One-shot probe: no keep-alive, so no idle socket outlives it (#42). The secret
+		// follows a redirect only within the backend's origin (#335 round 11).
+		resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, CheckRedirect: redirect.SameOrigin}).Do(req)
 		if err != nil {
-			return "", err
+			return Offer{}, err
 		}
 		var h struct {
 			OK      bool   `json:"ok"`
 			Backend string `json:"backend"`
 			Busy    bool   `json:"busy"`
+			AAC2    bool   `json:"aac2"`
 		}
 		err = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&h)
 		resp.Body.Close()
@@ -53,12 +68,12 @@ func (c Client) Offers(ctx context.Context) (string, error) {
 			continue
 		}
 		if resp.StatusCode != http.StatusOK || err != nil || !h.OK {
-			return "", fmt.Errorf("backend status %d", resp.StatusCode)
+			return Offer{}, fmt.Errorf("backend status %d", resp.StatusCode)
 		}
 		if h.Busy {
-			return "", errors.New("renderer busy")
+			return Offer{}, errors.New("renderer busy")
 		}
-		return cmp.Or(h.Backend, "hpss"), nil
+		return Offer{Backend: cmp.Or(h.Backend, "hpss"), AAC2: h.AAC2}, nil
 	}
 }
 

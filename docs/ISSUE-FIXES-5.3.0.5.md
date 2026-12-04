@@ -578,7 +578,7 @@ This section is the authoritative final release record for build commit `1c41b7e
 - `build-release.sh`, `build-installer.sh`, and `sign-release.sh` ran from scratch in that order from build commit `1c41b7e9`. The final signed manifest has 29 entries and the output has 31 files.
 - SC5000 JP07, SC6000 JP13, and PRIME 4 JC11 unpacked with `verified: true`; each carries version `5.3.0.5` and release tag `v5.3.0.5-r1`. The three decoded Gen-1 splash previews are `1280x800 RGB` and visibly show `5.3.0.5`.
 - The shipped UI pack contains `phaseActive`, `scShadowHeadOf(deckIndex).phase`, and `scCueFeedTick`, and contains no `scShadowNextTickMs`.
-- The beta1 JP07 baseline has SHA-256 `5e49da15d0a7802dff5f868f647b20e0111cd945eb4789e462aff208d5776fda`; its legacy `/etc/sc5000/release-tag` contains `v5.3.0.5`.
+- The beta1 JP07 baseline has SHA-256 `5e49da15d0a7802dff5f868f647b20e0111cd945eb4789e462aff208d5776fda`; its release-tag file at the pre-rename path contains `v5.3.0.5`.
 
 ### Release gates
 
@@ -650,3 +650,358 @@ The maintainer confirmed both fixes on two SC5000 decks using deck-push builds. 
 | `EngineX-Installer-5.3.0.5-windows-amd64.zip` | `a47b64d48d525d465aeb181ddf579b6eabe21f1a819dd7a6a490832443c99dd7` |
 | `SHA256SUMS.txt` | `1a9cddb664a12ce81c6192fb74fd342d4c05a8879f1a6d9e9a5adeab86ee3666` |
 | `SHA256SUMS.txt.sig` | `da5f95351a0f95d27f12254b254d7c9b6567aaa5a960b10b7d1484e4a08c940a` |
+
+## 5.3.0.5 r2 (`v5.3.0.5-r2`, 2026-12-02)
+
+This section is the release record of `v5.3.0.5-r2`, an `-rN` re-release (release workflow §0). The version stays `5.3.0.5` in `version.txt`, in every file name and in `Settings → About / Update`. Decks compare the release tag, so units on `v5.3.0.5-r1`, `v5.3.0.5-beta1`, `5.3.0.4` and earlier are offered r2.
+
+- **Date**: 2026-12-02. Build, signing and the three gates ran on the ARM build host. The maintainer's real-deck tests ran from 2026-11-30 to 2026-12-02 (below).
+- **Build commit**: `c73318010620da26f7140ebbbafe8f0ee7c59da8` (`agent/5306-r2-int`, superseding the pre-wave-2 staged build `da56160748f333f72835cd44e8c45f5afcf645a8`).
+- **Record commit**: this commit on top of `c7331801` (following staging records `a206c5f4`, `913c3daf`, `8d784aae`, `7c1e46a4`, and `0a818cb4`, plus the `#318` merge `0dbf8fed` and checklist update `c7331801`).
+- **Rollback point**: tag `v5.3.0.5-r1` (`147e37fb30c76e02390a86d6324e762e56b8a87a`).
+- **Artifacts**: 31 files in total:
+  - 28 release artifacts: 16 `*-Update.img`, 8 `*-Data-Bundle.tar.gz` and 4 `EngineX-Installer` archives;
+  - `RELEASE-TAG.txt`, `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`.
+- **Manifest**: `SHA256SUMS.txt` has 29 entries. Its SHA-256 is `0c23bfcedcf67a6ea1ace9a18c9434b60b0794692288750e07055831402dd4c8`.
+- **Signature**: `SHA256SUMS.txt.sig` has SHA-256 `f7f8c4e08a9d9417898afbf0bb9dd494abc8b9c29bcd649fb58b275501a52d19` and verifies against the manifest with the built-in release key. The private signing key was not copied into this repository or any evidence.
+- **Release tag file**: `RELEASE-TAG.txt` has SHA-256 `a6b5ea3e59b65991a2acaa568127d6254d20ab1bee8dabad80e84b9726f5450f` and contains `v5.3.0.5-r2`.
+
+### Scope
+
+From `v5.3.0.5-r1` to the build there are 1,088 commits:
+- The 5.3.0.6 development line as merged for r2: `agent/5306-r2-merge336` at `57cffa9a`.
+- 39 merges on `agent/5306-r2-int`: 38 lane merges and one merge of `main`'s website corrections. There are also 8 direct commits: crash-1130's twin test and core-dump fix, the hook rebuild, a checklist row move, three test alignments and the release-gate fix. The merges, by date:
+  - **2026-11-29**:
+    - `shadow-stream-fix2`.
+    - `deckshare-review-fix`.
+    - `overview-review-fix`, two rounds: the WebDAV overview queue, live replay and progressive drawing.
+    - `shadow-leadbar`, two rounds: the phase meter.
+    - `rb-instant`: a rekordbox stick reads at once.
+    - `heal-log`: one summary line per mount heal (#336).
+    - `shadow-loops`: loops on copy decks.
+    - `hfs-instant`: the HFS+ quick check and pulled-stick folder cleanup.
+    - `r2-docs`.
+    - `forum-S4`: crash-safe snapshot backup (#336 S4).
+    - `forum-S18`: safe `Track.path` healing on Mac / exFAT / FAT32 sticks (#336 S18).
+    - `stems-lan-guard`: the #236 guard on the local separator only.
+    - `instant-double`: 4-deck Instant Double skips silent copies.
+    - `stems-speed`: faster LAN Stems (#197).
+    - `az04-r2`: 64-bit data grow and backstop, `/run` markers and a safe USB retry (#244, #291, #353, #355).
+  - **2026-11-30**:
+    - `rb-artwork-2`: rekordbox covers in place.
+    - `forum-S10`: a TIDAL login survives refreshes (#336 S10).
+    - `bridge-flaky-tests`.
+    - `ondemand-cancel-race`.
+    - `rb-fastpath`: an unchanged re-insert, incremental write-back and the peer colour overview.
+    - `id-1130`: Instant Double, rounds 1–4.
+    - `hfs-eject-1130`: HFS+ Eject and pulled sticks, rounds 1–2.
+    - `stems-whole-job`: the computer encodes LAN Stems.
+    - `stems-list-folders`: Engine's own Stems row in each Three Folders folder.
+    - `small-1130`: covers are asked once, and an unchanged grid is never rewritten.
+    - `perf-layer-grid`: layer switches keep both layers, plus Show Linked Player.
+    - `drive-protect`: Drive Removal Protection.
+  - **2026-12-01**:
+    - `id-1130` round 5: 2 Decks.
+    - #276: the SC LIVE 2 / SC LIVE 4 FX bar shows the FX selector's target.
+    - #329: the SC5000M / SC6000M platter follows Stop Time in the 4-deck view.
+    - SHOUTcast as a Live Stream mode with AAC (#138).
+    - #359: 4-channel Color FX on PRIME 4 G2 / SYSTEM ONE.
+    - `r2-docs-final`: the three READMEs, the website, the release notes and 18 screenshots.
+    - The `hfs-eject-1130` review fix.
+    - The release-gate fix `08ce48ef`.
+    - `main`'s website corrections `c7458ae2` and `472a414d` (bitness names, #323 note), merged as `cfafb94f`.
+    - `paired-order`, two rounds, from the maintainer's deck test (#201):
+      - in `2 Waveforms`, deck 1 stays top/left and deck 2 bottom/right on both units;
+      - stock `Decks` and `Waveforms` are independent again, so `4 Decks` with `2 Waveforms` works;
+      - the row is renamed `Deck Role` and its choices follow the deck count;
+      - both units warn when they claim the same deck.
+- After the `da561607` build (docs/deploy/test-only merges through `7c1e46a4`, zero shipped firmware or installer files changed):
+  - `f088e452` merges the docs-only "Deck Role" rename (the READMEs, notes, website, manual and screenshot 23); `a206c5f4` recorded the build and bumped `mods.js?v=38`.
+  - `129c0ce2` merges `665c5108` (`deploy/one-click-backend.sh --stems none`, `deploy/relay-host/README.md`, `deploy/stems/README.md`, `tests/test_backend.sh`, and `internal/stemsproc/stemsproc_test.go`).
+  - `3429ffe3` merges `0a46c9f7` (`macOS Apple Silicon` label and Mode A / Mode B backend docs across the three READMEs, website with `content.js?v=78`, `docs/manual/02-installation-and-ota.md`, and `notes-v5.3.0.5-r2.md`).
+  - `053e31f7` merges `a6bfae22` (`deploy/one-click-backend.sh` `--stems auto` default, Debian 12 Go tarfile/pip/venv fixes, `PIP_ONLY_BINARY=sphn` on `arm64`, `HF_HOME` cache env, deploy READMEs, and `tests/test_backend.sh`).
+  - `21784770` merges `af1abe57` (`--stems auto` default and Debian 12 support across the three READMEs, website with `content.js?v=79` and `macOS Apple Silicon` label, and `notes-v5.3.0.5-r2.md`).
+  - `7be7a3bb` merges `dda438bf` (`Go 1.20` and dotless minor version bootstrap regex fix in `deploy/one-click-backend.sh` and regression checks in `tests/test_backend.sh`).
+- Pre-hwtest wave-2 and pre-release `#318` merges on `agent/5306-r2-int`:
+  - `4bad0f91` merges `b32e559d` (`r2-shadow-am-perf`: streaming shadow scrolling-waveform fix — `streamedRowLibraries` up to 16 active `m.db` libraries, case-insensitive TIDAL-only `gatewayTrackID`, symlink-safe `resolveStreamingAudioPath` & `streamingDownload` cache re-validation via `regularAudioFileWithinRoot`, untitled `streamDisplay` fallback preserving shared-USB gateway-ID safety, `shadowFetchForStreamed` honoring `Service != ""`, and 7 regression tests in `pkg/webui/shadow_stream_perf_test.go`; checklist row 498).
+  - `0da37a6a` merges `77d6ec6f` (`r2-stems-target`, layering `4c2b4906` from `r2-spotify-source-qml`: touchscreen `Settings → Services → Spotify Audio Source` and `Stems Processing` selectors, Web Console `Stems processing` selector, macOS `MinFree=0` default in `enginex-stemsd`, and refreshed trilingual docs/screenshots with `content.js?v=81`).
+  - `agent/5306-r2-issue318` (`c8bbcf24`, `2f0f6681`) fixes `#318`: keys `RekordboxOffsetSamples` on encoder (`Lavc`/`Lavf` `1105` vs `LAME` `2257` across `Info`/`Xing`), adds overflow-safe `mp4EditListPriming` (`trak/edts/elst` `media_time` fallback `< 16384` when `iTunSMPB` is absent), bumps `rbstate.Rules = 6` synchronized with `SC_RBS_RULES = 6` in `tools/ui-mod/rekordbox_stage.h` and rebuilt `libengine-ui-hook.so` (`c7c216e7...`), updates `docs/design/rekordbox-bridge-v2.md`, and adds row 499 to `docs/REGRESSION-CHECKLIST.md`.
+- The user-visible changes and their issues are listed in the release notes, `notes-v5.3.0.5-r2.md`, sections 1–4:
+  - official Engine 5.3.0 bugs fixed;
+  - EngineX fixes;
+  - new features with menu paths;
+  - speed-ups.
+
+### Reasons
+
+- **Reported bugs**: bugs reported after r1, in GitHub issues and the forum list #336, plus official Engine 5.3.0 bugs that EngineX can fix.
+- **New features** merged for r2, among them:
+  - Instant Double in 4 Decks and 2 Decks;
+  - Drive Removal Protection;
+  - the SHOUTcast mode;
+  - 4-channel Color FX on the 64-bit units (#359);
+  - Engine's own Stems row in Three Folders.
+- **The maintainer's deck test** of the r2 code found one bug, in `2 Waveforms` (#201): one unit showed deck 2 on top, and `4 Decks` with `2 Waveforms` was unavailable. `paired-order` fixed it before the final build (checklist row 497).
+- **The release-gate fix**:
+  - The first r2 dry run, at `5af53308`, failed only the static audit, on all three groups: `FAIL the suite runs vm_stat, not in this rootfs`.
+  - `internal/stems` chose between `/proc/meminfo` and the macOS `vm_stat` at run time, and the gate's tool scan counted the macOS command. The armhf suite never contained it.
+  - `08ce48ef` moves the call to `memory_darwin.go`, and the scan now skips files built only for another OS.
+
+### Verification
+
+#### Tests
+
+These ran on the ARM build hosts with native armhf, on the merged heads and the final tree.
+
+- **Go**:
+  - `gofmt -l .` is empty and `go vet ./...` is clean, on the Batch 4 tree and again on `3f1e24a6`.
+  - `go test -race -count=1 ./...` passed all 53 tested packages on the Batch 4 tree (`abf1ce21`).
+  - Packages changed by later merges ran again with `-race`:
+    - `pkg/dbhealer`, `pkg/bridge` and `internal/cli` on `31e6ee7b`;
+    - `internal/stems` on `08ce48ef`;
+    - `pkg/webui` on `3f1e24a6`, the only Go change of `paired-order`.
+- **Python**:
+  - `python3 -m unittest discover -s tools/az01-packer`: 766 tests OK, 3 skipped, on `da561607` and on each merged head before it.
+  - `tools/ui-mod`: 67 tests OK on `da561607`, with the stock qrc set.
+  - `tools/stems`: 36 tests OK, 1 skipped.
+- **C**:
+  - The UI hook tests:
+    - `test_dsp_smooth.c`, plain, with ASan+UBSan and with TSan;
+    - `test_rt_budget.c` and `test_rt_callback.c`, native and armhf, plus `selftest`;
+    - `test_color_fx_hook.c`;
+    - `test_az04_hook.c` against the AZ04 Engine;
+    - `test_drive_protect.c`, `test_stems_folder_row.c`, `test_stems_encode.sh` and `test_stems_feature.c`.
+  - The edisksd hook test `test_edisksd_hook.c`: unit and `--mounts` in a private mount namespace, arm64 with ASan/UBSan and armhf.
+- **Sandboxes**:
+  - `tests/test_rootfs_overlay.sh`: 41 PASS on `da561607`. The committed 32-bit hooks equal fresh source builds byte for byte.
+  - The SC LIVE 4 + JC11S (PRIME 4+) and AZ04 (PRIME 4 G2) bootstraps: PASS.
+  - The controller QML compile on JP07, stock, pack and 4-deck arms: passes on `da561607`.
+  - The JP07 4-deck applied count is 23.
+- **Hooks**: each committed hook was rebuilt twice from the merged source, byte-identical both times:
+  - UI hook `c7c216e7e7bda554c1ce8ca3154c4f3f099cfd88acee90605a5d170422fb048c` (both copies, updated for `SC_RBS_RULES = 6`; prior `39312f3a3907c8128db649fd9643e707067ff75ea90cc0bcf87aa268d6ddb635` tested on `da561607`);
+  - edisksd hook `7dc431288bab80cf23137b95e1525c84cf1dcb87346351980f48b35c68581608`.
+- **Final-tree reruns**:
+  - On `08ce48ef`, these pass when run one at a time:
+    - `internal/stems` `TestPipelineHoldsStemsUntilTheCheckWindowIsQueued`, three runs;
+    - `pkg/dbhealer` `TestS18SymlinkOwnerOnBothSidesOfTheSavedScanEnd`, two `-race` runs;
+    - `test_rootfs_audit.py`;
+    - the edisksd hook unit and `--mounts` runs.
+  - On `da561607`, the six `ShowLinkedPlayerTests` and `test_paired_player_entry_and_lane_order_201` pass.
+- **A known timing failure**:
+  - One combined `-race` run of `internal/stems` and `pkg/dbhealer` under load failed two timing-sensitive tests: the stems `SPWP` ordering assertion, and a ten-minute timeout in the S18 test.
+  - Both pass repeatedly on their own. The combined run is not the release result.
+
+#### Reviews
+
+Four independent reviews read the merged tree at `64925717`: A the UI pack, B the Go services, C the UI hook and D the edisksd hook. A re-check followed D's findings.
+
+- **A**:
+  - The `hfs-eject-1130` pack change: MERGE.
+  - `id-1130`, `perf-layer-grid` and `small-1130`: FIX-FIRST on one MINOR each, with no BLOCK.
+  - The three points are unchanged in r2 and move to 5.3.0.6:
+    - two units' real decks whose tracks share a file name can be taken for copies;
+    - with 4 Decks on and no role assigned yet, the view note says Paired Player;
+    - a transient cover error waits up to ten minutes before the row asks again.
+- **B**: 6 branches MERGE, with 0 BLOCK and 4 MINOR.
+- **C**: 4 branches MERGE, with 0 BLOCK and 3 MINOR.
+- **D**: `hfs-eject-1130` was FIX-FIRST. Round 1 was clean. Round 2 had:
+  - 1 BLOCK: a stick exported by Engine DJ Desktop stayed read-only for good;
+  - 1 MINOR: a clean stick could stay read-only until reboot.
+
+  `5672b749` and `602c46b0` fix them. The re-check of `602c46b0` says MERGE: both are fixed, with no new regression.
+- **`paired-order`** was merged after the reviews. Its tests and the maintainer's deck test cover it.
+- **Post-build cross-family review**:
+  - `665c5108` (`r2-backend-modes`) and `0a46c9f7` (`r2-docs-modes`) passed cross-family review before merge (0 BLOCK; checked shell safety and systemd drop-in handling, test correctness, docs/website links and Stage-3 SHA-256 table integrity, zero private names or secrets, and zero shipped firmware or installer changes since `da561607`).
+  - `a6bfae22` (`r2-backend-modes`) and `af1abe57` (`r2-docs-modes`) passed cross-family GPT-6.2 Astra review before merge (0 BLOCK; zero shipped firmware or installer changes since `da561607`).
+  - Pre-hwtest wave-2 merges: `b32e559d` (`r2-shadow-am-perf`) passed Round 2 cross-family review (`MERGE`, 0 BLOCK); `77d6ec6f` (`r2-stems-target`, layering `4c2b4906` from `r2-spotify-source-qml`) passed cross-family code/QML/API/docs review plus visual verification of the refreshed trilingual screenshots.
+  - Issue `#318` (`agent/5306-r2-issue318`): Round 1 GPT-6.2 review found 1 BLOCK (`elst` full entry-count payload bounds check) and 2 MINOR (`compat_test.go` multi-entry bounds cases and `docs/design/rekordbox-bridge-v2.md` stale values); `2f0f6681` fixed all three and passed Round 2 GPT-6.2 re-review (`REVIEW: MERGE`, 0 BLOCK, 0 MINOR).
+
+#### Build, signing and image checks
+
+- `build-release.sh`, `build-installer.sh` and `sign-release.sh` ran in that order, from a fresh clone of `c7331801`, with `RELEASE_TAG=v5.3.0.5-r2`. They exited 0.
+- The manifest has 29 entries. `sha256sum -c`, the manifest check and the signature check pass.
+- Earlier signed builds (`08ce48ef` and the pre-wave-2 staged `da561607` build) passed the same checks and gates and were superseded by this rebuilt `c7331801` release after pre-hwtest wave-2 (`4bad0f91`, `0da37a6a`) and `#318` (`0dbf8fed`) merged.
+- SC5000 JP07, SC6000 JP13 and PRIME 4 JC11 unpack with `verified: true`, and each carries version `5.3.0.5` and release tag `v5.3.0.5-r2`. Each contains the r2 overlay files, and the updated UI hook `c7c216e7e7bda554c1ce8ca3154c4f3f099cfd88acee90605a5d170422fb048c` is verified in both the unpacked Gen-1 images and the unpacked Gen-2 `SCLIVE4` bundle.
+- The Gen-1 boot splash payloads are 4,096,000 bytes and decode to `1280x800` PNGs. The Gen-2 `ui-packs.tar` contains `packs/en/Skins/Embedded/img/SplashScreen.png`.
+- Images of one group have the same SHA-256: SC5000 / SC5000M / PRIME GO, SC6000 / SC6000M, and PRIME 4 / PRIME 2 / Mixstream Pro.
+
+#### Release gates
+
+Each gate ran on the `c7331801` build with a fresh work directory and `GATE_RELEASE_TAG=v5.3.0.5-r2`, in the required order. The old image is the published `v5.3.0.5-r1` image of the same group.
+
+| Gate | Old image (`v5.3.0.5-r1`) | Exit | Results | Static audit |
+| --- | --- | ---: | --- | --- |
+| SC5000 JP07 | `05be05975ef00cb0185e3ff262367934c48ee90b6e5161c4ade7e459fb6a1e04` | 0 | 197 PASS, 6 INFO, 0 FAIL | 65 files, 0 FAIL, 9 WARN |
+| SC6000 JP13 | `27df9fa5fc46ce3ccc1b0c71ae754255b51a6b249d2b029360afdc6a08a844f8` | 0 | 197 PASS, 6 INFO, 0 FAIL | 65 files, 0 FAIL, 9 WARN |
+| PRIME 4 JC11 | `a76b3eaefdb24dab01ec70f2316c0809a6b25d281fa6c03d751437463a1f25e6` | 0 | 197 PASS, 6 INFO, 0 FAIL | 65 files, 0 FAIL, 9 WARN |
+
+Each gate ran these stages:
+- the signed update from r1, and the signature rejection cases;
+- the old-version update;
+- the new boot and the power-cut boot;
+- service liveness and the UI probes;
+- the second update path.
+
+The sandbox's `unsupported operation` line (it has no eMMC) is expected and is not a failure.
+
+#### Regression checklist
+
+- **The walk**: the build tree's 488 rows were walked again on `da561607`. 406 rows have automated evidence and PASS. 82 `[NO AUTOMATED TEST]` rows wait for real-deck or hardware verification. The maintainer's deck test below covers several of them.
+- **Fixed in this commit**: the table is back in order, and no row's meaning changed:
+  - It is one table in number order again. The union merges had split it with blank lines and appended 90 rows after "Automated Test Gaps".
+  - The second row 399 is now row 496. It is the rekordbox Library View row, numbered 399 on 2026-11-24 after the console Line/AUX row took 399 on 2026-11-22.
+  - Rows 373 and 484 each had their last verification clause after the closing pipe. Both clauses now sit inside the cell, and row 484 also gets a missing period.
+  - The result has 488 rows, numbered 1–496, unique and ascending, with 440–447 unused.
+- **New row 497**: the real-deck bug found on 2026-12-01 (#201).
+  - The bug: in `2 Waveforms` one unit showed deck 2 on top, and `4 Decks` with `2 Waveforms` was unavailable.
+  - Fixed by `8873b8e1`, `d2f8b1be` and `baf619c4` (`agent/5306-paired-order`). Its tests are named in the row.
+  - The table had 489 rows after row 497.
+- **New row 498**: the real-deck streaming shadow scrolling-waveform fix (pre-hwtest wave-2).
+  - Fixed by `59f0c79d` and `b32e559d` (`agent/5306-r2-shadow-am-perf`, merged as `4bad0f91`). Its 7 regression tests in `pkg/webui/shadow_stream_perf_test.go` are named in the row, along with real-deck Apple Music `L <-> R` shadow scrolling waveform acceptance.
+  - The table had 490 rows after row 498.
+- **New row 499**: `#318` MP3 encoder-keyed rekordbox offset (`Lavc`/`Lavf` `1105` vs `LAME` `2257`), M4A `edts/elst` priming fallback, and synchronized `Rules = 6` / `SC_RBS_RULES = 6`.
+  - Fixed by `c8bbcf24` and `2f0f6681` (`agent/5306-r2-issue318`).
+  - The table now has 491 rows (numbered 1–499, with 440–447 unused).
+- **Left for 5.3.0.6**:
+  - Union-merge copies: rows 380, 392 and 404 repeat row 374 word for word, rows 381, 393 and 405 repeat row 375, and row 371 repeats row 376.
+  - The three gap entries numbered 20 point at rows 371, 317 and 372, whose numbers now hold other rows. The service marks are row 401 and the large-stick timing is row 383, and no row names the Frequency double-tap test.
+  - Drive Removal Protection (`drive-protect`, in r2) has no row yet.
+
+### Real decks
+
+- **Setup**: two linked SC5000 (`JP07`) units ran the `da561607` build from 2026-11-30 to 2026-12-01 and then the wave-2 `0a818cb4` build from 2026-12-01 to 2026-12-02 (paired with a LAN computer running the stems worker):
+  - `da561607` deck-test build: UI hook `39312f3a3907c8128db649fd9643e707067ff75ea90cc0bcf87aa268d6ddb635`, edisksd hook `7dc431288bab80cf23137b95e1525c84cf1dcb87346351980f48b35c68581608`, suite `ebb3d99d480c2d454a9bdb0e7413597fbcd19abbffa026a50c2f63629de1fce7`, and the screen pack from `baf619c4`;
+  - `0a818cb4` wave-2 build: adds `r2-shadow-am-perf` (`4bad0f91`) and `r2-stems-target` / `r2-spotify-source-qml` (`0da37a6a`);
+  - `#318` (`c7331801`) merged afterward and is verified by Go/Python unit, stage, and rootfs-overlay tests (with rebuilt UI hook `c7c216e7e7bda554c1ce8ca3154c4f3f099cfd88acee90605a5d170422fb048c`) and the three release gates on the `c7331801` release (awaiting reporter click-track confirmation on `SC LIVE 4`).
+- **Passed**, checked by the maintainer:
+  - Instant Double in 4 Decks and in 2 Decks, without picking the other unit's drive in Source (row 481).
+  - Drive Removal Protection: "Eject anyway" keeps a fully copied playing deck playing.
+  - Layer switches are much faster (row 492).
+  - Stems render through the LAN renderer without stalls (rows 485–487).
+  - The `MASTER` handoff between the units (row 1).
+  - An HFS+ stick pulled and re-inserted comes back writable, and its hot cues are back in rekordbox (rows 483 and 484).
+  - The Stems row comes first in Merged, Device Library and OneLibrary on a dual-library stick (row 488). A card with only a Device Library shows only the root row, by design.
+  - In `2 Waveforms`: deck 1 is on top on both units, the `Deck Role` choices follow the deck count, `4 Decks` with `2 Waveforms` works, and the same-deck warning shows. The bug was found and fixed during this test (row 497).
+  - Apple Music `L <-> R` shadow scrolling waveforms (`2026-12-01` to `2026-12-02` wave-2 test, row 498).
+  - `Spotify Audio Source` selector in `Settings → Services`.
+  - `Stems Processing` selector in `Settings → Services`.
+- **Not checked on the decks this round**:
+  - SHOUTcast, for lack of a server;
+  - streaming playback through `LOAD`, and Pad LED Brightness, which were not reported;
+  - `#318` click-track validation on `SC LIVE 4` (awaiting reporter confirmation on `v5.3.0.5-r2`);
+  - #276, #329 and #359, which need other models.
+- **One Engine crash**:
+  - It happened on the left unit at 02:56:43 UTC on 2026-12-01. Stock Engine's gRPC client crashed after the right unit's network dropped.
+  - The core dump was analysed, and no EngineX code is in the crashing chain.
+  - A guard is planned for the next phase.
+  - Core dumps and the debug log are off again on both decks.
+
+### SHA-256 manifest
+
+| File | SHA-256 |
+| --- | --- |
+| `MIXSTREAMPRO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-NH08-Update.img` | `3ace998a8e915dd5f56c023b893fa18da1bc94c7e7f1dfd7b403d615916cba8c` |
+| `MIXSTREAMPROGO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Go-NH10-Update.img` | `b3c5c2e5e8e1068a1712328e4178401caf1d5fc76d555f87a86236f7a2546b08` |
+| `MIXSTREAMPROPLUS-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Plus-NH08S-Update.img` | `67cba1409b099ba4e5bee6f1ce9d3f553c4e61a1fa5adf13f2385e8d2b9d9f31` |
+| `PRIME2-5.3.0.5-EngineX-OS-Denon-PRIME-2-JC16-Update.img` | `3ace998a8e915dd5f56c023b893fa18da1bc94c7e7f1dfd7b403d615916cba8c` |
+| `PRIME4-5.3.0.5-EngineX-OS-Denon-PRIME-4-JC11-Update.img` | `3ace998a8e915dd5f56c023b893fa18da1bc94c7e7f1dfd7b403d615916cba8c` |
+| `PRIME4G2-5.3.0.5-EngineX-OS-Denon-PRIME-4-G2-JP24-Update.img` | `8301e5dd1569926ccecce9bc997683c0de2d09cf5559b7e337c29538960274e0` |
+| `PRIME4PLUS-5.3.0.5-EngineX-OS-Denon-PRIME-4-Plus-JC11S-Update.img` | `31f74e3289c74cf7537d532a868272fd876956d8138999dbddb3e83aab3027b1` |
+| `PRIMEGO-5.3.0.5-EngineX-OS-Denon-PRIME-GO-JP11-Update.img` | `fd0069004db8cebefb1d0270f0ca33a727410eded7d484f1503a8adf49c338e3` |
+| `PRIMEGOPLUS-5.3.0.5-EngineX-OS-Denon-PRIME-GO-Plus-JP11S-Update.img` | `8064158e5d406c35c5ed4a95a0c891d9ca2fef36f16df85a3c8fea449fcf5685` |
+| `SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img` | `fd0069004db8cebefb1d0270f0ca33a727410eded7d484f1503a8adf49c338e3` |
+| `SC5000M-5.3.0.5-EngineX-OS-Denon-SC5000M-Prime-JP08-Update.img` | `fd0069004db8cebefb1d0270f0ca33a727410eded7d484f1503a8adf49c338e3` |
+| `SC6000-5.3.0.5-EngineX-OS-Denon-SC6000-Prime-JP13-Update.img` | `435e5e0a87e2fa0b6073b9fbcc90fba21f979d176b660868bb2217a89dfd0d37` |
+| `SC6000M-5.3.0.5-EngineX-OS-Denon-SC6000M-Prime-JP14-Update.img` | `435e5e0a87e2fa0b6073b9fbcc90fba21f979d176b660868bb2217a89dfd0d37` |
+| `SCLIVE2-5.3.0.5-EngineX-OS-Denon-SC-LIVE-2-JP20-Update.img` | `4e48475c452483d5c3f4c5723c60c366e1f7acbbfd4dc226bacafab4bb86934e` |
+| `SCLIVE4-5.3.0.5-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` | `5809856bf4f263fce27725be118099fe888da26a5f6b8750fd8dae9e6d9e1b69` |
+| `SYSTEMONE-5.3.0.5-EngineX-OS-Rane-SYSTEM-ONE-RMZ2-Update.img` | `1a5abcd3e8de682814b963733093ae6682caf8fc93c17cf6569e0418b62f6343` |
+| `MIXSTREAMPROGO-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `2e72a57fc7783b0a8b7300f4d1378c20af00bad4ae12a15104012c1c77b512f0` |
+| `MIXSTREAMPROPLUS-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `5ebecbb7366d16615ca81c875cdd524f3e7c0e880efc2b13deb4071eee4afa37` |
+| `PRIME4G2-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `9bbb37dad02a9e132bf5b2a0bbc3d389e325875020d8d1607267bb1224b57a08` |
+| `PRIME4PLUS-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `012cb86f963d8ab833618114ac9b60f54db6a50dc41bbae60bbf922a076bc2b8` |
+| `PRIMEGOPLUS-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `5445e7d59e22a056efcfb0c155df6b28fde5b3e3c3d963ca5684d37e713e0751` |
+| `SCLIVE2-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `47bbfbbca9565651c8d1ef481fc9815ed21cc73baf343733553f054ee5693f0e` |
+| `SCLIVE4-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `f61458e60f02edc0e52437455b039db9c5441dcdbf9e83dcc55417e3b9833522` |
+| `SYSTEMONE-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `1f1c81536154a48562597e19ae4ac8bd122e50c0b2044e434e824e1c3c30551b` |
+| `EngineX-Installer-5.3.0.5-linux-amd64.tar.gz` | `b16808b4b3c2bef39d5b1b83934397f2afdfdb2186470fa178434db66e24f00a` |
+| `EngineX-Installer-5.3.0.5-macos-amd64.zip` | `c0c1bceb125fc5d2f54d4a4a0d9d127a8e2f89ef979ccef62e52a4bc899531eb` |
+| `EngineX-Installer-5.3.0.5-macos-arm64.zip` | `0e05951a13cddddf3d1dff48813a523bc653ee6402eb3a459f6d78b85e78b3eb` |
+| `EngineX-Installer-5.3.0.5-windows-amd64.zip` | `01a841abec979e720da103a1517e86e46804ea337ca5bae1807488a544ce54c9` |
+| `RELEASE-TAG.txt` | `a6b5ea3e59b65991a2acaa568127d6254d20ab1bee8dabad80e84b9726f5450f` |
+| `SHA256SUMS.txt` | `0c23bfcedcf67a6ea1ace9a18c9434b60b0794692288750e07055831402dd4c8` |
+| `SHA256SUMS.txt.sig` | `f7f8c4e08a9d9417898afbf0bb9dd494abc8b9c29bcd649fb58b275501a52d19` |
+
+## 5.3.0.5 r2 unified rebuild (`v5.3.0.5-r2`, 2026-12-02, `0bf0e185`)
+
+- **Build commit (`BUILD_SHA`)**: `0bf0e1855dbc72bc97e3063d6871e019c7a0a042` (`1,158` commits after `v5.3.0.5-r1` `147e37fb`, superseding prior `v5.3.0.5-r2` build `c7331801`).
+- **Scope & release target**: Rebuilt all 16 firmware `.img` images, all 8 Gen-2 data bundles, and all 4 cross-platform `EngineX-Installer` archives (`28` release binaries + `RELEASE-TAG.txt`, `SHA256SUMS.txt`, and Ed25519 `SHA256SUMS.txt.sig`), published exclusively to tag `v5.3.0.5-r2` (`--latest`) with `v5.3.0.5-r1` (`147e37fb`) preserved as the clean rollback release.
+- **Included changes over prior `v5.3.0.5-r2` (`c7331801`)**:
+  - **7 integrated engineering lanes (`75b4d16b` and merges)**:
+    1. **PR `#364` read-only APFS on Gen-1 (`cddd3d4a`, `f09dc279`, `2b56f2ab`)**: `libedisksd-hook.so` (`1b66e30f0593635b74b613e539fa1fd6aa1b273b60cb471cdfd96af51b4be9cf`) + static ARM `/usr/bin/apfs-fuse` for read-only (`ro,nosuid,nodev`) APFS USB/SD mounting, pre-visibility import, pulled-drive unmount, and remount hardening.
+    2. **`armhf` Color FX `spare` passthrough & `#363` Dub Echo / Space voicing (`65fa9c6a`, `6c3d69c1`, `2ddb11dd`)**: fixed 32-bit `armhf` register/calling-convention `spare` slot passthrough, `spare -> NULL` ring-down takeover, `#363` Dub Echo ms dry path, and Space sandbox coverage.
+    3. **16-model boot speed optimization (`944d5a09`, `2fcadb7f`, `33cd767b`, `a1b6c638`)**: Gen-1 / Gen-2 boot path optimization while preserving debloat/hook modes and full archive SHA-256 verification.
+    4. **Battery / thermal hysteresis & stock Wi-Fi `power_save` restoration (`8d88eff2`, `01cf0fbf`, `23b8826e`)**: reduced idle daemon wakeups, thermal hysteresis, immediate Pro DJ Link peer-expiry status stop, and restored stock Wi-Fi `power_save` handling while keeping `eth0`/`wlan0` ARP isolation.
+    5. **Idle wakeups, lazy FX `.bss`, internal-only SQLite `mmap` & QML browse perf (`2f0ab4d2`, `f0d59e96`, `6f2bf2bc`, `7e65bcb4`)**: `inotify`+`poll()` `lim_poll` wakeup gating, lazy `.bss` zeroing, `PRAGMA main.mmap_size > 0` gated to verified internal storage (`mmap_size=0` forced on removable USB/SD to avoid `SIGBUS`), memory-gated `SCHED_IDLE`/`IOPRIO_CLASS_IDLE` prewarm, bounds-safe SQL matchers, and `X-UI-Digest` QML browse throttling.
+    6. **3-in-1 `stream-sync` resident Go daemon & RAM diet (`6568bf01`, `0ea99d55`, `36a652f3`)**: consolidated resident Go services (`stream-sync` supervising embedded `deemixd` + feature-gated embedded Pro DJ Link with `GOMEMLIMIT=48MiB`, `GOGC=50`, `GOMAXPROCS=1`), zero-alloc idle mode, generation-guarded `EADDRINUSE` recovery, and legacy resident unit cleanup.
+    7. **Native calibrated inverse-RIAA PHONO output for Gen-1 standalone players (`562ffb59`, `5abc43bd`, `94758159`, `de7d9ae9`)**: independent per-layer `phono_a`/`phono_b` (`line`/`2mv`/`5mv`/`10mv`/`20mv`, `5 mV` default on enable, `line` boot default) on `JP07`/`JP08`/`JP13`/`JP14` only, 64-bit TDF2 inverse-RIAA filter (`phono_output.h`), primary `card 0 / dev 0` exclusivity, wait-free BT/secondary bypass, startup frame-0 mute, `PHONO->LINE` confirmation + `100 ms` safety mute, and HTTP `400` rejection on non-player/unknown boards.
+  - **Post-7-lane fixes & features (`d6ea59f6`, `63540fd0`, `a9bd19d4`, `5f7990fa`, `d77c4e90`, `8d41f41f`, `0bf0e185`)**:
+    - **`FX Select Popup` timeout & `FX Knob Sensitivity` (`d6ea59f6`)**: configurable popup timeout (`0/1500/3000/5000/8000` ms) and step sensitivity (`[1, 2, 3, 4, 6]`).
+    - **`Color FX Button` slot isolation (`63540fd0`)**: `color_fx_slot` (default `echo` = `"Dub Echo"` only; configurable `Echo / Wash / Noise / Filter / All`) scopes Color FX replacement strictly to the selected `SweepFxControl` button (`Filter`/`Wash`/`Noise`/`None` stay 100% stock, with smooth ring-down on mid-tail switch).
+    - **All-16-model Beat Jump pad mode (`a9bd19d4`, `0bf0e185`)**: `Beat Jump Pad Bank` (default Off) visible and copyable across all 16 models (`Mixstream` on-screen bank + Saved Views; 13 non-Mixstream boards get `Shift + LOOP` hardware pad mode including SC LIVE 2 `ActionPadSimpleLed`, SYSTEM ONE `AK01` OLED `JUMP -`/`JUMP +`, PRIME 4 G2 `QuadPads` / `QuadPadRGBLed`).
+    - **Pioneer DJM-style Resonant `Filter` (`5f7990fa`)**: `pioneer_fx=filter` (`SC_PFX_FILTER = 7`) 24 dB/oct dual-stage cascaded TPT-SVF bipolar LPF/HPF filter (`18 kHz -> 45 Hz` CCW, `30 Hz -> 9 kHz` CW) with `cfx_uses_knob_time()` and `0..8%` center wet ramp.
+    - **Logarithmic Stems EQ knob curve (`5f7990fa`)**: `scTransformStemKnob` in `MixerChannelCore.qml` active strictly in `inStemsLevelMode === true` (`20*log10(0.01 + 0.99*(2x)^1.163)` on cut half, `0.5` at CC 64, normal EQ mode untouched).
+    - **Unified `armhf` hook binary (`d77c4e90`)**: byte-identical `libengine-ui-hook.so` (`243,952` bytes, zero `libatomic`, max `GLIBC_2.38`, SHA-256 `48ba96be743d12766ec28ad2007b26ea396c9e7993ea54642466365659e47ba5`).
+
+### Verification & Release Gates
+
+- **x86 (`d77c4e90`)**: `gofmt -l pkg/webui/` clean; `go vet ./...` PASS; `go test -race -p 4 ./pkg/webui/...` PASS (`573.443s`); `tests/test_rootfs_overlay.sh` PASS (`48 tests`).
+- **ARM (`d77c4e90`, `8d41f41f`, `0bf0e185`)**:
+  - `python3 tools/ui-mod/check_hook_features.py` PASS.
+  - `test_color_fx_hook.c` (`aarch64` ASan+UBSan & `armhf`, incl. Section `5h` `SC_PFX_FILTER` & `color_fx_slot` isolation) PASS with zero ASan/UBSan findings.
+  - `test_rt_callback.c` (`armhf`: `blocks=8400 misses=0 worst_ns=194122 of budget_ns=666666 banned=0` + `selftest` `banned=33600 usleep`) PASS; `test_rt_budget.c` (`armhf`: `0 misses` `64..8192` frames) PASS; `test_az04_hook.c` (`aarch64`) PASS.
+  - Real-Engine `CFXPROP` sandbox (`JP21` & `JC11`, with 200-block pre-settle) PASS (`CFXPROP PASS|default color_fx_slot=echo preserves stock Filter on ch1 (same=1 spare_ok=1 hook=0.067 stock=0.067)`).
+  - `test_layout_notes.py` (`4 OK`), `tools/az01-packer` unittest discovery (`781` tests, `skipped=3`), `test_rename234_names.py` (`2 OK`), `test_controller_qml_compile.sh` (`14/14` boards, `133/135` files matching stock), `test_beatjump_pads_sandbox.sh` (`9/9` boards incl. `JP20`/`JP21` `LOOP button lit s127`), ARM `tests/test_rootfs_overlay.sh` (`48 tests`, `ok 37` byte-identical hook rebuild).
+- **Artifact / Splash / `debugfs` verification (`0bf0e185`)**: `check-release-manifest` (`29` entries complete), `sign-release.sh --verify --tag v5.3.0.5-r2` PASS, `sha256sum -c SHA256SUMS.txt` (`29/29` OK), same-group image byte-identity OK, `SC5000`/`SC6000`/`PRIME4` unpack `verified: true` (`version.txt=5.3.0.5`, `release-tag=v5.3.0.5-r2`, `libengine-ui-hook.so=48ba96be...`, `libedisksd-hook.so=1b66e30f...`, static ARM `/usr/bin/apfs-fuse`), `4,096,000`-byte splashes match rendered `5.3.0.5` `1280x800` PNGs, and Gen-2 `SCLIVE4` bundle `release-tag=v5.3.0.5-r2`, `hook=48ba96be...`, and 4 language `SplashScreen.png`s match `5.3.0.5` PNGs.
+
+| Gate (`GATE_RELEASE_TAG=v5.3.0.5-r2`) | Result | Static Audit |
+|---|---|---|
+| `SC5000` | `200 PASS, 6 INFO, 0 FAIL` | `66 files, 0 FAIL, 8 WARN` |
+| `SC6000` | `200 PASS, 6 INFO, 0 FAIL` | `66 files, 0 FAIL, 8 WARN` |
+| `PRIME4` | `200 PASS, 6 INFO, 0 FAIL` | `66 files, 0 FAIL, 8 WARN` |
+
+### SHA-256 Manifest (`v5.3.0.5-r2`, `BUILD_SHA=0bf0e185`)
+
+| File | SHA-256 |
+|---|---|
+| `MIXSTREAMPRO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-NH08-Update.img` | `8b045b3ba6a3d3122c5fdf9ee60b1c5e0ee9b1dd14f94e2fb3430219b310b222` |
+| `MIXSTREAMPROGO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Go-NH10-Update.img` | `43eb521c539ec8952e9d110a2083a29b37c74845a7cf6c4b74121c1fb5fd73db` |
+| `MIXSTREAMPROPLUS-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Plus-NH08S-Update.img` | `9b4e5796fb4240942172865b1c8c9b2bfcc12d4194c9f013000df45f0613c23b` |
+| `PRIME2-5.3.0.5-EngineX-OS-Denon-PRIME-2-JC16-Update.img` | `8b045b3ba6a3d3122c5fdf9ee60b1c5e0ee9b1dd14f94e2fb3430219b310b222` |
+| `PRIME4-5.3.0.5-EngineX-OS-Denon-PRIME-4-JC11-Update.img` | `8b045b3ba6a3d3122c5fdf9ee60b1c5e0ee9b1dd14f94e2fb3430219b310b222` |
+| `PRIME4G2-5.3.0.5-EngineX-OS-Denon-PRIME-4-G2-JP24-Update.img` | `de75c68e66625aa0a9130d14a6448cbbb7fedecf5fadbd2f28a378bc19fcc8cd` |
+| `PRIME4PLUS-5.3.0.5-EngineX-OS-Denon-PRIME-4-Plus-JC11S-Update.img` | `6cbe7aab2c61dadd9ac6a81462fd8874982da973873b358777f74601a3baab30` |
+| `PRIMEGO-5.3.0.5-EngineX-OS-Denon-PRIME-GO-JP11-Update.img` | `8a2ef542715dc4d93cae0889c9202152e1a1660bef601e9db63d164ea4483649` |
+| `PRIMEGOPLUS-5.3.0.5-EngineX-OS-Denon-PRIME-GO-Plus-JP11S-Update.img` | `a72b215ab0c6774cc056354b5577256a5d71c4192e1e060f790468dbc13758c0` |
+| `SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img` | `8a2ef542715dc4d93cae0889c9202152e1a1660bef601e9db63d164ea4483649` |
+| `SC5000M-5.3.0.5-EngineX-OS-Denon-SC5000M-Prime-JP08-Update.img` | `8a2ef542715dc4d93cae0889c9202152e1a1660bef601e9db63d164ea4483649` |
+| `SC6000-5.3.0.5-EngineX-OS-Denon-SC6000-Prime-JP13-Update.img` | `35f860dcbb82f350a06908c30ea239b129c5a01fe61bff2d7554647be7e86b3d` |
+| `SC6000M-5.3.0.5-EngineX-OS-Denon-SC6000M-Prime-JP14-Update.img` | `35f860dcbb82f350a06908c30ea239b129c5a01fe61bff2d7554647be7e86b3d` |
+| `SCLIVE2-5.3.0.5-EngineX-OS-Denon-SC-LIVE-2-JP20-Update.img` | `d2943bbd2536afc96973922ae4a968f4062e4b0c712b85fbf84c0c379348a272` |
+| `SCLIVE4-5.3.0.5-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` | `ddf4a7c8475cdef18b46e059c7ddc29e87d485ae3105928e9d67504c72d748b3` |
+| `SYSTEMONE-5.3.0.5-EngineX-OS-Rane-SYSTEM-ONE-RMZ2-Update.img` | `de9aa030c1e639869d1b8d04821301a1291c46837d03be74ae6645849b006008` |
+| `MIXSTREAMPROGO-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `3335f649ffdb30c21555367f8389386c00f07ffef150a2d9678c99e49e7f805e` |
+| `MIXSTREAMPROPLUS-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `7787198705319bae6ae8c0acb2a443082a6cdc92aedfe60f07742827353cfc85` |
+| `PRIME4G2-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `000249b88f80a24fd728a6e7752324d515f46319e2a21ed5ecbabdb4e62d8468` |
+| `PRIME4PLUS-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `69a3f592e19d0540fe4e716dd05eb26e148448b9c9a9d62f41d5f62e2c65bebb` |
+| `PRIMEGOPLUS-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `390976e45e049fe30f644c1316715fc30b8bca1b071cd668e5892b0367edadbd` |
+| `SCLIVE2-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `2d21e62005e94bc5a4c9ba4645eb9109b344e720d6d8a18f0ea982dad9f7800f` |
+| `SCLIVE4-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `2ef30c6b3175a68da1f11ed285e9bf83685279ab5a81f783c57a62413184e9a2` |
+| `SYSTEMONE-5.3.0.5-EngineX-OS-Data-Bundle.tar.gz` | `d7f5d5857082766f2b31618d4735a286bed48ecdf7e096891534776f84839579` |
+| `EngineX-Installer-5.3.0.5-linux-amd64.tar.gz` | `d55136d2d34208075f8f5cea5eac40abcbe358b7a5ab8810be91ca1cf1423944` |
+| `EngineX-Installer-5.3.0.5-macos-amd64.zip` | `705016b48e9497f2c180cf8706b67c88edb963cdcdfb492ecd2bf08d35ed49de` |
+| `EngineX-Installer-5.3.0.5-macos-arm64.zip` | `8ac4ca4914608b7aa962ef27068a555cfe887ea3a7d78430a833d643fb862eb6` |
+| `EngineX-Installer-5.3.0.5-windows-amd64.zip` | `56fff12ea5a6c7e876845ec7a547198b98fce2bd0d227e84026c757c105106d5` |
+| `RELEASE-TAG.txt` | `a6b5ea3e59b65991a2acaa568127d6254d20ab1bee8dabad80e84b9726f5450f` |
+| `SHA256SUMS.txt` | `a2d1256502ef3bdcc5985b961b87fc6a160043e1a07c35d03fbe0301b864f509` |
+| `SHA256SUMS.txt.sig` | `b3bdc6bbdc92fd6bec3202427a5c9613e71042da0badeba0c00a4a4c08e9f3ba` |

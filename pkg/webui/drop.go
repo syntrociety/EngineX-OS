@@ -24,10 +24,12 @@ import (
 )
 
 const (
-	dropDir     = "Wi-Fi Drop"
-	dropReserve = 256 << 20
-	maxDropFile = 4<<30 - 1 // FAT32's limit
-	dropCheck   = 64 << 20  // free space is checked again after this many bytes
+	dropDir           = "Wi-Fi Drop"
+	dropReserve       = 256 << 20
+	maxDropFile       = 4<<30 - 1 // FAT32's limit
+	dropCheck         = 64 << 20  // free space is checked again after this many bytes
+	defaultDataRoot   = "/data"
+	internalDriveName = "az01-internal"
 )
 
 var dropTypes = map[string]bool{".mp3": true, ".flac": true, ".wav": true, ".aiff": true, ".aif": true, ".m4a": true, ".aac": true, ".ogg": true, ".opus": true}
@@ -82,12 +84,33 @@ func freeSpace(path string) (free, total int64, readOnly bool, err error) {
 
 const unix_ST_RDONLY = 0x1 // ST_RDONLY from statvfs(3)
 
-// dropDrives lists the writable volumes under the media root.
+func (s *Server) internalDataRoot() string {
+	if s.cfg.DataRoot != "" {
+		return s.cfg.DataRoot
+	}
+	if s.cfg.MediaRoot != "" {
+		return ""
+	}
+	return defaultDataRoot
+}
+
+// dropDrives lists the writable volumes under the media root, plus the deck's
+// internal /data partition when firmware does not bind-mount it under /media
+// (AZ04 boards such as PRIME 4 G2 and SYSTEM ONE).
 func (s *Server) dropDrives() []dropDrive {
 	root := s.mediaRoot()
 	entries, _ := os.ReadDir(root)
 	devs := mountDevices()
+	dataDir := s.internalDataRoot()
+	var dataInfo os.FileInfo
+	if dataDir != "" {
+		if st, err := os.Lstat(dataDir); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+			dataInfo = st
+		}
+	}
 	out := []dropDrive{}
+	seenInternal := false
+	seenNames := map[string]bool{}
 	for _, e := range entries {
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
@@ -99,7 +122,26 @@ func (s *Server) dropDrives() []dropDrive {
 		}
 		dev := devs[p]
 		sys, _ := filepath.EvalSymlinks(filepath.Join("/sys/class/block", filepath.Base(dev)))
-		out = append(out, dropDrive{Name: e.Name(), Kind: driveKind(dev, sys), Free: free, Total: total, Path: p})
+		kind := driveKind(dev, sys)
+		if dataInfo != nil {
+			if fi, err := os.Lstat(p); err == nil && os.SameFile(fi, dataInfo) {
+				seenInternal = true
+				kind = "internal"
+			}
+		}
+		seenNames[e.Name()] = true
+		out = append(out, dropDrive{Name: e.Name(), Kind: kind, Free: free, Total: total, Path: p})
+	}
+	if !seenInternal && dataInfo != nil {
+		if free, total, ro, err := freeSpace(dataDir); err == nil && !ro && total > 0 {
+			name := internalDriveName
+			if seenNames[name] {
+				name = "internal"
+			}
+			if !seenNames[name] {
+				out = append(out, dropDrive{Name: name, Kind: "internal", Free: free, Total: total, Path: dataDir})
+			}
+		}
 	}
 	return out
 }
@@ -234,10 +276,13 @@ func (s *Server) drop(w http.ResponseWriter, r *http.Request) {
 	var d *dropDrive
 	for _, v := range s.dropDrives() {
 		if v.Name == q.Get("drive") {
+			v := v
 			d = &v
+			break
 		}
 	}
 	if d == nil {
+		w.Header().Set("Connection", "close")
 		fail(w, 400, errors.New("unknown or read-only drive"))
 		return
 	}
@@ -246,20 +291,24 @@ func (s *Server) drop(w http.ResponseWriter, r *http.Request) {
 		playlist = dropDir
 	}
 	if !plainName(playlist) {
+		w.Header().Set("Connection", "close")
 		fail(w, 400, errors.New("invalid playlist name"))
 		return
 	}
 	if r.ContentLength > 0 && d.Free-r.ContentLength < dropReserve {
+		w.Header().Set("Connection", "close")
 		fail(w, 507, errDropFull)
 		return
 	}
 	mr, err := r.MultipartReader()
 	if err != nil {
+		w.Header().Set("Connection", "close")
 		fail(w, 400, errors.New("multipart upload required"))
 		return
 	}
 	dir, err := dropFolder(d.Path, playlist)
 	if err != nil {
+		w.Header().Set("Connection", "close")
 		fail(w, 500, err)
 		return
 	}
@@ -301,6 +350,9 @@ func (s *Server) drop(w http.ResponseWriter, r *http.Request) {
 				res.Imported++
 			}
 		}
+	}
+	if status != 200 {
+		w.Header().Set("Connection", "close")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

@@ -2,12 +2,13 @@ package rekordbox
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
-	"crypto/pbkdf2"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
 	"errors"
@@ -78,64 +79,94 @@ func isAllZero(b []byte) bool {
 // with reserve byte 80 and zeroed reserve trailers so B-tree payload sizes
 // stay identical to SQLCipher's in-memory pager representation.
 func DecryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer, passphrase []byte) error {
+	return decryptSQLCipher4(ctx, r, size, w, passphrase, nil)
+}
+
+func cleanupKey(kc *KeyCache, keys **cipherKeys) func() {
+	return func() { kc.done(*keys) }
+}
+
+type sqlcipherPlainPrepared struct {
+	srcPath        string
+	salt           []byte
+	origSize       int64
+	origModNS      int64
+	origAutoVacuum bool
+	origCipher     []byte
+	pageHashes     [][32]byte
+	pageWasZero    []bool
+}
+
+func decryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer, passphrase []byte, kc *KeyCache) error {
+	_, err := decryptSQLCipher4Internal(ctx, r, size, w, passphrase, kc, false)
+	return err
+}
+
+func decryptSQLCipher4Internal(ctx context.Context, r io.Reader, size int64, w io.Writer, passphrase []byte, kc *KeyCache, capture bool) (*sqlcipherPlainPrepared, error) {
 	if size < sqlcipherPageSize || size%sqlcipherPageSize != 0 {
-		return fmt.Errorf("sqlcipher: invalid database size %d (must be a positive multiple of %d)", size, sqlcipherPageSize)
+		return nil, fmt.Errorf("sqlcipher: invalid database size %d (must be a positive multiple of %d)", size, sqlcipherPageSize)
 	}
 	if size > MaxSQLCipherBytes {
-		return fmt.Errorf("sqlcipher: database size %d exceeds %d-byte limit", size, MaxSQLCipherBytes)
+		return nil, fmt.Errorf("sqlcipher: database size %d exceeds %d-byte limit", size, MaxSQLCipherBytes)
 	}
 	if len(passphrase) == 0 {
-		return errors.New("sqlcipher: empty passphrase")
+		return nil, errors.New("sqlcipher: empty passphrase")
 	}
 
 	var inPage, outPage [sqlcipherPageSize]byte
 	if _, err := io.ReadFull(r, inPage[:]); err != nil {
-		return fmt.Errorf("sqlcipher: read page 1: %w", err)
+		return nil, fmt.Errorf("sqlcipher: read page 1: %w", err)
 	}
 
-	salt := inPage[:sqlcipherSaltSize]
-	encKey, err := pbkdf2.Key(sha512.New, string(passphrase), salt, sqlcipherKDFIter, 32)
+	salt := append([]byte(nil), inPage[:sqlcipherSaltSize]...)
+	keys, fromCache, lease, err := kc.getWithLease(ctx, salt, passphrase)
 	if err != nil {
-		return fmt.Errorf("sqlcipher: derive encryption key: %w", err)
+		return nil, err
 	}
-	defer clear(encKey)
+	defer func() {
+		cleanupKey(kc, &keys)()
+		lease.release()
+	}()
 
-	var macSalt [sqlcipherSaltSize]byte
-	for i := 0; i < sqlcipherSaltSize; i++ {
-		macSalt[i] = salt[i] ^ sqlcipherHMACSaltMask
-	}
-	macKey, err := pbkdf2.Key(sha512.New, string(encKey), macSalt[:], sqlcipherFastKDFIter, 32)
+	block, err := aes.NewCipher(keys.enc)
 	if err != nil {
-		return fmt.Errorf("sqlcipher: derive HMAC key: %w", err)
-	}
-	defer clear(macKey)
-
-	block, err := aes.NewCipher(encKey)
-	if err != nil {
-		return fmt.Errorf("sqlcipher: init AES-256: %w", err)
+		return nil, fmt.Errorf("sqlcipher: init AES-256: %w", err)
 	}
 
-	mac := hmac.New(sha512.New, macKey)
+	mac := hmac.New(sha512.New, keys.mac)
 	var sumBuf [sqlcipherHMACSize]byte
 	var pgLE [4]byte
 	autoVacuum := false
+	retriedCachedKey := false
 
 	totalPages := uint32(size / sqlcipherPageSize)
 	const usableEnd = sqlcipherPageSize - sqlcipherReserveSize // 4016
 	const ivEnd = usableEnd + sqlcipherIVSize                  // 4032
 
+	var prep *sqlcipherPlainPrepared
+	if capture {
+		prep = &sqlcipherPlainPrepared{
+			salt:        salt,
+			pageHashes:  make([][32]byte, totalPages),
+			pageWasZero: make([]bool, totalPages),
+		}
+	}
+
 	for pgno := uint32(1); pgno <= totalPages; pgno++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if pgno > 1 {
 			if _, err := io.ReadFull(r, inPage[:]); err != nil {
-				return fmt.Errorf("sqlcipher: read page %d: %w", pgno, err)
+				return nil, fmt.Errorf("sqlcipher: read page %d: %w", pgno, err)
 			}
 			if autoVacuum && isAllZero(inPage[:]) {
 				clear(outPage[:])
 				if _, err := w.Write(outPage[:]); err != nil {
-					return fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
+					return nil, fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
+				}
+				if prep != nil {
+					prep.pageWasZero[pgno-1] = true
 				}
 				continue
 			}
@@ -152,9 +183,24 @@ func DecryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer
 		_, _ = mac.Write(pgLE[:])
 		gotMAC := mac.Sum(sumBuf[:0])
 		if !hmac.Equal(gotMAC, inPage[ivEnd:sqlcipherPageSize]) {
-			return fmt.Errorf("sqlcipher: page %d HMAC verification failed", pgno)
+			if pgno == 1 && kc != nil && fromCache && !retriedCachedKey {
+				retriedCachedKey = true
+				kc.done(keys)
+				kc.invalidate(salt, passphrase)
+				keys, fromCache, lease, err = kc.getWithLease(ctx, salt, passphrase)
+				if err != nil {
+					return nil, err
+				}
+				block, err = aes.NewCipher(keys.enc)
+				if err != nil {
+					return nil, fmt.Errorf("sqlcipher: init AES-256: %w", err)
+				}
+				mac = hmac.New(sha512.New, keys.mac)
+				pgno = 0
+				continue
+			}
+			return nil, fmt.Errorf("sqlcipher: page %d HMAC verification failed", pgno)
 		}
-
 		clear(outPage[:])
 		cipher.NewCBCDecrypter(block, inPage[usableEnd:ivEnd]).CryptBlocks(outPage[off:usableEnd], inPage[off:usableEnd])
 
@@ -162,17 +208,28 @@ func DecryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer
 			copy(outPage[:sqlcipherSaltSize], sqliteHeaderMagic)
 			rawPageSz := binary.BigEndian.Uint16(outPage[16:18])
 			if rawPageSz != sqlcipherPageSize {
-				return fmt.Errorf("sqlcipher: unsupported SQLite page size %d", rawPageSz)
+				return nil, fmt.Errorf("sqlcipher: unsupported SQLite page size %d", rawPageSz)
 			}
 			outPage[20] = sqlcipherReserveSize
 			autoVacuum = binary.BigEndian.Uint32(outPage[52:56]) != 0
+			if prep != nil {
+				prep.origAutoVacuum = autoVacuum
+			}
+		} else if prep != nil {
+			prep.pageHashes[pgno-1] = sha256.Sum256(outPage[:usableEnd])
+			prep.pageWasZero[pgno-1] = false
 		}
 
 		if _, err := w.Write(outPage[:]); err != nil {
-			return fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
+			return nil, fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
+		}
+		if pgno == 1 && kc != nil && !fromCache {
+			kc.writeShared(salt, passphrase, keys)
+			lease.release()
+			lease = nil
 		}
 	}
-	return nil
+	return prep, nil
 }
 
 // The plaintext copy goes to the EngineX state directory on /data (eMMC), not
@@ -243,37 +300,54 @@ func prepareOneLibraryTempDir(dir string) error {
 }
 
 func decryptSQLCipher4ToTemp(ctx context.Context, srcPath string, passphrase []byte) (string, error) {
+	return decryptSQLCipher4ToTempKeys(ctx, srcPath, passphrase, nil)
+}
+
+func decryptSQLCipher4ToTempKeys(ctx context.Context, srcPath string, passphrase []byte, kc *KeyCache) (string, error) {
+	return decryptSQLCipher4ToTempKeysPaced(ctx, srcPath, passphrase, kc, nil)
+}
+
+func decryptSQLCipher4ToTempKeysPaced(ctx context.Context, srcPath string, passphrase []byte, kc *KeyCache, wrap func(io.Reader) io.Reader) (string, error) {
+	tmpName, _, err := decryptSQLCipher4ToTempInternal(ctx, srcPath, passphrase, kc, wrap, false)
+	return tmpName, err
+}
+
+func decryptSQLCipher4ToTempPrepared(ctx context.Context, srcPath string, passphrase []byte, kc *KeyCache) (string, *sqlcipherPlainPrepared, error) {
+	return decryptSQLCipher4ToTempInternal(ctx, srcPath, passphrase, kc, nil, true)
+}
+
+func decryptSQLCipher4ToTempInternal(ctx context.Context, srcPath string, passphrase []byte, kc *KeyCache, wrap func(io.Reader) io.Reader, capture bool) (string, *sqlcipherPlainPrepared, error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer src.Close()
 
 	st, err := src.Stat()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("sqlcipher: non-regular database file %s", srcPath)
+		return "", nil, fmt.Errorf("sqlcipher: non-regular database file %s", srcPath)
 	}
 
 	if st.Size() > MaxSQLCipherBytes {
-		return "", fmt.Errorf("sqlcipher: database size %d exceeds %d-byte limit", st.Size(), MaxSQLCipherBytes)
+		return "", nil, fmt.Errorf("sqlcipher: database size %d exceeds %d-byte limit", st.Size(), MaxSQLCipherBytes)
 	}
 	dir := oneLibraryTempDir()
 	if err := prepareOneLibraryTempDir(dir); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	free, err := freeBytes(dir)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if need := uint64(2*st.Size() + oneLibraryTempSlack); free < need {
-		return "", fmt.Errorf("sqlcipher: %d bytes free in %s, %d needed to decrypt the export", free, dir, need)
+		return "", nil, fmt.Errorf("sqlcipher: %d bytes free in %s, %d needed to decrypt the export", free, dir, need)
 	}
 	tmp, err := os.CreateTemp(dir, fmt.Sprintf("%s%d-*.db", oneLibraryTempPrefix, os.Getpid()))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	tmpName := tmp.Name()
 	ok := false
@@ -284,21 +358,45 @@ func decryptSQLCipher4ToTemp(ctx context.Context, srcPath string, passphrase []b
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
-		return "", err
+		return "", nil, err
 	}
 
+	const maxInMemCipherCopy = 8 << 20
+	var r io.Reader
+	var origCipher []byte
+	if capture && wrap == nil && st.Size() <= maxInMemCipherCopy {
+		origCipher = make([]byte, st.Size())
+		if _, err := io.ReadFull(src, origCipher); err != nil {
+			return "", nil, err
+		}
+		r = bytes.NewReader(origCipher)
+	} else {
+		r = io.LimitReader(src, st.Size())
+		if wrap != nil {
+			r = wrap(r)
+		} else {
+			r = bufio.NewReaderSize(r, 256*1024)
+		}
+	}
 	bw := bufio.NewWriterSize(tmp, 64*1024)
-	if err := DecryptSQLCipher4(ctx, io.LimitReader(src, st.Size()), st.Size(), bw, passphrase); err != nil {
-		return "", err
+	prep, err := decryptSQLCipher4Internal(ctx, r, st.Size(), bw, passphrase, kc, capture)
+	if err != nil {
+		return "", nil, err
+	}
+	if prep != nil {
+		prep.srcPath = srcPath
+		prep.origSize = st.Size()
+		prep.origModNS = st.ModTime().UnixNano()
+		prep.origCipher = origCipher
 	}
 	if err := bw.Flush(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	ok = true
-	return tmpName, nil
+	return tmpName, prep, nil
 }
 
 // ReadSQLCipherSalt reads the 16-byte page-1 salt from an existing SQLCipher database.
@@ -319,6 +417,14 @@ func ReadSQLCipherSalt(path string) ([]byte, error) {
 // and 80-byte reserve space) using SQLCipher 4 defaults (PBKDF2-HMAC-SHA512,
 // 256000 iterations, AES-256-CBC, per-page random IV + HMAC-SHA512 trailer).
 func EncryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer, salt []byte, passphrase []byte) error {
+	return encryptSQLCipher4(ctx, r, size, w, salt, passphrase, nil)
+}
+
+func encryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer, salt []byte, passphrase []byte, kc *KeyCache) error {
+	return encryptSQLCipher4Incremental(ctx, r, size, w, salt, passphrase, kc, nil)
+}
+
+func encryptSQLCipher4Incremental(ctx context.Context, r io.Reader, size int64, w io.Writer, salt []byte, passphrase []byte, kc *KeyCache, prep *sqlcipherPlainPrepared) error {
 	if size < sqlcipherPageSize || size%sqlcipherPageSize != 0 {
 		return fmt.Errorf("sqlcipher: invalid database size %d (must be a positive multiple of %d)", size, sqlcipherPageSize)
 	}
@@ -332,28 +438,40 @@ func EncryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer
 		return errors.New("sqlcipher: empty passphrase")
 	}
 
-	encKey, err := pbkdf2.Key(sha512.New, string(passphrase), salt, sqlcipherKDFIter, 32)
-	if err != nil {
-		return fmt.Errorf("sqlcipher: derive encryption key: %w", err)
+	var origFile *os.File
+	if prep != nil {
+		if !bytes.Equal(prep.salt, salt) {
+			prep = nil
+		} else if prep.origCipher == nil && prep.srcPath != "" {
+			if f, err := os.Open(prep.srcPath); err == nil {
+				if st, serr := f.Stat(); serr == nil && st.Size() == prep.origSize && st.ModTime().UnixNano() == prep.origModNS {
+					origFile = f
+					defer origFile.Close()
+				} else {
+					_ = f.Close()
+					prep = nil
+				}
+			} else {
+				prep = nil
+			}
+		}
 	}
-	defer clear(encKey)
 
-	var macSalt [sqlcipherSaltSize]byte
-	for i := 0; i < sqlcipherSaltSize; i++ {
-		macSalt[i] = salt[i] ^ sqlcipherHMACSaltMask
-	}
-	macKey, err := pbkdf2.Key(sha512.New, string(encKey), macSalt[:], sqlcipherFastKDFIter, 32)
+	keys, fromCache, lease, err := kc.getWithLease(ctx, salt, passphrase)
 	if err != nil {
-		return fmt.Errorf("sqlcipher: derive HMAC key: %w", err)
+		return err
 	}
-	defer clear(macKey)
+	defer func() {
+		cleanupKey(kc, &keys)()
+		lease.release()
+	}()
 
-	block, err := aes.NewCipher(encKey)
+	block, err := aes.NewCipher(keys.enc)
 	if err != nil {
 		return fmt.Errorf("sqlcipher: init AES-256: %w", err)
 	}
 
-	mac := hmac.New(sha512.New, macKey)
+	mac := hmac.New(sha512.New, keys.mac)
 	var inPage, outPage [sqlcipherPageSize]byte
 	var sumBuf [sqlcipherHMACSize]byte
 	var pgLE [4]byte
@@ -391,6 +509,27 @@ func EncryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer
 				return fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
 			}
 			continue
+		} else if prep != nil && autoVacuum == prep.origAutoVacuum && int(pgno) <= len(prep.pageHashes) &&
+			!prep.pageWasZero[pgno-1] && isAllZero(inPage[usableEnd:]) &&
+			sha256.Sum256(inPage[:usableEnd]) == prep.pageHashes[pgno-1] {
+			idx := int64(pgno - 1)
+			var copied bool
+			if prep.origCipher != nil && (idx+1)*sqlcipherPageSize <= int64(len(prep.origCipher)) {
+				if _, err := w.Write(prep.origCipher[idx*sqlcipherPageSize : (idx+1)*sqlcipherPageSize]); err != nil {
+					return fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
+				}
+				copied = true
+			} else if origFile != nil {
+				if _, rerr := origFile.ReadAt(outPage[:], idx*sqlcipherPageSize); rerr == nil {
+					if _, err := w.Write(outPage[:]); err != nil {
+						return fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
+					}
+					copied = true
+				}
+			}
+			if copied {
+				continue
+			}
 		}
 
 		if _, err := rand.Read(outPage[usableEnd:ivEnd]); err != nil {
@@ -406,6 +545,11 @@ func EncryptSQLCipher4(ctx context.Context, r io.Reader, size int64, w io.Writer
 
 		if _, err := w.Write(outPage[:]); err != nil {
 			return fmt.Errorf("sqlcipher: write page %d: %w", pgno, err)
+		}
+		if pgno == 1 && kc != nil && !fromCache {
+			kc.writeShared(salt, passphrase, keys)
+			lease.release()
+			lease = nil
 		}
 	}
 	return nil

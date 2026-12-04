@@ -1,6 +1,6 @@
 # EngineX OS 全功能盘点与 UI 开关入口规范（Issue #102 · 第 1 部分）
 
-- 初版盘点基线：`main` @ `b5a4ba8`（版本 5.3.0.2）；第 1–4 节已同步更新至 **5.3.0.4 r3** 实际 QML 菜单布局与代码实现（第 5–6 节保留 5.3.0.2 当时的 UI 审查历史记录备查）。扫描范围：`cmd/`、`internal/`、`pkg/`、`tools/ui-mod/`、`tools/az01-packer/`、`tools/stems/`、`tools/edisksd-hook/`、`rootfs-overlay/`、各 README。
+- 初版盘点基线：`main` @ `b5a4ba8`（版本 5.3.0.2）；第 1–4 节已同步更新至 **5.4.0.1**（基于官方 Engine OS `5.4.0`：`5.4.0`、`5.4.0-sclive4`、`5.4.0-az04`）的实际 QML 菜单布局与代码实现（第 5–6 节保留 5.3.0.2 当时的 UI 审查历史记录备查）。扫描范围：`cmd/`、`internal/`、`pkg/`、`tools/ui-mod/`、`tools/az01-packer/`、`tools/stems/`、`tools/edisksd-hook/`、`rootfs-overlay/`、各 README。
 - 本文只读扫描，没有改任何代码。所有"改动补丁建议"都在第 6 节，由对应文件的负责人落地。
 - 证据写法：`文件:行/符号`。"待实机核实"表示只在代码里看到，没有实机证据。
 
@@ -36,27 +36,27 @@
 
 - 文件名：`<前缀>-<版本>-EngineX-OS-<品牌型号>-Update.img`（`build-release.sh`）。
 - "独立播放机"（`playerBoards`：SC5000/5000M/6000/6000M）没有通道推子：因此仅带混音推子的一体机提供 `推子回音`（`Fader Echo`），独立播放机隐藏该开关且 96 kHz 主输出完全直通。
-- 官方底包 5.3.0（打包用）；原厂 4.3.x、5.0.x 都能直接刷。
+- 官方底包 5.4.0（打包用；`5.4.0.1` 已彻底清理不再维护的 5.0.4 与 5.3.0 兼容代码）；原厂旧版固件均可直接用 U 盘刷入。
 
 ### 1.2 二代机（8 款，一键解锁后统一 `*-Update.img`，#119 / #215）
 
-二代机没有硬件 eFuse 熔断锁死，原厂升级程序（`az01-update` / `az0x-splash`）在写入前用软件校验 `AZ0x` 固件签名（`denon-1` / `rane-1` 公钥）；原厂未解锁状态下直接刷入改过的 `.img` 或一代机的 `.img` 会在 `Verifying` 阶段直接被软件拒签退回，不会写入闪存、不会变砖。EngineX 现为全系 8 款二代机统一提供 `<前缀>-<版本>-EngineX-OS-<品牌型号>-Update.img`（128 字节 `ENGINEX_DATA_BUNDLE_IMG_V1` SHA-256 头部 + `<DATA>` 升级包；`5.3.0.4`/`5.3.0.5` Release 中同时附带 `*-Data-Bundle.tar.gz` 供旧版 `5.3.0.2`/`5.3.0.3` 二代机屏幕一键 OTA 过渡），只写 `<DATA>`、不动只读系统分区。**首次安装请运行一次 `EngineX-Installer`（自动执行 `[1/2]` 一键解锁 `.img` 升级链 + `[2/2]` 刷入 `*-Update.img`），解锁后所有后续版本均可免电脑直接用 U 盘或屏幕在线 OTA 刷入对应 `*-Update.img`。**
+二代机没有硬件 eFuse 熔断锁死，原厂升级程序（`az01-update` / `az0x-splash`）在写入前用软件校验 `AZ0x` 固件签名（`denon-1` / `rane-1` 公钥）；原厂未解锁状态下直接刷入改过的 `.img` 或一代机的 `.img` 会在 `Verifying` 阶段直接被软件拒签退回，不会写入闪存、不会变砖。EngineX 现为全系 8 款二代机统一提供 `<前缀>-<版本>-EngineX-OS-<品牌型号>-Update.img`（128 字节 `ENGINEX_DATA_BUNDLE_IMG_V1` SHA-256 头部 + `<DATA>` 升级包；`5.4.0.1` 已彻底退役 legacy `*-Data-Bundle.tar.gz`，Release 精简为 20 个统一工件：`16` 个 `*-Update.img` + `4` 个 `EngineX-Installer`，#215），只写 `<DATA>`、不动只读系统分区。**首次安装请先升级到官方 Engine OS `5.4.0+`，再运行一次 `EngineX-Installer`（自动执行 `[1/2]` 一键解锁 `.img` 升级链 + `[2/2]` 刷入 `*-Update.img`），解锁后所有后续版本均可免电脑直接用 U 盘或屏幕在线 OTA 刷入对应 `*-Update.img`。**
 
 | 机型 | 前缀 | 板号 / compatible | Engine 架构 | 安装与升级方式 |
 |---|---|---|---|---|
-| Denon DJ SC LIVE 4 | `SCLIVE4` | JP21 / `inmusic,jp21` | armhf（基准 Engine） | 首次 `EngineX-Installer` 一键解锁刷入；后续 U 盘直刷或屏幕 OTA `*-Update.img` |
+| Denon DJ SC LIVE 4 | `SCLIVE4` | JP21 / `inmusic,jp21` | armhf（`5.4.0-sclive4` 基准 Engine） | 首次 `EngineX-Installer` 一键解锁刷入；后续 U 盘直刷或屏幕 OTA `*-Update.img` |
 | Denon DJ SC LIVE 2 | `SCLIVE2` | JP20 | armhf | 同上 |
 | Denon DJ PRIME 4+ | `PRIME4PLUS` | JC11S | armhf | 同上 |
 | Denon DJ PRIME GO+ | `PRIMEGOPLUS` | JP11S | armhf | 同上 |
 | Numark Mixstream Pro+ | `MIXSTREAMPROPLUS` | NH08S | armhf | 同上 |
 | Numark Mixstream Pro Go | `MIXSTREAMPROGO` | NH10 | armhf | 同上 |
-| Denon DJ PRIME 4 G2 | `PRIME4G2` | JP24 | **aarch64**（AZ04，64 位 Engine） | 同上 |
-| Rane SYSTEM ONE | `SYSTEMONE` | RMZ2 | **aarch64**（AZ04） | 同上 |
+| Denon DJ PRIME 4 G2 | `PRIME4G2` | JP24 | **aarch64**（`5.4.0-az04`，64 位 Engine） | 同上 |
+| Rane SYSTEM ONE | `SYSTEMONE` | RMZ2 | **aarch64**（`5.4.0-az04`） | 同上 |
 
-- 前置条件：先升到官方 Engine OS 5.3.0。首次经 `EngineX-Installer` 解锁装好后，后续版本既可把对应 `*-Update.img` 拷入 FAT32/exFAT U 盘插机直刷，也可在碟机屏幕 设置 → 关于 / 更新 → 更新 一键完成（下载 `*-Update.img`、校验 128 字节头 SHA-256 与包内 `SHA256SUMS`、更新 `<DATA>` 并重启服务，#119 / #215）。
+- 前置条件：先升到官方 Engine OS `5.4.0+`（`EngineX-Installer` 强制要求原厂 `5.4.0+`，二代机启动激活同时加入 5.4.0 BuildID 安全校验）。首次经 `EngineX-Installer` 解锁装好后，后续版本既可把对应 `*-Update.img` 拷入 FAT32/exFAT U 盘插机直刷，也可在碟机屏幕 设置 → 关于 / 更新 → 更新 一键完成（下载 `*-Update.img`、校验签名与 128 字节头 SHA-256 及包内 `SHA256SUMS`、更新 `<DATA>` 并重启服务，#119 / #215）。
 - 卸载：`sh <DATA>/bundle/uninstall.sh && reboot`。
-- **AZ04（PRIME 4 G2 / SYSTEM ONE）能力**（`build-data-bundle.py` 的 `AZ04_NOTE`，README 同，#149）：UI 包、流媒体网关（Deezer、SoundCloud、Beatport）和各服务之外，已带 16 处 Engine 补丁（含原厂 Apple Music 解锁）、14 处 DSP 防护、0dB 软限幅、自动增益、Fader Echo、SQLite 调优和 64 位 `OfflineAnalyzer` 的 `.perf` 直注；PRIME 4 G2 原生即为 4 通道机型并支持四轨联机视图（SYSTEM ONE 为双通道机型保持双轨）；Stems 保持官方原样。
-- 6 款 armhf 二代机共用 SC LIVE 4 的 Engine 构建（同 BuildID），功能面与一代机基本一致，但没有实机验证（README 明说）。
+- **AZ04（PRIME 4 G2 / SYSTEM ONE）能力**（`5.4.0-az04`，#149）：UI 包、流媒体网关（Deezer、SoundCloud、Beatport）和各服务之外，已带 Engine 补丁（含原厂 Apple Music 解锁）、DSP 防护、0dB 软限幅、自动增益、Fader Echo、PRIME 4 G2 每通道 `Color FX Style`、SQLite 调优和 64 位 `OfflineAnalyzer` 的 `.perf` 直注；PRIME 4 G2 原生即为 4 通道机型并支持四轨联机视图（SYSTEM ONE 为双通道机型保持双轨）；Stems 保持官方原样。
+- 6 款 armhf 二代机共用 SC LIVE 4 的 `5.4.0-sclive4` Engine 构建（同 BuildID），启动激活先核对 5.4.0 BuildID 安全校验。
 
 ### 1.3 EngineX-Installer（`cmd/enginex-installer`，#88/#89/#215）
 
@@ -72,18 +72,18 @@
 |---|---|
 | `Settings → Device`（设置 → 设备） | `Language`、`Pad LED Brightness`、`Power → Turn Off`（插在 `Player #` 之前，`DeviceTabContent.qml`） |
 | `Settings → Mixer`（设置 → 混音台） | `Fader Echo`（插在 `Calibrate Crossfader` 之前）与放开的原厂 `Master Limiter` |
-| `Settings → Services`（设置 → 服务） | `Streaming` 7 个流媒体服务开关（隐藏原厂 TIDAL / SoundCloud / Beatport LINK 行）、`Streaming Quality`、`NetEase Download`、`Live Stream`、`Pro DJ Link Library`、`Pro DJ Link Export to CDJ (Beta)` |
+| `Settings → Services`（设置 → 服务） | `Streaming` 7 个流媒体服务开关（隐藏原厂 TIDAL / SoundCloud / Beatport LINK 行）、`Streaming Quality`、`NetEase Download`、`Spotify Audio Source`、`Stems Processing`、`Live Stream`、`Pro DJ Link Library`、`Pro DJ Link Export to CDJ (Beta)` |
 | `Settings → About / Update`（设置 → 关于 / 更新） | 版本行（含 Web 控制台地址与 8 位访问码 `XXXX-XXXX`）；在线更新改查 GitHub Releases |
 | `Profile → Display`（配置 → 显示） | `Waveform Style`（`Denon` / `RGB` / `3-Band`） |
 | `Profile → Playback`（配置 → 播放） | `Master Soft Clipper`、`Auto-Gain`、`Fader Echo`、`Stems EQ Mode`、`Color FX Style`、`PX Delay Time Mode`、`PX Delay Time (ms)`，并放开 `Censor Button Behavior` 下的 `Silent Cue` |
 | `Profile → Cues/Loops`（配置 → Cue / Loop） | 放开原厂 `Link Beat Jump / Loop Size Controls`（`Smart Loops` 保持原厂自带） |
 | `Profile → Safety`（配置 → 安全） | `Sync Guard Tolerance`（`Off` / `10%` / `15%` / `20%`） |
 | `Profile → Library`（配置 → 曲库） | `Stems List`（armhf 机型放开并附局域网分轨状态提示）、`OmniSource (Drives in Streaming)`、`Tracklist Waveform` |
-| `Layout → ENGINEX VIEW PRESET`（布局 → ENGINEX 视图预设） | `View 1–5` 视图预设与 `Save View`；下方 `ENGINEX VIEW PRESET` 分组含 `Cue Countdown`、`UI Scale`、`Dual-Column Browser`、`Beat Jump Pad Bank`、`Swap Loop / Beat Jump`、`Linked View`、`4-Deck Role`、`Shadow Deck Mode` |
+| `Layout → ENGINEX VIEW PRESET`（布局 → ENGINEX 视图预设） | `View 1–5` 视图预设与 `Save View`；下方 `ENGINEX VIEW PRESET` 分组含 `Cue Countdown`、`UI Scale`、`Dual-Column Browser`、`Beat Jump Pad Bank`、`Swap Loop / Beat Jump`、`Show Linked Player` / `Linked View`、`Deck Role`、`Shadow Deck Mode` |
 | `Control Center`（控制中心）磁贴 | `Waveform Style`、`Fader Echo`（无原厂推子回音磁贴且带混音台的一体机显示，独立播放机隐藏）、`Smart Sync`（`Live Stream` 已移至 `Settings → Services`） |
 | `Source`（来源）与曲库 | 每个启用流媒体服务一行 + 右侧 `Scan to log in` / `Switch account`；曲目滑动触发 `Stems` 分轨 |
 
-### 2.2 各菜单页 EngineX 条目明细（5.3.0.4）
+### 2.2 各菜单页 EngineX 条目明细（5.4.0.1）
 
 `<DATA>/ui/settings.conf` 简称 conf。接口 `POST /v1/enginex/ui?<参数>`（别名 `/v1/enginex/ui`）仅接受本机回环调用，Web 控制台用 `POST /api/ui`，参数相同。默认值是"conf 里没有这个键"时的取值。
 
@@ -91,7 +91,7 @@
 |---|---|---|---|---|---|---|---|
 | 1 | `Settings → Device` | `Language` / 语言 / 語言 | 界面语言（`English` / `简体中文` / `繁體中文`） | `en` | `lang=en\|zh-Hans\|zh-Hant\|es` | `lang` | 切换提示确认后重启 Engine |
 | 2 | `Settings → Device` | `Pad LED Brightness` / 打击垫亮度 / 打擊墊亮度 | 调节 RGB 打击垫、模式键与转盘灯环亮度（`100%`–`20%`），单色键保持原厂亮度 | `100` | `ledBrightness=100\|80\|60\|40\|20` | `led_brightness` | #85 |
-| 3 | `Settings → Device` | `Power` → `Turn Off` / 电源 → 关机 / 電源 → 關機 | 调用原厂关机确认框与录音/曲库保护流程（#78） | — | — | — | 按钮，仅 5.3.0 |
+| 3 | `Settings → Device` | `Power` → `Turn Off` / 电源 → 关机 / 電源 → 關機 | 调用原厂关机确认框与录音/曲库保护流程（#78） | — | — | — | 按钮 |
 | 4 | `Settings → Services` | `Streaming Quality` / 流媒体音质 / 串流音質 | 下载音质 `Lossless` / `320kbps` | `flac` | `quality=flac\|320k` | `quality` | 下一次下载起生效 |
 | 5 | `Settings → Services` | `NetEase Download` / 网易云下载方式 / 網易雲下載方式 | `Official`（官方直下）/ `Deemix First`（Deemix 优先） | `official` | `neteaseMode=official\|deemix` | `netease_mode` | 节省网易云月度下载额度 |
 | 6 | `Settings → Services` | `Live Stream` / 直播推流 / 直播推流 | 主输出数字内录，固定为 WAV（PCM 16 位 · 48 kHz · 立体声，约 1536 kbps）：免配置直连 `http://<碟机IP>:8080/live.wav`，或把同一路流推送到自己的 Icecast 服务器（可选转发） | 关 | `broadcast=0\|1` | `<DATA>/state/broadcast-config.json` | 推流服务器参数在 Web 控制台填写 |
@@ -112,12 +112,14 @@
 | 21 | `Layout → ENGINEX VIEW PRESET` | `Dual-Column Browser` / 双栏浏览 / 雙欄瀏覽 | 曲库左歌单树、右曲目双栏同屏浏览 | 关 | `browserDualColumn=0\|1` | `browser_dual_column` | — |
 | 22 | `Layout → ENGINEX VIEW PRESET` | `Beat Jump Pad Bank` / 节拍跳跃打击垫 / 節拍跳躍打擊墊 | Mixstream 系列解锁独立节拍跳跃打击垫页 | 关 | `beatJumpPads=0\|1` | `beat_jump_pads` | `visible: root.scIsMixstream`（#135） |
 | 23 | `Layout → ENGINEX VIEW PRESET` | `Swap Loop / Beat Jump` / 互换循环 / 节拍跳跃 / 互換循環 / 節拍跳躍 | 带 AutoLoop 旋钮机型互换直接转动与 `Shift + 转动` 行为 | 关 | `swapLoopOrder=0\|1` | `swap_loop_order` | `visible: root.scHasAutoLoopKnob`（#135） |
-| 24 | `Layout → ENGINEX VIEW PRESET` | `Linked View` / 联机视图 / 聯機視圖 | 独立播放机切换 `Stock` / `Paired Player` / `4 Decks`，四通道一体机切换 `Stock` / `4 Decks` | `Stock` | `fourDeckWaveform=0\|1`、`pairedView=0\|1` | `four_deck_waveform`、`paired_view` | `Stock` 与另两项互切重启 Engine；`Paired Player` ↔ `4 Decks` 免重启（#49、#201） |
-| 25 | `Layout → ENGINEX VIEW PRESET` | `4-Deck Role` / 四轨角色 / 四軌角色 | 本机负责轨道：`Auto`、`1+3`、`2+4`、`1+2`、`3+4`、`1`、`2` | `auto` | `fourDeckRole=auto\|13\|24\|12\|34\|1\|2` | `four_deck_role` | 开启联机视图时显示，切换重启 Engine |
+| 24 | `Layout → ENGINEX VIEW PRESET` | `Show Linked Player` / 显示联机碟机 / 顯示聯機碟機（一体机为 `Linked View` / 联机视图 / 聯機視圖） | 独立播放机开启后，原厂 `Layout → PERFORMANCE LAYOUT → Decks` 与 `Waveforms` 各自独立切换：`2 Decks + 2 Waveforms` 为双碟机配对，`4 Decks + 2 Waveforms` 显示 4 个曲目标题与 2 条大波形，`4 Decks + 4 Waveforms` 显示全部 4 条波形，所有双路波形下两台均把第 1 轨放在上方；下方提示显示本机所用碟轨，两台同轨时双方提示警告。四通道一体机切换 `Stock` / `Line In` / `4 Decks` | `Off` / `Stock` | `fourDeckWaveform=0\|1` | `four_deck_waveform` | 独立播放机切换重启 Engine；4 轨与配对通过 `Decks` / `Waveforms` 免重启（#49、#201、#329） |
+| 25 | `Layout → ENGINEX VIEW PRESET` | `Deck Role` / 碟轨角色 / 碟軌角色 | `2 Decks` 下可选 `Auto`、`1`、`2`；`4 Decks` 下可选 `Auto`、`1+3`、`2+4`、`1+2`、`3+4`、`1`、`2` | `auto` | `fourDeckRole=auto\|13\|24\|12\|34\|1\|2` | `four_deck_role` | 开启 `Show Linked Player` 时显示，切换重启 Engine；两台选同一轨时双方提示警告（5.3.0.4 旧称 4-Deck Role） |
 | 26 | `Layout → ENGINEX VIEW PRESET` | `Shadow Deck Mode` / 影子轨模式 / 影子軌模式 | 切换 `Auto`、`All Engine Mode`、`All CDJ Mode` | `auto` | `shadowMode=auto\|engine\|cdj` | `shadow_mode` | 实时切换无需重启 Engine（#201） |
 | 27 | `Settings → Services` | `Remote Load (LAN API)` / 远程加载（局域网 API） / 遠端載入（區域網路 API） | 开启后局域网内持访问码的客户端可经 `/api/remote-load` 把 U 盘 / SD 卡上的歌加载到空闲轨道；正在播放的轨道不会被加载；只能在碟机上开关（网页控制台不提供，`POST /api/ui` 带 `remoteLoad` 返回 403）；接口见 `docs/remote-load-api.md` | 关 | `remoteLoad=0\|1` | `remote_load` | - |
+| 28 | `Settings → Services` | `Spotify Audio Source` / Spotify 音源 / Spotify 音源 | `Auto`（自动）/ `Deezer` / `NetEase`（网易云）/ `Beatport` / `Apple Music` / `SoundCloud` | `auto` | `spotifySource=auto\|deezer\|netease\|beatport\|applemusic\|soundcloud` | `spotify_source` | 与 `:8080` 网页控制台 `Spotify audio source` 双向同步，`!root.scOff("gateway")` |
+| 29 | `Settings → Services` | `Stems Processing` / Stems 分轨方式 / Stems 分軌方式 | `Auto`（自动，服务器 → 局域网电脑 → 本机分轨）/ `LAN Computer`（局域网电脑 → 本机分轨）/ `Server`（服务器 → 本机分轨）/ `On Deck`（仅本机分轨） | `auto` | `stemsTarget=auto\|lan\|server\|local` | `stems_target` | 与 `:8080` 网页控制台 `Stems processing` 双向同步；64 位 AZ04 机型通过 `visible: !root.scIsAZ04` 隐藏 |
 
-> 历史移除说明：旧版 `5.3.0.2` 曾在设备页放置的 `Jog Light Mode`（转盘灯效）与 `Auto-Analyze Drives (Unavailable)`（插盘自动分析占位开关）已在 `5.3.0.4` 从 QML 界面彻底移除。
+> 历史移除说明：旧版 `5.3.0.2` 曾在设备页放置的 `Jog Light Mode`（转盘灯效）与 `Auto-Analyze Drives (Unavailable)`（插盘自动分析占位开关）已在 `5.3.0.4` 从 QML 界面彻底移除；`#172` Hi-Fi Output 高频补偿开关与 DSP 已在 `5.4.0.1` 移除（官方 Engine OS `5.4.0` 原生切换至 32-tap Kaiser Sinc `FFmpegResampler`，直接消除旧版 48→96 kHz Catmull-Rom 高频滚降；旧 `settings.conf` 中的 `hifi_output=1` 会被静默忽略，升级零报错）。
 
 ### 2.3 设置 → 混音台
 
@@ -151,7 +153,7 @@
 |---|---|---|
 | `Waveform Style`（`DENON` / `RGB` / `3BAND`） | CDJ-3000 风格三段选择，点一下立即切换，无需重启（与 `Profile → Display → Waveform Style` 双向同步） | `waveform` |
 | `Fader Echo`（`OFF` / `ALL` / `UPFADER`） | 无原厂推子回音磁贴且无硬件 Fader FX 按键的带混音台一体机显示；带原厂 Transition FX 的一体机保留原厂 `Fader Echo` 磁贴；独立播放机隐藏。`Live Stream` 已移至 `Settings → Services` | `upfader_echo` |
-| `Smart Sync`（`BAR` / `BEAT` / `TEMPO`，仅 5.3.0） | 写的是 Engine 自己的 `/Client/Preferences/Profile/Application/SyncMode`，**不在 conf**；另有半速/倍速谐波扩程逻辑：开 Sync 后 BPM 跨度超出当前变速范围时自动拓宽 `Pitch Range`，关 Sync 后恢复 | Engine 偏好 |
+| `Smart Sync`（`BAR` / `BEAT` / `TEMPO`） | 写的是 Engine 自己的 `/Client/Preferences/Profile/Application/SyncMode`，**不在 conf**；另有半速/倍速谐波扩程逻辑：开 Sync 后 BPM 跨度超出当前变速范围时自动拓宽 `Pitch Range`，关 Sync 后恢复 | Engine 偏好 |
 
 ### 2.8 其他"无独立入口"的原厂解锁项（原厂条目被补丁改变或放开）
 
@@ -220,14 +222,14 @@
 
 | 能力 | 载体 | 说明 |
 |---|---|---|
-| 五合一静态二进制 | `enginex-suite`（兼容旧名 `enginex-suite`，多入口：`rb-bridge`、`stream-sync`、`engine-guardian`、`stems-processor`、`enginex-deemixd`） | 为塞进固定几何的 5.0.4 rootfs，`enginex-suite-exec` 首次从 `.xz` 解到 `<DATA>/bin`，按内容哈希刷新 |
-| `stream-sync` | `stream-sync.service`，`:8080`，CPU3 | Web 控制台、流媒体网关（假装 TIDAL 的本机网关，`/au/oauth2/*`、`/v1/*`）、下载 / 分析队列、OTA、设置接口、影子轨道、Wi-Fi 传歌、重定位 |
+| 五合一静态二进制 | `enginex-suite`（多入口：`rb-bridge`、`stream-sync`、`engine-guardian`、`stems-processor`、`enginex-deemixd`） | `enginex-suite-exec` 首次从 `.xz` 解到 `<DATA>/bin`，按内容哈希刷新 |
+| `stream-sync` | `stream-sync.service`，`:8080`，CPU3 | Web 控制台、流媒体网关（假装 TIDAL 的本机网关，`/au/oauth2/*`、`/v1/*`）、下载 / 分析队列、OTA、设置接口、影子轨道、Wi-Fi 传歌、重定位、Wi-Fi/网络栈吞吐优化 |
 | `enginex-deemixd` | `127.0.0.1:6595` | Deezer 直连下载队列（无损 FLAC / 320k），Deezer 曲目和网易云「Deemix 优先」通道使用；Spotify 走原生直连，不经过它 |
 | `rb-bridge` | 挂载钩子 + `rb-bridge.service --prolink` | 挂载时 2 秒内转换 Rekordbox 导出（歌单、Hot Cue、Memory Cue、Loop、拍线）；`--prolink` 只收 Pro DJ Link，不写库；`--watch` 已退役（立即退出） |
 | `engine-guardian` | 挂载钩子 `--heal-mount --data-only` | 修复异常拔盘损坏的库数据；`--watch` 已退役，服务不启用 |
-| `engine-ui-guard` | `engine.service` 的 pre / post / stop | 连续 3 次 15 s 内崩溃进安全模式；补写 TIDAL 账号条目（避免 5.3.0 的 "Connect to your Engine DJ Profile" 弹窗）；4 碟布局的手柄分配改写与角色解析；每次 Engine 启动后重跑 `enginex-perf-tune`；退出原因为 Analytics 变更或出厂重置失败时拉起 Engine |
+| `engine-ui-guard` | `engine.service` 的 pre / post / stop | 连续 3 次 15 s 内崩溃进安全模式；补写 TIDAL 账号条目（避免原厂的 "Connect to your Engine DJ Profile" 弹窗）；4 碟布局的手柄分配改写与角色解析；每次 Engine 启动后重跑 `enginex-perf-tune`；退出原因为 Analytics 变更或出厂重置失败时拉起 Engine |
 | `enginex-debloat` | `engine.service` ExecStartPre + 开机 | 有线网口 100 → 1000 Mbps、IRQ 亲和、关闭自动擦除、遥测屏蔽、修脚本 |
-| `enginex-perf-tune` | 开机 + 每次 Engine 启动后 | CPU 1.2 GHz 起 ondemand、GPU 降频、sysctl、I/O 调度、U 盘 SD 预读 1 MiB、USB/SATA 不休眠；中断与 Engine 线程按原厂摆放（#298） |
+| `enginex-perf-tune` | 开机 + 每次 Engine 启动后 | CPU 1.2 GHz 起 ondemand、GPU 降频、网络栈与 Wi-Fi 吞吐参数调优、sysctl、I/O 调度、U 盘 SD 预读 1 MiB、USB/SATA 不休眠；中断与 Engine 线程按原厂摆放（#298） |
 | 存储 | `edisksd` 钩子 + `enginex-storage@.service`、`enginex-storage-discover` | exFAT / NTFS（内核自带）、HFS+（只读，只读盘上叠可写 overlay `Engine Library`）；HFS+ 绝不可写（内核 BUG 会重启并损坏盘）；去掉"未安全弹出"弹窗 |
 | SSH / SFTP | `sshd` drop-in，后台 slice | 没有默认密码，密码登录关闭，公开固件不带公钥；公钥放 `<DATA>/authorized_keys` |
 | 资源隔离 | `resourceguard`、`enginex-background.slice` | 后台工作 SCHED_IDLE + nice 19 + 空闲 I/O，不碰音频核 |
@@ -240,7 +242,7 @@
 |---|---|
 | UI 包替换 | 把 Engine 内嵌的 Qt 资源换成 `<DATA>/ui/packs/<语言>/`；设置、翻译、波形配色、流媒体、控制中心磁贴都在这里 |
 | 解锁 | Stems 实时分轨与曲库 Stems 歌单（全机型）、蓝牙 / 蓝牙分配、远程 Stems 处理器、HFS+ 启用、波形缩远 30 秒、Silent Cue |
-| 补丁数 | 5.3.0 一代机 16 处；AZ04 也是 16 处（#149） |
+| 底座与常驻内存 | `5.4.0.1` 全系升级至官方 Engine OS `5.4.0`（`5.4.0`、`5.4.0-sclive4`、`5.4.0-az04`），移除 `5.0.4`/`5.3.0` 兼容路径、5.0.4 专用主总线 Echo Out、主总线 Pioneer FX 死代码与 `#172` Hi-Fi Output 补偿链路；armhf `libengine-ui-hook.so` 的 `mlockall` 常驻 BSS 从 `56.8 MiB` 降至 `41.5 MiB`（净省约 `15.3 MiB` 物理内存），同时保留每通道 Color FX（Sweep FX 旋钮）、PRIME 4 Beat FX 选型与原生 Transition FX |
 | DSP 防爆音 | 21 个挂点：FX 开关 / 切换 128 帧淡变、NaN / Inf 清除、AutoGate 相位清零、Flanger 电平补偿（#54）、SweepFx 限幅、变速 / 跳转 / Nudge 的非法值丢弃、采样器事件、主输出软限幅（第 21 个，#58） |
 | SQLite | `synchronous=NORMAL`、`temp_store=MEMORY`、`cache_size=-8000`；遥测库改 `:memory:` |
 | 遥测与后台线程 | 屏蔽 PostHog / Crashpad，把分析 / 云 / Sentry 线程降为 idle |
@@ -257,16 +259,16 @@
 | Pro DJ Link 读 CDJ | `prolink_share=1` 后读局域网 CDJ 的 rekordbox 库（NFS 只读）；3-Band 波形、60 fps 播放头 |
 | Pro DJ Link 共享给 CDJ | `prolink_export=1`，实验功能；没有 rekordbox U 盘时保持 ON 等待，插盘后自动启动（`retryExport` 每 10 s） |
 | Master 交接 | 与 CDJ 之间始终只有一个 Master，双向交接；本机当 Master 时发 BPM 和拍点供 CDJ BEAT SYNC |
-| 双机 4 轨与影子轨道 | 两台 SC5000/SC6000 或一台 + 一台 CDJ 同局域网；每台负责自己的两轨，另一台的曲目、播放 / CUE、位置、速度、Master、同步、Hot Cue 在本机以静音影子轨道跟随；延迟见 `enginex-shadow-decks` 记录 |
-| Stems | 三级：云中继 → 局域网电脑（`enginex-stemsd`，UDP 17891 自动发现，`tools/stems/run-home-worker.*`）→ 碟机本机分轨（空闲 SC5000 实测比播放快，播放中未实测；非神经网络）；碟机上 `stems-processor` 代替原厂子进程 |
-| 流媒体网关 | 本机伪装 TIDAL，覆盖网易云、Spotify、Deezer、SoundCloud、Beatport、Apple Music；Apple Music 由 Engine 5.3.0 自带音源播放（EngineX 只负责解锁），网关不再匹配 Deezer 或网易云；Beatport 按订阅档位取 FLAC / 256k AAC / 128k AAC；播放过的曲目缓存在 `/data`，再次加载免下载 |
+| 双机 4 轨与影子轨道 | 两台 SC5000/SC6000 或一台 + 一台 CDJ / XDJ-AZ 同局域网（`5.4.0.1` 修复连接 XDJ-AZ 共享 U 盘时的 Shadow 波形恢复显示与兼容性识别）；每台负责自己的两轨，另一台的曲目、播放 / CUE、位置、速度、Master、同步、Hot Cue 在本机以静音影子轨道跟随；延迟见 `enginex-shadow-decks` 记录 |
+| Stems | 三级：云中继 → 局域网电脑（`enginex-stemsd`，UDP 17891 自动发现，`tools/stems/run-home-worker.*`）→ 碟机本机分轨（`5.4.0.1` 升级纯开源分轨加速管线与 `aac2` 编码支持，纯开源实现，绝不捆绑、提取、分发或硬编码下载专有 inMusic / zplane `stems-processor` 二进制或模型权重）；碟机上开源 `stems-processor` 代替原厂子进程 |
+| 流媒体网关 | 本机伪装 TIDAL，覆盖网易云、Spotify、Deezer、SoundCloud、Beatport、Apple Music；Apple Music 由 Engine 5.4.0 自带音源播放（EngineX 只负责解锁），网关不再匹配 Deezer 或网易云；Beatport 按订阅档位取 FLAC / 256k AAC / 128k AAC；播放过的曲目缓存在 `/data`，再次加载免下载 |
 | 登录中继 | `enginex-relay`（可选自建）：让手机走移动数据登录，Deezer 网页内登录，Stems 公网入口 |
 | 直播推流 | WAV 直连 `/live.wav`；可选推送到 Icecast（不支持 Shoutcast） |
 | 曲库维护 | `dbhealer` 修复 PerformanceData、历史记录；`enginedb` 重定位、智能匹配（Camelot 兼容调性）、`analyzer` 纯 Go 分析 BPM / 拍线 / 调性 / RGB 波形 |
 | 在线升级 | 一代机下载 `*-Update.img`，校验 AZ01 头尾，调用原厂 `az01-update --net`；二代机下载带 128 字节 `ENGINEX_DATA_BUNDLE_IMG_V1` 头的 `*-Update.img`（未挂载预加载更新器链路或无 `planck-remote-screen` 的 AZ04 机型由 Go 校验载荷 SHA-256 与 `SHA256SUMS` 后就地替换 `<DATA>`，64 MiB 下载上限、128 MiB 解包上限、只接受普通文件） |
 | 发版门禁 | `release-gate.sh`（上一版在线升级 → 新版开机全功能验收），不属于运行时功能 |
 
-APFS 备注：不支持。固件只加载 `hfsplus` 和 `overlay`（`rootfs-overlay/etc/modules-load.d/enginex-filesystems.conf`），`kernel-modules/` 里构建的 `apfs.ko` 没有装进镜像；README、官网和用户手册都写明不支持 `APFS`，请用 `exFAT` 或 `Mac OS 扩展`。
+APFS 备注：`5.3.0.5` 及更早版本不支持。下一版起（尚未发布）一代机只读支持：一代内核没有 APFS，但内置 FUSE；`build-release.sh` 把静态 armhf `apfs-fuse`（`tools/apfs-fuse/`，固定源码版本加 `patches/`，让挂载根就是卷根目录）装进一代 rootfs 的 `/usr/bin/apfs-fuse`。edisksd 按 udev 的 `ID_FS_TYPE=apfs` 以 `apfs` 类型挂载时，`edisksd_hook.c` 在 `RUN_ROOT` 下的私有目录以 `PR_SET_NO_NEW_PRIVS` 启动 `apfs-fuse -d 1 -o ro,nosuid,nodev,subtype=apfs,allow_other`，在私有命名空间完成可见前导入转换/自愈后再 `MS_MOVE` 到挂载点，并像只读 HFS+ 一样给它可写的 `Engine Library` 视图（曲库在 `/data`，盘上不写）；弹出时先拆视图，再卸载并回收驱动进程，热拔或驱动异常退出时自动延迟卸载并清理空挂载目录。驱动失败（如加密卷）时照旧走原厂挂载（内核报 `ENODEV`）。`kernel-modules/` 里的 `apfs.ko` 仍未装进镜像；二代机暂不支持。
 
 ### 4.4 辅助工具（不进固件）
 
@@ -288,8 +290,8 @@ APFS 备注：不支持。固件只加载 `hfsplus` 和 `overlay`（`rootfs-over
 | 问题 | 屏幕 | Web / README | 建议 |
 |---|---|---|---|
 | 4 碟布局的叫法 | `4-Deck Waveform` / 四路波形显示 | `Native 4-deck layout` / 原厂 4 碟布局；README 写"原生四轨布局" | 这个开关改的是布局（Layout → 4 Decks），不只是波形。统一成 **4-Deck Layout / 4 碟布局 / 4 碟佈局** |
-| 4 碟角色的叫法 | `4-Deck Role` / 四轨角色 | `4-deck role` / 4 碟分工 | 统一 **4-Deck Role / 4 碟角色 / 4 碟角色** |
-| "轨"与 Stems 撞词 | 四轨角色、README 四轨布局 | Stems 也叫"4 轨分轨" | 4 碟相关一律用"碟 / 台"，"轨"留给 Stems |
+| 4 碟角色的叫法 | `Deck Role` / 碟轨角色 | `Deck Role` / 碟轨角色 | 统一 **Deck Role / 碟轨角色 / 碟軌角色** |
+| "轨"与 Stems 撞词 | 碟轨角色、README 四轨布局 | Stems 也叫"4 轨分轨" | 4 碟相关一律用"碟 / 台"，"轨"留给 Stems |
 | 测试版标记 | 英文 "(Beta)"，中文无 | Web 标签"实验性"；README"测试版" | 统一 **测试版 / 測試版 / Beta**，Pro DJ Link 曲库也算（README 称测试版，屏幕无标记） |
 | Pro DJ Link 共享的名称 | 英文 `Export to CDJ (Beta)`，**中文缺译** | `Pro DJ Link 共享本机 U 盘给 CDJ` | 补 `i18n.tsv`；中文统一 **Pro DJ Link 共享给 CDJ（测试版）** |
 | 自动增益的说明 | 条目名带 "(0 dB Normalize)" | 说明写"把每首歌峰值拉到 0 dB" | 说明不准确：最多 +9 dB，低于 -42 dBFS 静音不提，总是过软限幅。改说明 |
@@ -309,7 +311,7 @@ APFS 备注：不支持。固件只加载 `hfsplus` 和 `overlay`（`rootfs-over
 | C | Audio Protection / 音频保护 / 音訊保護 | Master Soft Clipper、Auto-Gain、原厂 Master Limiter（不动）、Fader Echo | 设置 → 混音台（EngineX 软限幅与自动增益从设备页移来；Fader Echo 只留这里和控制中心磁贴） | "音频"小节 |
 | D | Library / 曲库 / 曲庫 | Auto-Analyze Drives (Unavailable) | 设置 → 曲库（Library） | "曲库"小节 |
 | E | Network & CDJ / 网络与 CDJ / 網路與 CDJ | Pro DJ Link Library（测试版）、Pro DJ Link 共享给 CDJ（测试版）、Pro DJ Link 波形 | 设置 → 网络（Network） | "联机"小节 |
-| F | Layout / 布局 / 版面 | 4-Deck Layout、4-Deck Role | 设置 → 设备，紧挨 Player # | "4 碟"小节 |
+| F | Layout / 布局 / 版面 | 4-Deck Layout、Deck Role | 设置 → 设备，紧挨 Player # | "4 碟"小节 |
 | G | System / 系统 / 系統 | Live Stream（配置未填时置灰并提示"先在 Web 控制台填写服务器"）、Power → Turn Off | 设置 → 设备末尾 | "直播推流"折叠卡片保留 |
 
 控制中心磁贴保留 4 个（Waveform Style、Live Stream、Fader Echo、Smart Sync），它们是演出中要快速点的，不动。
@@ -323,11 +325,11 @@ APFS 备注：不支持。固件只加载 `hfsplus` 和 `overlay`（`rootfs-over
 ```
 Pro DJ Link Export to CDJ (Beta)	Pro DJ Link 共享给 CDJ（测试版）	Pro DJ Link 分享給 CDJ（測試版）
 4-Deck Layout	4 碟布局	4 碟版面
-4-Deck Role	4 碟角色	4 碟角色
+Deck Role	碟轨角色	碟軌角色
 EngineX Soft Limiter (0 dBFS)	EngineX 防破音软限幅	EngineX 防破音軟限幅
 ```
 
-并把现有 `4-Deck Waveform`（四路波形显示）、`4-Deck Role`（四轨角色）两行改掉，保留旧英文键一个版本以防旧 UI 包回退。（审查脚本里报缺译的 `Denon`、`RGB`、`3-Band`、`320kbps`、语言自称和 `WAITING FOR ` 末尾空格，都是专有名词或解析误报，不用补。）
+并把现有 `4-Deck Waveform`（四路波形显示）、`Deck Role`（碟轨角色 / `碟軌角色`）两行改掉，保留旧英文键一个版本以防旧 UI 包回退。（审查脚本里报缺译的 `Denon`、`RGB`、`3-Band`、`320kbps`、语言自称和 `WAITING FOR ` 末尾空格，都是专有名词或解析误报，不用补。）
 
 ### 6.2 `tools/ui-mod/build_packs.py`
 
@@ -344,7 +346,7 @@ tFourDeck: ['4-Deck Layout', '4 碟布局', '4 碟版面']
 sFourDeck: ['Adds Layout → 4 Decks. This player plays the two decks of its role; the other two only follow and stay silent. Restarts Engine',
             '在 Layout 里加入 4 Decks。本机只播放角色负责的两台，另外两台只显示、不出声。切换会重启 Engine',
             '在 Layout 裡加入 4 Decks。本機只播放角色負責的兩台，另外兩台只顯示、不出聲。切換會重啟 Engine']
-tRole:     ['4-Deck Role', '4 碟角色', '4 碟角色']
+tRole:     ['Deck Role', '碟轨角色', '碟軌角色']
 sGain:     ['Lifts quiet tracks toward about -4.4 dBFS (up to +9 dB) with clip protection. Silence below -42 dBFS is left alone',
             '把偏小的歌平滑提到约 -4.4 dBFS（最多 +9 dB），包含防削波保护；低于 -42 dBFS 的静音不提升',
             '把偏小的歌平滑提到約 -4.4 dBFS（最多 +9 dB），包含防削波保護；低於 -42 dBFS 的靜音不提升']
@@ -379,6 +381,6 @@ beta:      ['Beta', '测试版', '測試版']
 
 ## 8. 附：`settings.conf` 键全表
 
-`lang`、`waveform`、`sources`、`known`、`scope`、`quality`、`jog`、`netease_mode`、`playhead`、`four_deck_waveform`、`four_deck_role`、`prolink_waveform`（默认开，仅 `=0` 写入）、`upfader_echo`、`auto_analyze`、`master_limiter`、`auto_gain`、`omni_source`、`prolink_share`、`prolink_export`、`remote_load`、`github_repo`。布尔项只在为开时写入 `=1`（`prolink_waveform` 相反，只在为关时写入 `=0`），所以"文件里没有"等于默认值。
+`lang`、`waveform`、`sources`、`known`、`scope`、`quality`、`jog`、`netease_mode`、`spotify_source`、`stems_target`、`playhead`、`four_deck_waveform`、`four_deck_role`、`prolink_waveform`（默认开，仅 `=0` 写入）、`upfader_echo`、`auto_analyze`、`master_limiter`、`auto_gain`、`omni_source`、`prolink_share`、`prolink_export`、`remote_load`、`github_repo`。布尔项只在为开时写入 `=1`（`prolink_waveform` 相反，只在为关时写入 `=0`），所以"文件里没有"等于默认值。旧版 `settings.conf` 中遗留的 `hifi_output=1`（`#172` 已于 `5.4.0.1` 移除）会被静默忽略，升级零报错。
 
 只读状态字段（`/v1/enginex/ui` 与 `/api/ui` 返回，不写入）：`version`、`safeMode`、`loggedIn`、`broadcastEnabled`、`relayUrl`、`deemixPasswordSet`、`prolinkExportActive`、`player`、`fourDeckRoleActive`；仅回环接口额外返回 `accessCode`、`consoleUrl`。

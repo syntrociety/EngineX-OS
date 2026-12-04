@@ -1,0 +1,9 @@
+[Unit]
+Description=EngineX dynamic AC/battery power profile
+After=engine.service enginex-prepare.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/enginex-perf-tune --if-changed
+CPUAffinity=3
+Nice=10

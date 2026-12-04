@@ -6,6 +6,10 @@ After=engine.service enginex-prepare.service
 Type=oneshot
 ExecStart=/usr/local/bin/enginex-debloat --apply-runtime
 RemainAfterExit=yes
+CPUAffinity=3
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 
 [Install]
 WantedBy=multi-user.target

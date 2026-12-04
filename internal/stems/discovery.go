@@ -47,6 +47,7 @@ type LANState struct {
 	Endpoint string    `json:"endpoint,omitempty"`
 	Hostname string    `json:"hostname,omitempty"`
 	Backend  string    `json:"backend,omitempty"`
+	AAC2     bool      `json:"aac2,omitempty"`
 	Online   bool      `json:"online"`
 	Relay    bool      `json:"relay,omitempty"`
 	Checked  time.Time `json:"checked"`
@@ -592,9 +593,10 @@ func lanHealth(ctx context.Context, endpoint string, timeout time.Duration) (LAN
 		Backend  string `json:"backend"`
 		Device   string `json:"device"`
 		Busy     bool   `json:"busy"`
+		AAC2     bool   `json:"aac2"`
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&h) != nil || !h.OK || h.Protocol != Protocol || h.Busy {
 		return LANState{}, false
 	}
-	return LANState{Endpoint: endpoint, Hostname: h.Device, Backend: h.Backend}, true
+	return LANState{Endpoint: endpoint, Hostname: h.Device, Backend: h.Backend, AAC2: h.AAC2}, true
 }

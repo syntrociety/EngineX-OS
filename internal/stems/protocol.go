@@ -106,6 +106,8 @@ type Session struct {
 	lastReply                int64
 	// Packed replies carry three stems as int16 (see pack.go).
 	Packed bool
+	// AllowNoPCM permits post-window returnFrames headers with pcm=0 (aac2).
+	AllowNoPCM bool
 }
 
 func count(fields map[string]string, key string, max int64) (int64, error) {
@@ -185,6 +187,12 @@ func (s *Session) FeedOut(p []byte) {
 		s.FramesOut += n
 		s.Replies++
 		s.lastReply = n
+		if f["pcm"] == "0" {
+			if !s.AllowNoPCM {
+				return 0, errors.New("stems protocol: unexpected pcm=0")
+			}
+			return 0, nil
+		}
 		if s.Packed {
 			return n * int64(s.ReturnChannels) * 3 / 4 * 2, nil
 		}

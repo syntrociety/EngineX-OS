@@ -1,7 +1,7 @@
 #include "../legacy_names.h"
 // Native armhf on the build host (no qemu):
 // arm-linux-gnueabihf-gcc -O2 -o test_mixstream_hook test_mixstream_hook.c -ldl -lpthread
-// ./test_mixstream_hook <5.3.0>/usr/Engine/Engine <5.3.0-sclive4>/usr/Engine/Engine
+// ./test_mixstream_hook <5.4.0>/usr/Engine/Engine <5.4.0-sclive4>/usr/Engine/Engine
 #define ENGINE_UI_HOOK_TEST
 int hook_test_engine;
 #include "engine_ui_hook.c"
@@ -43,7 +43,7 @@ static void test_engine(const char *filename) {
         .dlpi_phdr = (void *)(image + header->e_phoff), .dlpi_phnum = header->e_phnum};
     uintptr_t found = 0;
     engine_base(&info, sizeof info, &found);
-    assert(found == (uintptr_t)image && build->config_zoom == 0x52c);
+    assert(found == (uintptr_t)image && build->config_zoom == 0x55cu);
     uchar *id = memmem(image, (size_t)size, build->id, 20); assert(id);
     *id ^= 1; found = 0; engine_base(&info, sizeof info, &found); assert(!found); *id ^= 1;
 
@@ -51,12 +51,13 @@ static void test_engine(const char *filename) {
     for (unsigned i = 0; i < build->edit_count; i++) {
         const struct engine_edit *e = &build->edits[i];
         assert(e->offset + e->size <= (size_t)size && edit_state((uintptr_t)image, e) == 1);
-        if (e->offset == 0xd1aaf4 || e->offset == 0xd27e14) sweep = e;
+        if (e->feature == HF_SWEEP_FX) sweep = e;
     }
     assert(sweep && sweep->group == EDIT_STEMS && sweep->size == 4);
     assert(word(image + sweep->offset - 8) == 0xe5d0312e); // ldrb r3, [r0, #hasNHFx]
     assert(word(image + sweep->offset - 4) == 0xe3530000); // cmp r3, #0
-    assert(word(sweep->expected) == 0x0a0003bb && word(sweep->replacement) == 0xea0003bb);
+    const uint32_t want_br = !strcmp(build->name, "5.4.0-sclive4") ? 0x0a0003b3u : 0x0a0003bbu;
+    assert(word(sweep->expected) == want_br && word(sweep->replacement) == (want_br | 0xe0000000u));
     memcpy(image + sweep->offset, sweep->replacement, 4);
     assert(edit_state((uintptr_t)image, sweep) == 2);
     image[sweep->offset] ^= 1; assert(!edit_state((uintptr_t)image, sweep));
@@ -79,11 +80,12 @@ static void test_engine(const char *filename) {
             config[0xe1] = (uchar)(seed & 1);
             memcpy(expected, config, sizeof config);
             for (unsigned i = 0; i < 5; i++) expected[build->config_field[i]] = i == 4 ? 0 : 1;
-            if (!strcmp(build->name, "5.3.0")) expected[0x2a7] = 1; // gen1 5.3.0 only: hasStemsProcessorFactoryInstalled
+            if (!strcmp(build->name, "5.4.0"))
+                expected[0x2b8] = 1; // gen1 only: hasStemsProcessorFactoryInstalled
             expected[0x54] = 1; // existing #152
-            if (build->bt_send) expected[3] = 1; // Config.audio.hasBluetoothOutput: Engine's own A2DP source (5.3.0.5)
+            if (build->bt_send) expected[3] = 1; // Config.audio.hasBluetoothOutput: Engine's own A2DP source
             uint32_t zoom = 30; memcpy(expected + build->config_zoom, &zoom, sizeof zoom);
-            if (nh) expected[0xe1] = expected[0x19c] = expected[0x19d] = expected[0x4cd] = 1;
+            if (nh) expected[0xe1] = expected[0x19c] = expected[0x19d] = expected[0x4fd] = 1;
             configure(config);
             assert(!memcmp(config, expected, sizeof config));
             assert(config[0x12e] == nh); // Main FX remains NH
@@ -95,7 +97,7 @@ static void test_engine(const char *filename) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc >= 3);
     test_processor_delivery();
     for (int i = 1; i < argc; i++) test_engine(argv[i]);
     return 0;

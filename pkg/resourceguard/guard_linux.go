@@ -12,8 +12,11 @@ import (
 
 const (
 	ioprioClassShift = 13
+	ioprioClassBE    = 2
 	ioprioClassIdle  = 3
+	ioprioBEPriority = 7
 	ioprioWhoProcess = 1
+	schedPolicyBatch = 3
 	// maxCPUs 与 unix.CPUSet 的位宽一致（1024）。
 	maxCPUs = 1024
 )
@@ -69,13 +72,20 @@ func applyTID(cfg Config, tid int) Report {
 	}
 	rep.CPUs = currentCPUs(tid)
 
-	// 2. SCHED_IDLE（同时带上 nice，sched_setattr 一次设好）。
+	// 2. SCHED_IDLE / SCHED_BATCH (with nice set via sched_setattr).
 	if cfg.SchedIdle {
 		attr := &unix.SchedAttr{Size: unix.SizeofSchedAttr, Policy: unix.SCHED_IDLE, Nice: int32(cfg.Nice)}
 		if err := unix.SchedSetAttr(tid, attr, 0); err != nil {
 			rep.Degraded = append(rep.Degraded, fmt.Sprintf("SCHED_IDLE failed (%v)", err))
 		} else {
 			rep.SchedIdle = true
+		}
+	} else if cfg.SchedBatch {
+		attr := &unix.SchedAttr{Size: unix.SizeofSchedAttr, Policy: schedPolicyBatch, Nice: int32(cfg.Nice)}
+		if err := unix.SchedSetAttr(tid, attr, 0); err != nil {
+			rep.Degraded = append(rep.Degraded, fmt.Sprintf("SCHED_BATCH failed (%v)", err))
+		} else {
+			rep.SchedBatch = true
 		}
 	}
 
@@ -88,13 +98,20 @@ func applyTID(cfg Config, tid int) Report {
 		rep.Nice = 20 - p
 	}
 
-	// 4. IOPRIO_CLASS_IDLE。
+	// 4. IOPRIO_CLASS_IDLE / IOPRIO_CLASS_BE priority 7.
 	if cfg.IOIdle {
 		prio := ioprioClassIdle << ioprioClassShift
 		if _, _, errno := unix.Syscall(unix.SYS_IOPRIO_SET, ioprioWhoProcess, uintptr(tid), uintptr(prio)); errno != 0 {
 			rep.Degraded = append(rep.Degraded, fmt.Sprintf("ioprio idle failed (%v)", errno))
 		} else {
 			rep.IOIdle = true
+		}
+	} else if cfg.IOBestEffortLowest {
+		prio := (ioprioClassBE << ioprioClassShift) | ioprioBEPriority
+		if _, _, errno := unix.Syscall(unix.SYS_IOPRIO_SET, ioprioWhoProcess, uintptr(tid), uintptr(prio)); errno != 0 {
+			rep.Degraded = append(rep.Degraded, fmt.Sprintf("ioprio be7 failed (%v)", errno))
+		} else {
+			rep.IOBestEffortLowest = true
 		}
 	}
 	return rep

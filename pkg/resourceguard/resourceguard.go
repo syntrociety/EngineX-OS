@@ -25,10 +25,14 @@ type Config struct {
 	CPU int
 	// SchedIdle 设置 SCHED_IDLE 调度策略。
 	SchedIdle bool
+	// SchedBatch selects SCHED_BATCH (3) instead of SCHED_IDLE.
+	SchedBatch bool
 	// Nice 值（0..19），默认 19。
 	Nice int
 	// IOIdle 设置 IOPRIO_CLASS_IDLE。
 	IOIdle bool
+	// IOBestEffortLowest selects IOPRIO_CLASS_BE at lowest priority (7).
+	IOBestEffortLowest bool
 	// ThrottleWork/ThrottleSleep：每连续工作 ThrottleWork 就睡 ThrottleSleep。
 	// 任一为 0 表示不节流。
 	ThrottleWork  time.Duration
@@ -48,18 +52,40 @@ func DefaultConfig() Config {
 	}
 }
 
+// MountConfig keeps mount-path database healing off the audio cores (CPU3) with
+// SCHED_BATCH, nice 10, and best-effort lowest I/O priority so boot mount stays
+// responsive without preempting real-time playback.
+func MountConfig() Config {
+	return Config{
+		CPU:                3,
+		SchedBatch:         true,
+		Nice:               10,
+		IOBestEffortLowest: true,
+	}
+}
+
 // Report 记录某个线程/进程实际生效的护栏，以及发生的降级。
 type Report struct {
-	TID       int      `json:"tid"`
-	CPUs      []int    `json:"cpus"`
-	SchedIdle bool     `json:"schedIdle"`
-	Nice      int      `json:"nice"`
-	IOIdle    bool     `json:"ioIdle"`
-	Degraded  []string `json:"degraded,omitempty"`
+	TID                int      `json:"tid"`
+	CPUs               []int    `json:"cpus"`
+	SchedIdle          bool     `json:"schedIdle"`
+	SchedBatch         bool     `json:"schedBatch,omitempty"`
+	Nice               int      `json:"nice"`
+	IOIdle             bool     `json:"ioIdle"`
+	IOBestEffortLowest bool     `json:"ioBestEffortLowest,omitempty"`
+	Degraded           []string `json:"degraded,omitempty"`
 }
 
 func (r Report) String() string {
-	s := fmt.Sprintf("tid=%d cpus=%v sched_idle=%v nice=%d io_idle=%v", r.TID, r.CPUs, r.SchedIdle, r.Nice, r.IOIdle)
+	sched := fmt.Sprintf("sched_idle=%v", r.SchedIdle)
+	if r.SchedBatch {
+		sched = fmt.Sprintf("sched_batch=%v", r.SchedBatch)
+	}
+	io := fmt.Sprintf("io_idle=%v", r.IOIdle)
+	if r.IOBestEffortLowest {
+		io = fmt.Sprintf("io_be_lowest=%v", r.IOBestEffortLowest)
+	}
+	s := fmt.Sprintf("tid=%d cpus=%v %s nice=%d %s", r.TID, r.CPUs, sched, r.Nice, io)
 	if len(r.Degraded) > 0 {
 		s += " degraded=[" + strings.Join(r.Degraded, "; ") + "]"
 	}

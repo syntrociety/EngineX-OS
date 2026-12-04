@@ -131,9 +131,15 @@ const postedDeviceTTL = time.Minute
 // across restarts too (BH-GC2-8); now, per device, the newer report wins.
 func (s *Server) mergedDevices() []prolink.Device {
 	devMap := make(map[string]prolink.Device)
-	paths := []string{liveProlinkStatePath()}
-	if p := s.ProlinkStatePath(); p != paths[0] {
-		paths = append(paths, p)
+	var paths []string
+	if !s.embeddedProlinkManaged.Load() || s.prolinkShareOn.Load() {
+		paths = append(paths, liveProlinkStatePath())
+	}
+	if s.cfg.StateDir != "" {
+		p := filepath.Join(s.cfg.StateDir, "prolink.json")
+		if len(paths) == 0 || p != paths[0] {
+			paths = append(paths, p)
+		}
 	}
 	for _, statePath := range paths {
 		data, err := os.ReadFile(statePath)
@@ -241,11 +247,11 @@ func (s *Server) prolinkWaveformEnabled() bool {
 }
 
 func (s *Server) prolinkGet(w http.ResponseWriter, r *http.Request) {
-	devices := s.mergedDevices()
-	snap := prolink.BuildSnapshot(devices)
 	s.uiMu.Lock()
 	settings := s.loadUI()
 	s.uiMu.Unlock()
+	devices := s.mergedDevices()
+	snap := prolink.BuildSnapshot(devices)
 	resp := prolinkResponse{
 		Enabled:   settings.ProlinkWaveform,
 		Share:     settings.ProlinkShare,
@@ -311,6 +317,9 @@ func (s *Server) prolinkPost(w http.ResponseWriter, r *http.Request) {
 	}
 	prolinkMu.Unlock()
 
+	s.uiMu.Lock()
+	_ = s.loadUI()
+	s.uiMu.Unlock()
 	devices := s.mergedDevices()
 	snap := prolink.BuildSnapshot(devices)
 	_ = s.writeProlinkSnapshot(snap)

@@ -166,6 +166,7 @@ func (s *Server) handleMods(w http.ResponseWriter, r *http.Request) {
 				fail(w, 500, err)
 				return
 			}
+			s.notifyModsChange()
 			respond(w, map[string]any{"ok": true})
 			return
 		}
@@ -178,6 +179,7 @@ func (s *Server) handleMods(w http.ResponseWriter, r *http.Request) {
 				fail(w, http.StatusInternalServerError, err)
 				return
 			}
+			s.notifyModsChange()
 			respond(w, map[string]any{"ok": true})
 			return
 		}

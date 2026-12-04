@@ -1,6 +1,7 @@
 package compat_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -166,8 +167,10 @@ func TestMP3AudioHeader(t *testing.T) {
 		wantLink   int
 		wantClass  string
 	}{
-		{"01-lame-cbr-info-44100.mp3", 44100, 2257, 1105, "lame:2257"},
-		{"01-lame-cbr-info-48000.mp3", 48000, 2257, 1105, "lame:2257"},
+		{"01-lame-cbr-info-44100.mp3", 44100, 2257, 2257, "lame:2257"},
+		{"01-lame-cbr-info-48000.mp3", 48000, 2257, 2257, "lame:2257"},
+		{"03-lavc-vbr-xing-44100.mp3", 44100, 2257, 1105, "lame:2257"},
+		{"07-lavc-cbr-info-48000-id3.mp3", 48000, 2257, 1105, "lame:2257"},
 		{"04-xing-only-44100.mp3", 44100, 1152, 1152, "xing:1152"},
 		{"05-headerless-lame-44100.mp3", 44100, 0, 0, ""},
 	} {
@@ -187,5 +190,191 @@ func TestMP3AudioHeader(t *testing.T) {
 	}
 	if _, err := compat.AudioHeader(bad); err == nil {
 		t.Fatal("accepted invalid MP3")
+	}
+}
+
+func TestMP4EditListPrimingFallback(t *testing.T) {
+	box := func(name string, parts ...[]byte) []byte {
+		b := make([]byte, 8)
+		copy(b[4:], name)
+		for _, part := range parts {
+			b = append(b, part...)
+		}
+		binary.BigEndian.PutUint32(b, uint32(len(b)))
+		return b
+	}
+	type elstEntry struct {
+		segDur, mediaTime int64
+		rateInt, rateFrac int16
+	}
+	buildELSTEntries := func(version byte, count uint32, entries ...elstEntry) []byte {
+		body := make([]byte, 8)
+		body[0] = version
+		binary.BigEndian.PutUint32(body[4:], count)
+		for _, ent := range entries {
+			if version == 0 {
+				e := make([]byte, 12)
+				binary.BigEndian.PutUint32(e[0:], uint32(ent.segDur))
+				binary.BigEndian.PutUint32(e[4:], uint32(int32(ent.mediaTime)))
+				binary.BigEndian.PutUint16(e[8:], uint16(ent.rateInt))
+				binary.BigEndian.PutUint16(e[10:], uint16(ent.rateFrac))
+				body = append(body, e...)
+			} else {
+				e := make([]byte, 20)
+				binary.BigEndian.PutUint64(e[0:], uint64(ent.segDur))
+				binary.BigEndian.PutUint64(e[8:], uint64(ent.mediaTime))
+				binary.BigEndian.PutUint16(e[16:], uint16(ent.rateInt))
+				binary.BigEndian.PutUint16(e[18:], uint16(ent.rateFrac))
+				body = append(body, e...)
+			}
+		}
+		return box("elst", body)
+	}
+	buildELST := func(version byte, count uint32, segDur, mediaTime int64, rateInt, rateFrac int16) []byte {
+		return buildELSTEntries(version, count, elstEntry{segDur, mediaTime, rateInt, rateFrac})
+	}
+	buildM4A := func(scale, units, rate uint32, elstBox []byte, itunSMPB string) []byte {
+		mdhd := make([]byte, 24)
+		binary.BigEndian.PutUint32(mdhd[12:], scale)
+		binary.BigEndian.PutUint32(mdhd[16:], units)
+		hdlr := make([]byte, 24)
+		copy(hdlr[8:], "soun")
+		stsd, mp4a := make([]byte, 8), make([]byte, 28)
+		stsd[7], mp4a[17], mp4a[19] = 1, 2, 16
+		binary.BigEndian.PutUint32(mp4a[24:], rate<<16)
+		var trakParts [][]byte
+		if elstBox != nil {
+			trakParts = append(trakParts, box("edts", elstBox))
+		}
+		trakParts = append(trakParts, box("mdia", box("mdhd", mdhd), box("hdlr", hdlr),
+			box("minf", box("stbl", box("stsd", stsd, box("mp4a", mp4a))))))
+		trak := box("trak", trakParts...)
+		moovParts := [][]byte{trak}
+		if itunSMPB != "" {
+			data := box("data", make([]byte, 8), []byte(itunSMPB))
+			item := box("----", box("mean", make([]byte, 4), []byte("com.apple.iTunes")),
+				box("name", make([]byte, 4), []byte("iTunSMPB")), data)
+			moovParts = append(moovParts, box("udta", box("meta", make([]byte, 4), box("ilst", item))))
+		}
+		return append(append(box("ftyp", []byte("M4A \x00\x00\x00\x00")), box("moov", moovParts...)...), box("mdat", make([]byte, 1024))...)
+	}
+
+	cases := []struct {
+		name string
+		data []byte
+		want int
+	}{
+		{
+			name: "elst_v0_1024",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 1, 88200, 1024, 1, 0), ""),
+			want: 1024,
+		},
+		{
+			name: "elst_v1_2048",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(1, 1, 88200, 2048, 1, 0), ""),
+			want: 2048,
+		},
+		{
+			name: "iTunSMPB_overrides_elst",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 1, 88200, 1024, 1, 0), " 00000000 00000840 00000200 0000000000015000"),
+			want: 2112,
+		},
+		{
+			name: "media_time_zero",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 1, 88200, 0, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "empty_dwell_minus_one_v0",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 1, 44100, -1, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "empty_dwell_minus_one_v1",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(1, 1, 44100, -1, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "non_unit_rate_int",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 1, 88200, 1024, 2, 0), ""),
+			want: 0,
+		},
+		{
+			name: "non_unit_rate_frac",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 1, 88200, 1024, 1, 0x4000), ""),
+			want: 0,
+		},
+		{
+			name: "scaled_24000_to_48000",
+			data: buildM4A(24000, 48000, 48000, buildELST(0, 1, 48000, 512, 1, 0), ""),
+			want: 1024,
+		},
+		{
+			name: "exceeds_16384_bound",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 1, 88200, 20000, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "truncated_elst_header",
+			data: buildM4A(44100, 44100*2, 44100, box("elst", []byte{0, 0, 0, 0}), ""),
+			want: 0,
+		},
+		{
+			name: "truncated_elst_entry",
+			data: buildM4A(44100, 44100*2, 44100, box("elst", []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 10}), ""),
+			want: 0,
+		},
+		{
+			name: "malformed_elst_version",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(2, 1, 88200, 1024, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "truncated_multi_entry_v0",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 2, 88200, 1024, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "truncated_multi_entry_v1",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(1, 2, 88200, 2048, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "huge_count_overflow_v0",
+			data: buildM4A(44100, 44100*2, 44100, buildELST(0, 0xffffffff, 88200, 1024, 1, 0), ""),
+			want: 0,
+		},
+		{
+			name: "valid_two_entry_v0",
+			data: buildM4A(44100, 44100*2, 44100, buildELSTEntries(0, 2,
+				elstEntry{44100, 1024, 1, 0},
+				elstEntry{44100, 0, 1, 0},
+			), ""),
+			want: 1024,
+		},
+	}
+
+	dir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".m4a")
+			if err := os.WriteFile(p, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := compat.AudioHeader(p)
+			if err != nil {
+				t.Fatalf("AudioHeader: %v", err)
+			}
+			if got.Format != "aac" || got.StartOffsetSamples != tc.want || got.RekordboxOffset() != tc.want {
+				t.Fatalf("AudioHeader = %+v, want StartOffsetSamples=%d", got, tc.want)
+			}
+			pref, err := compat.MP4AudioHeaderPrefix(bytes.NewReader(tc.data), int64(len(tc.data)))
+			if err != nil {
+				t.Fatalf("MP4AudioHeaderPrefix: %v", err)
+			}
+			if pref.StartOffsetSamples != tc.want {
+				t.Fatalf("MP4AudioHeaderPrefix = %+v, want StartOffsetSamples=%d", pref, tc.want)
+			}
+		})
 	}
 }

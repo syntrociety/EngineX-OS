@@ -59,6 +59,14 @@ func (s *Server) closeBroadcast() {
 	broadcastRoutesRegistered.Delete(s)
 }
 
+// loadedBroadcaster returns an already-instantiated Broadcaster without creating one.
+func (s *Server) loadedBroadcaster() *broadcast.Broadcaster {
+	if v, ok := broadcasters.Load(s); ok {
+		return v.(*broadcast.Broadcaster)
+	}
+	return nil
+}
+
 // broadcaster returns the lazily initialized Broadcaster for this server.
 func (s *Server) broadcaster() *broadcast.Broadcaster {
 	if v, ok := broadcasters.Load(s); ok {
@@ -108,13 +116,22 @@ func broadcastHost(raw string) string {
 	if err != nil {
 		return strings.ToLower(raw)
 	}
-	return strings.ToLower(u.Host)
+	// The scheme too: the rule of every editor that keeps a saved credential.
+	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
 // broadcastGet handles GET /api/broadcast.
 func (s *Server) broadcastGet(w http.ResponseWriter, r *http.Request) {
-	b := s.broadcaster()
-	respond(w, b.Status())
+	if b := s.loadedBroadcaster(); b != nil {
+		respond(w, b.Status())
+		return
+	}
+	cfg := s.loadBroadcastConfig()
+	if !cfg.Enabled {
+		respond(w, broadcast.IdleStatus(cfg))
+		return
+	}
+	respond(w, s.broadcaster().Status())
 }
 
 type broadcastPostInput struct {
@@ -124,7 +141,9 @@ type broadcastPostInput struct {
 	Mountpoint *string `json:"mountpoint"`
 	Username   *string `json:"username"`
 	Password   *string `json:"password"`
-	// Older clients still send these; the stream is always WAV, so they are ignored.
+	// Older clients still send format: it follows the protocol (WAV for Icecast, AAC for
+	// Shoutcast) and is ignored. Bitrate is the Shoutcast AAC bitrate; one that is not offered
+	// (an old client's MP3 choice) becomes the default.
 	Format     *string `json:"format"`
 	Bitrate    *int    `json:"bitrate"`
 	StreamName *string `json:"streamName"`
@@ -189,6 +208,9 @@ func (s *Server) broadcastPost(w http.ResponseWriter, r *http.Request) {
 			if in.Protocol != nil {
 				cfg.Protocol = *in.Protocol
 			}
+			if in.Bitrate != nil {
+				cfg.Bitrate = *in.Bitrate
+			}
 			if in.Mountpoint != nil {
 				cfg.Mountpoint = *in.Mountpoint
 			}
@@ -211,18 +233,19 @@ func (s *Server) broadcastPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate first: a rejected config must not be persisted and reloaded at next boot.
+	endMut := s.beginUIMutation()
+	committed := false
+	defer func() { endMut(committed) }()
 	if err := b.Configure(cfg); err != nil {
 		fail(w, 400, err)
 		return
 	}
-	saved := cfg
-	if broadcast.BuiltinInput(saved.InputPath) {
-		saved.InputPath = "" // the hook's feed: each release reads it under its own name (#234)
-	}
-	if err := providers.SaveJSON(s.broadcastConfigPath(), saved); err != nil {
+	if err := providers.SaveJSON(s.broadcastConfigPath(), savedBroadcastConfig(cfg)); err != nil {
 		fail(w, 500, errors.New("could not save broadcast settings"))
 		return
 	}
+	committed = true
+	endMut(true)
 	respond(w, b.Status())
 }
 
@@ -258,7 +281,10 @@ func (s *Server) broadcastMetadataPost(w http.ResponseWriter, r *http.Request) {
 
 // BroadcastEnabled reports whether broadcast streaming is enabled.
 func (s *Server) BroadcastEnabled() bool {
-	return s.broadcaster().Status().Enabled
+	if b := s.loadedBroadcaster(); b != nil {
+		return b.Status().Enabled
+	}
+	return s.loadBroadcastConfig().Enabled
 }
 
 // SetBroadcastEnabled toggles broadcast streaming and persists the preference.
@@ -266,12 +292,34 @@ func (s *Server) SetBroadcastEnabled(on bool) error {
 	s.uiMu.Lock()
 	defer s.uiMu.Unlock()
 
+	endMut := s.beginUIMutation()
+	committed := false
+	defer func() { endMut(committed) }()
 	cfg := s.loadBroadcastConfig()
 	cfg.Enabled = on
-	if err := providers.SaveJSON(s.broadcastConfigPath(), cfg); err != nil {
+	if err := providers.SaveJSON(s.broadcastConfigPath(), savedBroadcastConfig(cfg)); err != nil {
 		return err
 	}
-	return s.broadcaster().SetEnabled(on)
+	if err := s.broadcaster().SetEnabled(on); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// savedBroadcastConfig is what broadcast-config.json keeps: the settings as the broadcaster
+// normalizes them, so a file from an older version ("mp3", 256 kbps) is rewritten as what the deck
+// does ("aac" at 192 kbps for a Shoutcast target, "wav" for Icecast), and without the hook's feed,
+// which each release reads under its own name (#234). Settings the broadcaster would refuse are
+// kept as they are; the POST handler has refused them before this.
+func savedBroadcastConfig(cfg broadcast.Config) broadcast.Config {
+	if n, err := broadcast.Normalized(cfg); err == nil {
+		cfg = n
+	}
+	if broadcast.BuiltinInput(cfg.InputPath) {
+		cfg.InputPath = ""
+	}
+	return cfg
 }
 
 // RegisterBroadcastRoutes registers broadcast routes on the server's mux.
@@ -434,7 +482,14 @@ func (s *Server) liveWAV(w http.ResponseWriter, r *http.Request) {
 	if format == "pcm" {
 		contentType = "audio/L16;rate=48000;channels=2"
 	}
-	b := s.broadcaster()
+	b := s.loadedBroadcaster()
+	if b == nil {
+		if !s.loadBroadcastConfig().Enabled {
+			http.Error(w, "Live Stream is off: set Live Stream to ON in the deck control centre", http.StatusServiceUnavailable)
+			return
+		}
+		b = s.broadcaster()
+	}
 	if !b.Status().Enabled {
 		http.Error(w, "Live Stream is off: set Live Stream to ON in the deck control centre", http.StatusServiceUnavailable)
 		return

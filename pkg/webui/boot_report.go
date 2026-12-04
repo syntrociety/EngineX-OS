@@ -68,10 +68,9 @@ func WriteBootReport(uiDir, mediaRoot string) error {
 // The vendor /etc/version is a timestamp, not the Engine version. Read ELF
 // metadata without executing Engine or guessing from the EngineX version.
 var bootStockBuilds = map[string]string{
-	"af073865a3318d807a8303f716152eac923a4c6f": "5.0.4",
-	"be537e908121e76164ddbbf9730d472ba0b8f9d4": "5.3.0",
-	"b946c3b8d99d32998c8197d5dc905a6bddaa5d2f": "5.3.0",
-	"040335918db1144f0c3452d6f23088d3c3a94613": "5.3.0",
+	"cc223c8741b465a49a983619bae9fab0bc132958": "5.4.0",
+	"1e672e735deaef5f96f66a89bd0c22fc7942f47a": "5.4.0",
+	"aa7f6cc4b06396d69a498e5e0228649ad58f9729": "5.4.0",
 }
 
 func bootStockVersion(path string) string {
@@ -273,10 +272,22 @@ func writeBootReport(uiDir, mediaRoot string, in bootReportInputs) error {
 		return errors.New("boot report already in progress")
 	}
 	defer bootReportMu.Unlock()
+	runDir := bootRunDir(uiDir)
+	lockDir := uiDir
 	if err := os.MkdirAll(uiDir, 0o755); err != nil {
-		return errors.New("boot state unavailable")
+		if runDir == "" || os.MkdirAll(runDir, 0o755) != nil {
+			return errors.New("boot state unavailable")
+		}
+		lockDir = runDir
 	}
-	lockFD, err := lockBootReports(uiDir)
+	lockFD, err := lockBootReports(lockDir)
+	if err != nil && runDir != "" && lockDir != runDir {
+		if os.MkdirAll(runDir, 0o755) == nil {
+			if fd, rerr := lockBootReports(runDir); rerr == nil {
+				lockFD, err = fd, nil
+			}
+		}
+	}
 	if err != nil {
 		return errors.New("boot report already in progress or unavailable")
 	}
@@ -285,7 +296,7 @@ func writeBootReport(uiDir, mediaRoot string, in bootReportInputs) error {
 	if err != nil {
 		// Bound each input and sanitize records before assembling the report.
 		stage := "unknown"
-		if b, e := readBootFile(uiDir, "boot-stage", 64); e == nil {
+		if b, e := readBootState(uiDir, "boot-stage", 64); e == nil {
 			stage = bootStage(strings.TrimSpace(string(b)))
 		}
 		model := in.model
@@ -342,15 +353,32 @@ func writeBootReport(uiDir, mediaRoot string, in bootReportInputs) error {
 			return errors.New("boot report exceeds limit")
 		}
 		name = "EngineX-boot-report-" + in.now().UTC().Format("20060102T150405.000000000Z") + ".txt"
-		logs := filepath.Join(filepath.Dir(uiDir), "logs")
-		if err := os.MkdirAll(logs, 0o700); err != nil {
-			return errors.New("boot report directory unavailable")
+		saveTo := func(markerDir, logsDir string) (string, error) {
+			if err := os.MkdirAll(logsDir, 0o700); err != nil {
+				return "boot report directory unavailable", err
+			}
+			if err := writeBootAtomic(logsDir, name, body, false); err != nil {
+				return "boot report save failed", err
+			}
+			if err := writeBootAtomic(markerDir, "boot-report-latest", []byte(name+"\n"), true); err != nil {
+				_ = os.Remove(filepath.Join(logsDir, name))
+				return "boot report marker save failed", err
+			}
+			return "", nil
 		}
-		if err := writeBootAtomic(logs, name, body, false); err != nil {
-			return errors.New("boot report save failed")
-		}
-		if err := writeBootAtomic(uiDir, "boot-report-latest", []byte(name+"\n"), true); err != nil {
-			return errors.New("boot report marker save failed")
+		primaryLogs := filepath.Join(filepath.Dir(uiDir), "logs")
+		if msg, serr := saveTo(uiDir, primaryLogs); serr != nil {
+			if runDir != "" && os.MkdirAll(runDir, 0o755) == nil {
+				if _, rerr := saveTo(runDir, filepath.Join(runDir, "logs")); rerr == nil {
+					_ = os.Remove(filepath.Join(uiDir, "boot-report-latest"))
+				} else {
+					return errors.New(msg)
+				}
+			} else {
+				return errors.New(msg)
+			}
+		} else if runDir != "" {
+			_ = os.Remove(filepath.Join(runDir, "boot-report-latest"))
 		}
 	}
 	// Apply current known access codes even when reusing an older report.
@@ -369,11 +397,11 @@ func writeBootReport(uiDir, mediaRoot string, in bootReportInputs) error {
 		}
 	}
 	if exported {
-		if err := writeBootAtomic(uiDir, "boot-report-usb", []byte(name+"\n"), true); err != nil {
+		if err := writeBootMarker(uiDir, "boot-report-usb", []byte(name+"\n"), true); err != nil {
 			errs = append(errs, errors.New("boot report export marker failed"))
 		}
 	} else {
-		if err := os.Remove(filepath.Join(uiDir, "boot-report-usb")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeBootMarker(uiDir, "boot-report-usb"); err != nil {
 			errs = append(errs, errors.New("boot report export marker removal failed"))
 		}
 	}
@@ -425,8 +453,8 @@ func sanitizeBootReport(body []byte, codes []string) string {
 	return strings.Join(lines, "\n")
 }
 
-func existingBootReport(uiDir string) (string, []byte, error) {
-	b, err := readBootFile(uiDir, "boot-report-latest", 128)
+func readBootReportFrom(markerDir, logsDir string) (string, []byte, error) {
+	b, err := readBootFile(markerDir, "boot-report-latest", 128)
 	if err != nil {
 		return "", nil, err
 	}
@@ -434,11 +462,23 @@ func existingBootReport(uiDir string) (string, []byte, error) {
 	if !bootReportName.MatchString(name) {
 		return "", nil, errors.New("invalid boot report marker")
 	}
-	body, err := readBootFile(filepath.Join(filepath.Dir(uiDir), "logs"), name, bootReportLimit)
+	body, err := readBootFile(logsDir, name, bootReportLimit)
 	if err != nil || !validBootReport(body) {
 		return "", nil, errors.New("invalid boot report")
 	}
 	return name, body, nil
+}
+
+func existingBootReport(uiDir string) (string, []byte, error) {
+	if runDir := bootRunDir(uiDir); runDir != "" {
+		if _, err := os.Lstat(filepath.Join(runDir, "boot-report-latest")); !errors.Is(err, os.ErrNotExist) {
+			if name, body, rerr := readBootReportFrom(runDir, filepath.Join(runDir, "logs")); rerr == nil {
+				return name, body, nil
+			}
+			return readBootReportFrom(runDir, filepath.Join(filepath.Dir(uiDir), "logs"))
+		}
+	}
+	return readBootReportFrom(uiDir, filepath.Join(filepath.Dir(uiDir), "logs"))
 }
 
 func validBootReport(body []byte) bool {
@@ -526,7 +566,14 @@ func readBootFileAt(fd int, name string, limit int) ([]byte, error) {
 	return body, err
 }
 
+var writeBootErrForTest func(dir, name string) error
+
 func writeBootAtomic(dir, name string, body []byte, replace bool) error {
+	if writeBootErrForTest != nil {
+		if err := writeBootErrForTest(dir, name); err != nil {
+			return err
+		}
+	}
 	fd, err := openBootDir(dir)
 	if err != nil {
 		return err

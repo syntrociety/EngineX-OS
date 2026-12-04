@@ -3,10 +3,22 @@ package rekordbox
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/Cd1s/EngineX-OS/internal/testfixture"
 )
+
+func readISRCString(buf []byte, off int) (string, error) {
+	if off >= 0 && off+5 <= len(buf) && buf[off] == strKindLongUTF16 && buf[off+4] == 0x03 {
+		n := int(binary.LittleEndian.Uint16(buf[off+1:]))
+		if n < 5 || off+n > len(buf) {
+			return "", errShortString
+		}
+		return strings.TrimRight(string(buf[off+5:off+n]), "\x00"), nil
+	}
+	return readDeviceSQLString(buf, off)
+}
 
 func TestDeviceSQLStrings(t *testing.T) {
 	for _, s := range []string{"", "short", string(bytes.Repeat([]byte{'a'}, 200)), "é ガ 한 Ａ 🎵"} {
@@ -154,5 +166,27 @@ func TestDeviceSQLStringsStartingWithByte03(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("playlist name garbled: %+v", l.Playlists)
+	}
+}
+
+func TestFindPDBTrackMatchesParsePDBWithoutFullParse(t *testing.T) {
+	b := testfixture.PDB()
+	lib, err := ParsePDB(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := lib.Tracks[2]
+	got, ok, err := FindPDBTrack(bytes.NewReader(b), int64(len(b)), func(id uint32, trackPath string) bool {
+		return id == want.ID && trackPath == want.Path
+	})
+	if err != nil || !ok {
+		t.Fatalf("FindPDBTrack ok=%v err=%v", ok, err)
+	}
+	if got.ID != want.ID || got.Path != want.Path || got.AnalysisPath != want.AnalysisPath ||
+		got.SampleRate != want.SampleRate || got.Duration != want.Duration || got.BPM != want.BPM {
+		t.Fatalf("FindPDBTrack mismatch: got=%+v want=%+v", got, want)
+	}
+	if _, ok, err := FindPDBTrack(bytes.NewReader(b), int64(len(b)), func(uint32, string) bool { return false }); err != nil || ok {
+		t.Fatalf("missing track: ok=%v err=%v", ok, err)
 	}
 }

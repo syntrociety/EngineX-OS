@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/Cd1s/EngineX-OS/internal/migration"
 	"github.com/Cd1s/EngineX-OS/internal/release"
@@ -85,6 +86,12 @@ func (d Deck) Older(target string) (bool, string, error) {
 }
 func (d Deck) lock(wait bool) (func(), error) {
 	f, err := openFile(d.data(journalName+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil && (errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) || errors.Is(err, syscall.EROFS)) {
+		runDir := filepath.Join(d.Root, "/run")
+		if mkErr := os.MkdirAll(runDir, 0o755); mkErr == nil {
+			f, err = openFile(filepath.Join(runDir, "enginex-leave.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

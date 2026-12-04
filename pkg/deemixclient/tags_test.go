@@ -211,3 +211,87 @@ func TestCopyTaggedKeepsEveryByte(t *testing.T) {
 		t.Fatalf("FLAC copy:\n got %q\nwant %q", file, want)
 	}
 }
+
+func TestTagInPlaceFLACAndMP3(t *testing.T) {
+	dir := t.TempDir()
+	info := bytes.Repeat([]byte{7}, 34)
+
+	// 1. FLAC with no Vorbis title gets tagged in place, preserves picture block, audio, and mode, and is idempotent.
+	flacPath := filepath.Join(dir, "1095824092.flac")
+	origFLAC := flacFile("FLAC-AUDIO-BYTES", flacMeta{0, info}, flacMeta{4, vorbis("libFLAC")}, flacMeta{6, []byte("jpeg-pic")})
+	if err := os.WriteFile(flacPath, origFLAC, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	tagged, err := TagInPlace(flacPath, "夜のダンス — テスト", "周杰伦", "十一月的萧邦")
+	if err != nil || !tagged {
+		t.Fatalf("TagInPlace FLAC = %v, %v; want true, nil", tagged, err)
+	}
+	st, err := os.Stat(flacPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o640 {
+		t.Fatalf("FLAC mode = %o, want 0640", st.Mode().Perm())
+	}
+	gotFLAC, err := os.ReadFile(flacPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFLAC := flacFile("FLAC-AUDIO-BYTES", flacMeta{0, info}, flacMeta{4, vorbis("EngineX", "TITLE=夜のダンス — テスト", "ARTIST=周杰伦", "ALBUM=十一月的萧邦")}, flacMeta{6, []byte("jpeg-pic")})
+	if !bytes.Equal(gotFLAC, wantFLAC) {
+		t.Fatalf("TagInPlace FLAC content mismatch:\n got %q\nwant %q", gotFLAC, wantFLAC)
+	}
+	// Idempotency: second call does not rewrite.
+	tagged, err = TagInPlace(flacPath, "Other Title", "Other Artist", "Other Album")
+	if err != nil || tagged {
+		t.Fatalf("second TagInPlace FLAC = %v, %v; want false, nil", tagged, err)
+	}
+	if after, _ := os.ReadFile(flacPath); !bytes.Equal(after, wantFLAC) {
+		t.Fatal("idempotent TagInPlace modified FLAC")
+	}
+
+	// 2. MP3 without ID3 tag gets UTF-16 CJK ID3v2.3 tags in place and is idempotent.
+	mp3Path := filepath.Join(dir, "3366746041.mp3")
+	audio := []byte{0xff, 0xfb, 0x90, 0x00, 'm', 'p', '3'}
+	if err := os.WriteFile(mp3Path, audio, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tagged, err = TagInPlace(mp3Path, "冲动的惩罚", "刀郎", "2002年的第一场雪")
+	if err != nil || !tagged {
+		t.Fatalf("TagInPlace MP3 = %v, %v; want true, nil", tagged, err)
+	}
+	gotMP3, err := os.ReadFile(mp3Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, frames, rest := id3Frames(t, gotMP3)
+	if ver != 3 || !bytes.Equal(frames["TIT2"], id3Text(3, "冲动的惩罚")) || !bytes.Equal(frames["TPE1"], id3Text(3, "刀郎")) || !bytes.Equal(frames["TALB"], id3Text(3, "2002年的第一场雪")) || !bytes.Equal(rest, audio) {
+		t.Fatalf("TagInPlace MP3: ver=%d frames=%q rest=%x", ver, frames, rest)
+	}
+	tagged, err = TagInPlace(mp3Path, "Ignored", "Ignored", "")
+	if err != nil || tagged {
+		t.Fatalf("second TagInPlace MP3 = %v, %v; want false, nil", tagged, err)
+	}
+
+	// 3. Unsupported format (.ogg) returns (false, nil) untouched.
+	oggPath := filepath.Join(dir, "spotify-abc.ogg")
+	origOgg := []byte("OggS-raw-vorbis")
+	if err := os.WriteFile(oggPath, origOgg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tagged, err = TagInPlace(oggPath, "Some Title", "Some Artist", "")
+	if err != nil || tagged {
+		t.Fatalf("TagInPlace OGG = %v, %v; want false, nil", tagged, err)
+	}
+	if after, _ := os.ReadFile(oggPath); !bytes.Equal(after, origOgg) {
+		t.Fatal("OGG file was modified")
+	}
+
+	// No temp files left behind.
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tag.tmp")); len(left) != 0 {
+		t.Fatalf("tag temp files left: %s", strings.Join(left, ", "))
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".part-*")); len(left) != 0 {
+		t.Fatalf("part temp files left: %s", strings.Join(left, ", "))
+	}
+}

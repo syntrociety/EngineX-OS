@@ -133,9 +133,12 @@ func TestDebloatScriptCompleteOfflineAndIdempotent(t *testing.T) {
 func TestOverlayUnitsAndRuntimePolicy(t *testing.T) {
 	root := "../../rootfs-overlay"
 	script := read(t, root, "usr/local/bin/enginex-debloat")
-	for _, text := range []string{"iw dev wlan0 set power_save off", "az01-ethernet-speed 1000 || az01-ethernet-speed 100"} {
-		if !strings.Contains(script, text) {
-			t.Fatal(text)
+	if !strings.Contains(script, "az01-ethernet-speed 1000 || az01-ethernet-speed 100") {
+		t.Fatal("missing az01-ethernet-speed fallback")
+	}
+	for _, forbidden := range []string{"power_save", "iw dev"} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("enginex-debloat must not force Wi-Fi power_save (%q found)", forbidden)
 		}
 	}
 	unit := read(t, root, "etc/systemd/system/enginex-debloat.service")
@@ -165,7 +168,7 @@ func TestOverlayUnitsAndRuntimePolicy(t *testing.T) {
 	}
 }
 
-func TestDebloatRuntimeLeavesIRQsAndSetsWiFiAndEthernet(t *testing.T) {
+func TestDebloatRuntimeLeavesIRQsAndSetsEthernet(t *testing.T) {
 	// Execute the production runtime block with /proc redirected into a fixture
 	// and hardware commands replaced by logging stubs. Never touch host IRQs.
 	// #298: stock places the IRQs and their threads, so the runtime pass leaves them.
@@ -213,17 +216,18 @@ esac
 		}
 	}
 	calls := read(t, root, "calls.log")
-	for _, want := range []string{"az01-ethernet-speed 1000\naz01-ethernet-speed 100\n", "iw dev wlan0 set power_save off"} {
-		if !strings.Contains(calls, want) {
-			t.Fatalf("missing %q in %s", want, calls)
-		}
+	if !strings.Contains(calls, "az01-ethernet-speed 1000\naz01-ethernet-speed 100\n") {
+		t.Fatalf("missing ethernet fallback in %s", calls)
+	}
+	if strings.Contains(calls, "iw") || strings.Contains(calls, "power_save") {
+		t.Fatalf("enginex-debloat must not force Wi-Fi power_save: %s", calls)
 	}
 	if strings.Contains(calls, "taskset") || strings.Contains(calls, "chrt") {
 		t.Fatalf("IRQ threads moved or reprioritised: %s", calls)
 	}
 }
 
-func TestDebloatUsesSuiteOnlyWhenStockIWMissing(t *testing.T) {
+func TestDebloatNeverForcesWiFiPowerSaveOff(t *testing.T) {
 	script := read(t, "../../rootfs-overlay", "usr/local/bin/enginex-debloat")
 	start := strings.LastIndex(script, "if [ \"$runtime\" = 1 ]; then")
 	for _, stock := range []bool{true, false} {
@@ -243,12 +247,8 @@ func TestDebloatUsesSuiteOnlyWhenStockIWMissing(t *testing.T) {
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%v: %s", err, out)
 			}
-			want := "iw dev wlan0 set power_save off\n"
-			if !stock {
-				want = "enginex-suite-exec " + want
-			}
-			if got := read(t, root, "calls"); got != want {
-				t.Fatalf("got %q want %q", got, want)
+			if blob, err := os.ReadFile(filepath.Join(root, "calls")); err == nil && len(blob) != 0 {
+				t.Fatalf("unexpected iw/power_save calls: %q", blob)
 			}
 		})
 	}

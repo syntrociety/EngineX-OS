@@ -146,7 +146,7 @@ sub("/run/systemd/system/engine.service.d", "@DROPIN@")
 sub("/run/systemd/system/", f"{tmp}/units/")
 sub("/run/systemd/system", f"{tmp}/units")
 sub("@DROPIN@", dropin_dir)
-sub("Wants=enginex-stream-sync.service${rb_bridge_on:+ enginex-rb-bridge.service}${deemixd_on:+ enginex-deemixd.service} engine-guardian.service\n", "")
+sub("Wants=enginex-stream-sync.service engine-guardian.service\n", "")
 sub("engine-ui-guard service /usr/Engine/Scripts/runengine",
     f"engine-ui-guard service {tmp}/mock-runengine.sh {tmp} {tmp}/new-activator-wrapper.sh")
 sub("/usr/Engine/Scripts/engine", f"{tmp}/no-vendor-engine-script")
@@ -159,11 +159,12 @@ sub("\nleave_old_names\n", "\n: # leave_old_names: test_data_bundle.py covers it
 sub("$bundle_dir/boot-activate.sh --restore-tz", f"{dst} --restore-tz")
 sub("/run/systemd/timesyncd.conf.d/10-enginex-ntp.conf", f"{tmp}/ntp.conf")
 sub("/run/systemd/timesyncd.conf.d", f"{tmp}/ntp.d")
+sub("/run/udev/rules.d", f"{tmp}/udev")
 sub("/run/enginex", f"{tmp}/run-enginex")
 sub("accounts=${ENGINEX_STREAMING_ACCOUNTS:-/data/StreamingAccounts.json}", f"accounts={tmp}/data/StreamingAccounts.json")
 sub('systemctl restart --no-block $services || :', ":")
-sub('[ -n "$rb_bridge_on" ] || systemctl stop --no-block enginex-rb-bridge.service 2>/dev/null || :', ":")
-sub('[ -n "$deemixd_on" ] || systemctl stop --no-block enginex-deemixd.service 2>/dev/null || :', ":")
+sub('systemctl start --no-block enginex-data-grow.service || :', ":")
+sub("systemctl stop enginex-rb-bridge.service enginex-deemixd.service 2>/dev/null || :", ":")
 sub('[ "$timesyncd_changed" = 0 ] || systemctl restart --no-block systemd-timesyncd.service || :', ":")
 sub('pgrep -x "enginex-suite|$legacy_suite" 2>/dev/null', ":")
 sub("engine.service", unit)
@@ -191,6 +192,7 @@ export ENGINEX_ZONEINFO_DIR="$TMP/zoneinfo"
 export ENGINEX_PRODUCT_CODE_FILE="$TMP/product-code"
 export ENGINEX_TZ_NEWER_MARKER="$TMP/tz-newer"
 export ENGINEX_TIMESYNC_LIB_DIR="$TMP/missing-var-lib"
+export ENGINEX_UDEV_RUN_DIR="$TMP/udev"
 exec "$TMP/isolated-boot-activate.sh"
 EOF
 chmod 0755 "$TMP/new-activator-wrapper.sh"

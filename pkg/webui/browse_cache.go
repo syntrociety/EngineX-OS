@@ -20,10 +20,10 @@ const (
 	browseTTL         = 2 * time.Minute
 	browseStale       = 24 * time.Hour
 	browseRetry       = 5 * time.Second
-	browseEntryBytes  = 8 << 20
-	browseMemoryBytes = 32 << 20
+	browseEntryBytes  = 2 << 20
+	browseMemoryBytes = 4 << 20
 	browseDiskBytes   = 64 << 20
-	browseEntries     = 128
+	browseEntries     = 64
 )
 
 // Only metadata crosses this boundary. Providers, cookies, tokens, audio URLs,
@@ -64,6 +64,8 @@ type browseCache struct {
 	flights    map[string]*browseFlight
 	gen        map[string]uint64
 	bytes      int
+	maxBytes   int
+	maxEntries int
 	now        func() time.Time
 	ttl, stale time.Duration
 }
@@ -76,7 +78,7 @@ func newBrowseCache(state string) *browseCache {
 			dir = "/data/enginex/cache/browse-v1"
 		}
 	}
-	c := &browseCache{dir: dir, entries: map[string]*browseEntry{}, flights: map[string]*browseFlight{}, gen: map[string]uint64{}, now: time.Now, ttl: browseTTL, stale: browseStale}
+	c := &browseCache{dir: dir, entries: map[string]*browseEntry{}, flights: map[string]*browseFlight{}, gen: map[string]uint64{}, maxBytes: browseMemoryBytes, maxEntries: browseEntries, now: time.Now, ttl: browseTTL, stale: browseStale}
 	c.pruneDisk()
 	return c
 }
@@ -158,6 +160,29 @@ func (c *browseCache) drop(key string) {
 		c.diskMu.Unlock()
 	}
 }
+
+// clear forgets every entry; a load still running is not stored.
+func (c *browseCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen == nil {
+		c.gen = map[string]uint64{}
+	}
+	for k := range c.entries {
+		c.gen[k]++
+		delete(c.entries, k)
+	}
+	for k := range c.flights {
+		c.gen[k]++
+	}
+	c.bytes = 0
+}
+
+// clearMemory drops all in-memory cached entries while preserving any disk snapshots.
+func (c *browseCache) clearMemory() { c.clear() }
 
 // start is called under mu. A cancelled browser request cannot cancel another
 // browser's shared fetch, or the refresh of a stale page.
@@ -271,7 +296,15 @@ func (c *browseCache) insert(key string, e *browseEntry) {
 	}
 	c.entries[key] = e
 	c.bytes += len(e.data)
-	for c.bytes > browseMemoryBytes || len(c.entries) > browseEntries {
+	maxBytes := c.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = browseMemoryBytes
+	}
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = browseEntries
+	}
+	for c.bytes > maxBytes || len(c.entries) > maxEntries {
 		oldest := ""
 		for k, v := range c.entries {
 			if oldest == "" || v.used.Before(c.entries[oldest].used) {

@@ -18,14 +18,17 @@ import (
 )
 
 type copyUndo struct {
-	OpID            string                      `json:"opID"`
-	Native          map[string]copyFileSnapshot `json:"nativeFiles"`
-	Identity        map[string]json.RawMessage  `json:"identity"`
-	AppliedSettings string                      `json:"appliedSettings"`
-	Settings        copyFileSnapshot            `json:"settings"`
-	Scale           copyFileSnapshot            `json:"scale"`
-	Profile         copyFileSnapshot            `json:"profile"`
-	Role            string                      `json:"role"`
+	OpID               string                      `json:"opID"`
+	Native             map[string]copyFileSnapshot `json:"nativeFiles"`
+	Identity           map[string]json.RawMessage  `json:"identity"`
+	AppliedSettings    string                      `json:"appliedSettings"`
+	AppliedCorePrivate string                      `json:"appliedCorePrivate,omitempty"`
+	AppliedSourcesHash string                      `json:"appliedSourcesHash,omitempty"`
+	BeforeUI           map[string]json.RawMessage  `json:"beforeUI,omitempty"`
+	Settings           copyFileSnapshot            `json:"settings"`
+	Scale              copyFileSnapshot            `json:"scale"`
+	Profile            copyFileSnapshot            `json:"profile"`
+	Role               string                      `json:"role"`
 }
 
 type copyRecord struct {
@@ -86,7 +89,18 @@ func (s *Server) copySnapshot(profile []byte, includeNative bool) (copyUndo, err
 			return copyUndo{}, err
 		}
 	}
-	return copyUndo{AppliedSettings: copyPrivateUIHash(s.loadUI()), Native: native, Settings: settings, Scale: scale, Profile: copyFileSnapshot{Present: true, Mode: 0o600, Bytes: profile}, Role: s.loadUI().FourDeckRole}, nil
+	cur := s.loadUI()
+	return copyUndo{
+		AppliedSettings:    copyPrivateUIHash(cur),
+		AppliedCorePrivate: copyPrivateUIHashCore(cur),
+		AppliedSourcesHash: copySourcesHash(cur),
+		BeforeUI:           copyUIExport(cur),
+		Native:             native,
+		Settings:           settings,
+		Scale:              scale,
+		Profile:            copyFileSnapshot{Present: true, Mode: 0o600, Bytes: profile},
+		Role:               cur.FourDeckRole,
+	}, nil
 }
 
 func (s *Server) restoreCopySnapshot(snap copyUndo) error {
@@ -99,9 +113,21 @@ func (s *Server) restoreCopySnapshot(snap copyUndo) error {
 			}
 		}
 	}
+	var uiErr error
+	if snap.AppliedSourcesHash != "" && copySourcesHash(s.loadUI()) != snap.AppliedSourcesHash && len(snap.BeforeUI) > 0 {
+		// Unrelated source switches or deck share changed sources/webdav/nas after #205:
+		// restore only #205 EngineX preferences while preserving current source switches.
+		var restored uiSettings
+		restored, _, uiErr = copyUIMerge(s.loadUI(), snap.BeforeUI, imagePrefix(deviceCompatible()))
+		if uiErr == nil {
+			uiErr = s.saveUI(restored)
+		}
+	} else {
+		uiErr = restoreCopyFile(filepath.Join(s.uiDir(), "settings.conf"), snap.Settings)
+	}
 	return errors.Join(
 		s.restoreCopyNative(snap.Native),
-		restoreCopyFile(filepath.Join(s.uiDir(), "settings.conf"), snap.Settings),
+		uiErr,
 		restoreCopyFile(uiScaleEnvPath, snap.Scale),
 		restoreCopyFile(s.copyProfilePath(), snap.Profile),
 	)
@@ -157,6 +183,9 @@ func (s *Server) copyPreview(bundle copyBundle, in copyControl) (map[string]any,
 }
 
 func (s *Server) prepareCopy(bundle copyBundle, in copyControl) error {
+	if s.deckSharePullPending() {
+		return errors.New("a login copy is incomplete; undo it before copying settings")
+	}
 	if err := s.copyRestartAllowed(in); err != nil {
 		return err
 	}
@@ -189,6 +218,9 @@ func (s *Server) prepareCopy(bundle copyBundle, in copyControl) error {
 }
 
 func (s *Server) prepareCopyUndo(in copyControl, failedImport bool) error {
+	if s.deckSharePullPending() {
+		return errors.New("a login copy is incomplete; undo it before copying settings")
+	}
 	if err := s.copyRestartAllowed(in); err != nil {
 		return err
 	}
@@ -217,7 +249,7 @@ func (s *Server) prepareCopyUndo(in copyControl, failedImport bool) error {
 	s.uiMu.Lock()
 	current := s.loadUI()
 	s.uiMu.Unlock()
-	if !failedImport && copyPrivateUIHash(current) != snap.AppliedSettings {
+	if !failedImport && copyPrivateUIChanged(current, snap) {
 		return errors.New("local role or account settings changed after the copy; undo is unavailable")
 	}
 
@@ -300,7 +332,7 @@ func (s *Server) settingsCopyPrestart(w http.ResponseWriter, r *http.Request) {
 			name = "candidate-undo.json"
 		}
 		err = s.readCopyJSON(name, &snap)
-		if err == nil && copyPrivateUIHash(s.loadUI()) != snap.AppliedSettings {
+		if err == nil && copyPrivateUIChanged(s.loadUI(), snap) {
 			op.Phase, op.Error = "failed", "local role or account settings changed before Engine exited"
 			err = s.writeCopyJSON("operation.json", op)
 			fail(w, 409, errors.Join(errors.New(op.Error), err))
@@ -598,6 +630,45 @@ func copyPrivateUIHash(settings uiSettings) string {
 	}
 	b, _ = json.Marshal(values)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+func copyPrivateUIHashCore(settings uiSettings) string {
+	b, _ := json.Marshal(settings)
+	var values map[string]json.RawMessage
+	_ = json.Unmarshal(b, &values)
+	for key := range values {
+		if copyUIAllowed(key) {
+			delete(values, key)
+		}
+	}
+	delete(values, "sources")
+	delete(values, "webdav")
+	delete(values, "nas")
+	delete(values, "webdavOn")
+	delete(values, "nasOn")
+	delete(values, "linkedServers")
+	b, _ = json.Marshal(values)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+func copySourcesHash(settings uiSettings) string {
+	b, _ := json.Marshal(struct {
+		Sources []string `json:"sources"`
+		WebDAV  string   `json:"webdav"`
+		NAS     string   `json:"nas"`
+	}{
+		Sources: settings.Sources,
+		WebDAV:  settings.WebDAVSwitch,
+		NAS:     settings.NASSwitch,
+	})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+func copyPrivateUIChanged(current uiSettings, snap copyUndo) bool {
+	if snap.AppliedCorePrivate != "" {
+		return copyPrivateUIHashCore(current) != snap.AppliedCorePrivate
+	}
+	return copyPrivateUIHash(current) != snap.AppliedSettings
 }
 
 func sameCopyIdentity(a, b map[string]json.RawMessage) bool {

@@ -12,7 +12,7 @@ import (
 
 	"github.com/Cd1s/EngineX-OS/internal/testfixture"
 	"github.com/Cd1s/EngineX-OS/pkg/bridge"
-	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
+	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
 )
 
 // The hook stops the job under this name before an eject (edisksd_hook.c import_unit,
@@ -23,19 +23,13 @@ func TestImportUnitMatchesTheHook(t *testing.T) {
 	}
 }
 
-// #301: a first import the mount's time cannot hold goes on in a job, at idle priority.
+// #301: what a mount window leaves to do goes on in a job, at idle priority. The first insert's
+// window writes rows and lists; cues, grids and waveforms are the job's.
 func TestMountPathStartsTheBackgroundImport(t *testing.T) {
 	status := filepath.Join(t.TempDir(), "preparing")
 	t.Setenv("ENGINEX_USB_PREPARING_PATH", status)
 	root := t.TempDir()
 	testfixture.Export(t, root)
-	// An export too large to read while the mount waits (64 MB, sparse): the stage waits for its job.
-	if err := os.Truncate(filepath.Join(root, "PIONEER", "rekordbox", "export.pdb"), 64<<20); err != nil {
-		t.Fatal(err)
-	}
-	if r, err := bridge.ConvertAtMount(context.Background(), root, enginedb.Options{}, false); err != nil || !r.Background {
-		t.Fatalf("first mount: %+v %v", r, err)
-	}
 	var started []string
 	old := startImport
 	startImport = func(mount string) error { started = append(started, mount); return nil }
@@ -44,7 +38,7 @@ func TestMountPathStartsTheBackgroundImport(t *testing.T) {
 	if err := RBBridge([]string{"--mount-path", root}, &out); err != nil {
 		t.Fatal(err)
 	}
-	var r enginedb.Result
+	var r bridge.MountResult
 	if err := json.Unmarshal(out.Bytes(), &r); err != nil || !r.Background {
 		t.Fatalf("result %q %v", &out, err)
 	}
@@ -65,7 +59,7 @@ func TestStartImportRunsAnIdleSystemdUnit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	if err := startImport("/media/REKORDBOX"); err != nil {
+	if err := systemdStartImport("/media/REKORDBOX"); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(log)
@@ -74,7 +68,7 @@ func TestStartImportRunsAnIdleSystemdUnit(t *testing.T) {
 	}
 	args := strings.Split(strings.TrimSpace(string(b)), "\n")
 	for _, want := range []string{"--unit=enginex-rb-import-2531a9d305fa8897.service", "--collect", "--no-block",
-		"--slice=enginex-background.slice", "--nice=19", "--property=CPUSchedulingPolicy=idle", "--property=IOSchedulingClass=idle"} {
+		"--slice=enginex-background.slice", "--property=CPUAffinity=3", "--nice=19", "--property=CPUSchedulingPolicy=idle", "--property=IOSchedulingClass=idle"} {
 		if !strings.Contains("\n"+string(b), "\n"+want+"\n") {
 			t.Fatalf("missing %s in %q", want, args)
 		}
@@ -126,5 +120,50 @@ func TestImportStatusWaitingStaysUntilDone(t *testing.T) {
 	rep.Refresh()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("status after done: %v", err)
+	}
+}
+
+// A stick without an export and without a snapshot has nothing to fill: the job ends quietly,
+// with no error for the browser and no remount. A stick with an export that no window converted
+// (a window left a big export to the job, or was stopped before it saved a snapshot) gets its
+// library from the job: the next library, and one remount that swaps it in.
+func TestImportJobWithoutASnapshot(t *testing.T) {
+	oldMounted, oldLock, oldRemount := mounted, importLock, startRemount
+	mounted = func(string) bool { return true }
+	importLock = filepath.Join(t.TempDir(), "lock")
+	remounts := 0
+	startRemount = func(string) error { remounts++; return nil }
+	defer func() { mounted, importLock, startRemount = oldMounted, oldLock, oldRemount }()
+	t.Setenv(rbstate.StageEnv, t.TempDir())
+	t.Setenv("ENGINEX_RB_PRIORITY_DIR", t.TempDir())
+	status := filepath.Join(t.TempDir(), "status")
+	t.Setenv("ENGINEX_USB_PREPARING_PATH", status)
+	empty := t.TempDir()
+	if err := runImportJob(context.Background(), empty); err != nil || remounts != 0 {
+		t.Fatalf("job on a stick without an export: %v, %d remounts", err, remounts)
+	}
+	if _, err := os.Stat(status + ".err"); !os.IsNotExist(err) {
+		t.Fatalf("an error was left for the browser: %v", err)
+	}
+	root := t.TempDir()
+	testfixture.Export(t, root)
+	ctx, cancel := context.WithCancel(context.Background())
+	startRemount = func(string) error { remounts++; cancel(); return nil } // the hook stops the job at the remount
+	if err := runImportJob(ctx, root); err != nil || remounts != 1 {
+		t.Fatalf("job on a stick no window converted: %v, %d remounts", err, remounts)
+	}
+	db := filepath.Join(root, "Engine Library", "Database2")
+	if _, err := os.Stat(filepath.Join(db, "m.db")); !os.IsNotExist(err) {
+		t.Fatalf("the job wrote the stick's library itself: %v", err)
+	}
+	res, err := bridge.ConvertAtMount(context.Background(), root, bridge.MountOptions{Publish: true})
+	if err != nil || res.Pending.Rows != 0 || res.Pending.Lists {
+		t.Fatalf("the window of the remount: %+v, %v", res, err)
+	}
+	if h, err := rbstate.ReadHeader(db); err != nil || h.Tracks != 5 {
+		t.Fatalf("after the swap: %+v, %v", h, err)
+	}
+	if _, err := os.Stat(status + ".err"); !os.IsNotExist(err) {
+		t.Fatalf("an error was left for the browser: %v", err)
 	}
 }

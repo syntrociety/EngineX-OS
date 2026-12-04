@@ -19,6 +19,8 @@ migrate_stems
 install -d -m 755 /opt/enginex-stems
 install -m 755 "$staging/enginex-stemsd" /opt/enginex-stems/enginex-stemsd
 install -m 644 "$staging/worker.py" /opt/enginex-stems/worker.py
+# #197: Engine's stems encode on this host when a deck asks; without it (or PyAV) the deck encodes as before.
+[ ! -f "$staging/engine_aac.py" ] || install -m 644 "$staging/engine_aac.py" /opt/enginex-stems/engine_aac.py
 install -d -m 700 /etc/enginex-stems
 /usr/bin/python3 - <<'PY'
 import os,secrets
@@ -51,6 +53,8 @@ if [ "$mode" = demucs ]; then
  apt-get install -y -qq python3-venv
  [ -x "$venv/bin/python3" ] || python3 -m venv "$venv"
  py=$venv/bin/python3
+ # Debian 12's bundled pip 23.0.1 rejects typing_extensions wheel metadata against PyTorch's index.
+ "$py" -m pip install -q --upgrade pip || :
  indexes=cpu
  if [ "$gpu" = yes ]; then
   caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null) || caps=
@@ -74,9 +78,14 @@ if [ "$mode" = demucs ]; then
  failure=
  if [ -z "${index:-}" ]; then
   failure='Could not install PyTorch wheels for Stems'
- elif ! "$py" -m pip install demucs; then
+ # demucs 4.1+ depends on sphn, which has no linux/arm64 wheel on PyPI and fails compiling audiopus_sys
+ # under CMake 4; PIP_ONLY_BINARY=sphn keeps demucs 4.1+ where wheels exist and lets pip resolve 4.0.1 elsewhere.
+ # worker.py imports numpy and scipy inside the isolated venv (avoiding apt/pip BLAS conflicts on Debian 12).
+ elif ! PIP_ONLY_BINARY=sphn "$py" -m pip install demucs || ! "$py" -m pip install numpy scipy; then
   failure='Could not install Demucs for Stems'
  fi
+ # #197: PyAV lets this host also encode the stems for the deck; without it the deck encodes them as before.
+ [ -n "$failure" ] || "$py" -m pip install av || echo 'PyAV unavailable; decks encode the stems themselves' >&2
  if [ -n "$failure" ]; then
   if [ "$requested_mode" != auto ]; then
    echo "$failure" >&2
@@ -88,6 +97,17 @@ if [ "$mode" = demucs ]; then
 fi
 if [ "$mode" = demucs ]; then
  mkdir -p "$(dirname "$dropin")"
+ cpu_threads=1
+ if command -v getconf >/dev/null 2>&1; then
+  cpu_threads=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+ elif command -v nproc >/dev/null 2>&1; then
+  cpu_threads=$(nproc 2>/dev/null || echo 1)
+ fi
+ case "$cpu_threads" in
+  ''|*[!0-9]*) cpu_threads=1 ;;
+ esac
+ [ "$cpu_threads" -lt 1 ] && cpu_threads=1
+ [ "$cpu_threads" -gt 8 ] && cpu_threads=8
  {
   cat <<'UNIT'
 [Service]
@@ -95,6 +115,7 @@ ExecStart=
 ExecStart=/opt/enginex-stems/enginex-stemsd -listen 127.0.0.1:6596 -token-file %d/token -worker /opt/enginex-stems/worker.py -python /opt/enginex-stems/venv/bin/python3 -backend demucs
 StateDirectory=enginex-stems
 Environment=TORCH_HOME=/var/lib/enginex-stems/cache
+Environment=HF_HOME=/var/lib/enginex-stems/cache
 ReadWritePaths=-/var/lib/enginex-stems/cache
 ExecStartPre=/opt/enginex-stems/venv/bin/python3 -c 'from demucs.pretrained import get_model; get_model("htdemucs")'
 ExecStartPre=-/bin/sh -c 'status=$$(/opt/enginex-stems/venv/bin/python3 /opt/enginex-stems/worker.py --cuda-check) || status="the CUDA check failed"; echo "Stems CUDA: $$status"'
@@ -103,6 +124,9 @@ MemoryMax=8G
 TasksMax=128
 CPUQuota=800%
 UNIT
+  if [ "$index" = cpu ]; then
+   printf 'Environment=STEMS_TORCH_THREADS=%s\n' "$cpu_threads"
+  fi
   if [ "$index" != cpu ]; then
    # DeviceAllow accepts globs in character device classes, not /dev paths.
    cat <<'UNIT'

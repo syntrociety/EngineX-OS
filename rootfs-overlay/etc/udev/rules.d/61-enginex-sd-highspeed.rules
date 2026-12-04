@@ -1,0 +1,3 @@
+# Retry RK3288 SD High Speed setup if the SD host or removable SD card enumerates late or is hot-inserted.
+SUBSYSTEM=="mmc_host", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}+="enginex-sd-highspeed.service"
+SUBSYSTEM=="block", ACTION=="add", KERNEL=="mmcblk[0-9]", ENV{DEVTYPE}=="disk", ATTRS{type}=="SD", TAG+="systemd", ENV{SYSTEMD_WANTS}+="enginex-sd-highspeed.service"

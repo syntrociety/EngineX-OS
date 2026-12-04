@@ -38,6 +38,7 @@ var hookFeatures = []hookFeature{
 	{Name: "deemixd", Group: "streaming", Reboot: true, Service: true, About: "EngineX service: Deezer download queue for the console's Deezer jobs and Deezer tracks loaded through the gateway"},
 	{Name: "apple-music", Group: "streaming", About: "unlocks Engine's built-in Apple Music source"},
 	{Name: "stems", Group: "engine", About: "Stems unlocked, Stems list, EngineX stems-processor (local/LAN/relay)"},
+	{Name: "stems-encode", Group: "engine", About: "#197: a LAN renderer that also encodes the stems hands Engine its packets, so the deck does not encode them (Engine still writes the file)"},
 	{Name: "bluetooth", Group: "engine", About: "config: hasBluetooth / send Bluetooth to assignment"},
 	{Name: "stems-eq", Group: "engine", About: "#152: 3-band Stems level EQ (ChannelStrip)"},
 	{Name: "sweep-fx", Group: "engine", About: "#166: full Sweep FX choice on Mixstream consoles"},
@@ -45,13 +46,15 @@ var hookFeatures = []hookFeature{
 	{Name: "rec-streaming", Group: "engine", About: "#206: load and record streaming tracks during a recording"},
 	{Name: "aux-input", Group: "engine", About: "#171: AUX/MIC2 input and mixer menu of the SC LIVE 4"},
 	{Name: "four-deck", Group: "engine", About: "#49: 4-deck layout on players, MASTER rule for shadow decks (Gen-1 5.3.0)"},
+	{Name: "instant-double", Group: "engine", About: "#336 S17: treat missing or zero remote TrackLength as unknown on multi-unit Instant Double so local/Link tracks do not false-trigger Streaming quality mismatch"},
 	{Name: "limiter-menu", Group: "engine", About: "shows the hidden stock Master Limiter menu"},
 	{Name: "filesystems", Group: "drives", About: "unknown file systems and HFS+ allowed, config disableHfsPlus=0"},
 	{Name: "readonly-sticks", Group: "drives", About: "write-protected sticks are not ejected or reported read-only"},
 	{Name: "mount-hook", Group: "drives", Reboot: true, Gen2: true, About: "edisksd preload: converts rekordbox exports and repairs Engine libraries on sticks"},
 	{Name: "internal-heal", Group: "drives", About: "engine-guardian before each Engine start: the internal library's m.db without reserved page bytes (Engine 5.3.0 cannot attach other libraries otherwise)"},
-	{Name: "dsp-guards", Group: "audio", About: "21 DSP guards and the master chain: Fader Echo, Pioneer FX, Hi-Fi Output, Auto-Gain, Soft Clipper, Live Stream tap"},
-	{Name: "hifi-output", Group: "audio", Needs: []string{"dsp-guards"}, About: "#172: 48->96 kHz Hermite output roll-off compensation before the soft limiter on Gen-1 players (SC5000/SC6000)"},
+	{Name: "drive-protect", Group: "drives", About: "Engine's own copy of a loaded local track: keeps a /data headroom (min(256 MiB, a quarter of /data)) and skips its per-2-MiB fdatasync; after Eject anyway a deck that plays from a complete copy of its track (up to 150 MiB) keeps playing; Link tracks untouched; off = factory firmware behavior"},
+	{Name: "dsp-guards", Group: "audio", About: "21 DSP guards and the master chain: Fader Echo, Pioneer FX, Auto-Gain, Soft Clipper, Live Stream tap"},
+	{Name: "phono-out", Group: "audio", Needs: []string{"dsp-guards"}, About: "Native inverse-RIAA PHONO output for Gen-1 standalone players (SC5000/SC6000)"},
 	{Name: "reverb-tail", Group: "audio", About: "#207: the stock Reverb (Classic) decays up to about 28 s above 82 % of its knob, all-in-ones only"},
 	{Name: "alsa-timestamp", Group: "audio", About: "ALSA time stamps GETTIMEOFDAY -> MONOTONIC_RAW"},
 	{Name: "thread-tuning", Group: "audio", About: "Engine background threads and OfflineAnalyzer at lower priority, off CPU 1/2"},
@@ -123,6 +126,9 @@ func engineAliveIn(proc string, pid int) bool {
 	}
 	return filepath.Base(argv0) == "Engine"
 }
+
+// HookDisablePath returns the active hook-disable.conf path.
+func HookDisablePath() string { return hookDisablePath }
 
 // HookFeatureOff reports whether hook-disable.conf switches name off. stream-sync
 // asks it for the services it starts itself (first generation: deemixd).
@@ -421,6 +427,11 @@ func (s *Server) handleHookFeatures(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("stream-sync: hook features off: %s", strings.Join(off, ","))
+	s.uiMu.Lock()
+	ui := s.loadUI()
+	s.uiMu.Unlock()
+	s.syncSpotifyMDNS(ui)
+	s.notifyHookFeaturesChange()
 	v := s.hookFeaturesView()
 	v.RebootNeeded = v.RebootNeeded || rebootChanged
 	if in.Restart && !v.RebootNeeded {

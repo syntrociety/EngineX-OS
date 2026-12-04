@@ -100,7 +100,7 @@ def unpack_tree(image, work):
                    check=True, stdout=subprocess.DEVNULL)
     tree = work / 'tree'
     tree.mkdir()
-    # The whole root: 5.3.0 Engine stops before registering its QML without /etc and /usr/share.
+    # The whole root: Engine stops before registering its QML without /etc and /usr/share.
     subprocess.run(['debugfs', '-R', 'rdump / %s' % tree, str(out / 'rootfs.ext2')],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     (out / 'rootfs.ext2').unlink()
@@ -133,9 +133,9 @@ def main(argv=None):
                 if path in files and files[path] != body:
                     raise SystemExit('conflicting resource ' + path)
                 files[path] = body
-        # 5.0.4 names the deck skin Skins/EmbeddedCommon, 5.3.0 Skins/Embedded.
-        if not any(p.startswith('Skins/Embedded') and p.endswith('.qml') for p in files):
-            raise SystemExit('no Skins/Embedded* QML captured; Engine did not register its QML:\n' + log)
+        # The deck skin of the 5.4.0 base (build_packs.ROOT).
+        if not any(p.startswith('Skins/Embedded/') and p.endswith('.qml') for p in files):
+            raise SystemExit('no Skins/Embedded/ QML captured; Engine did not register its QML:\n' + log)
         for path, body in files.items():
             dest = a.out / safe_rel(path)
             dest.parent.mkdir(parents=True, exist_ok=True)

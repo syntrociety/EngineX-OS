@@ -34,6 +34,7 @@ Close	关闭	關閉	Cerrar
 Cloud	云端	雲端	Nube
 Collection	曲库	曲庫	Colección
 Comment	备注	備註	Comentario
+Edit %1	编辑 %1	編輯 %1	Editar %1
 Computer Mode	电脑模式	電腦模式	Modo ordenador
 Confirm	确认	確認	Confirmar
 Connect New Sources	连接新来源	連接新來源	Conectar nuevas fuentes
@@ -99,6 +100,8 @@ Key Sync Mode	调性同步模式	調性同步模式	Modo Key Sync
 LOG IN	登录	登入	INICIAR SESIÓN
 LOG OUT	退出登录	登出	CERRAR SESIÓN
 Label	厂牌	廠牌	Sello
+Metadata edit was not saved	元数据修改未保存	中繼資料修改未儲存	No se guardó la edición de metadatos
+Queued until the drive is inserted	已排队，插入磁盘后写入	已排隊，插入磁碟後寫入	En cola hasta insertar la unidad
 Large	大	大	Grande
 Legal	法律信息	法律資訊	Legal
 Lighting	灯光	燈光	Iluminación
@@ -262,6 +265,12 @@ Streaming Quality	流媒体音质	串流音質	Calidad de streaming
 NetEase Download	网易云下载方式	網易雲下載方式	Descarga de NetEase
 Official	官方直下	官方直下	Oficial
 Deemix First	Deemix 优先	Deemix 優先	Deemix primero
+Spotify Audio Source	Spotify 音源	Spotify 音源	Fuente de audio de Spotify
+NetEase	网易云	網易雲	NetEase
+Stems Processing	Stems 分轨方式	Stems 分軌方式	Procesamiento de Stems
+LAN Computer	局域网电脑	區域網路電腦	Ordenador LAN
+Server	服务器	伺服器	Servidor
+On Deck	本机分轨	本機分軌	En reproductor
 Scan with your phone camera.	用手机相机扫码	用手機相機掃碼	Escanea con la cámara de tu teléfono.
 Low	低	低	Baja
 High	高	高	Alta
@@ -269,7 +278,6 @@ Max	最高	最高	Máxima
 OmniSource (Drives in Streaming)	OmniSource（在流媒体中显示 U 盘/SD）	OmniSource（在串流中顯示 USB/SD）	OmniSource (unidades en streaming)
 Master Soft Clipper	0dB 防破音软限幅	0dB 防破音軟限幅	Soft Clipper master
 Auto-Gain	自动增益	自動增益	Ganancia automática
-Hi-Fi Output	Hi-Fi 高频补偿输出	Hi-Fi 高頻補償輸出	Salida Hi-Fi
 Pro DJ Link	Pro DJ Link	Pro DJ Link	Pro DJ Link
 Remote Load (LAN API)	远程加载（局域网 API）	遠端載入（區域網路 API）	Carga remota (API LAN)
 Lossless	无损	無損	Sin pérdidas
@@ -306,7 +314,7 @@ Version: ${version}	版本：${version}	版本：${version}	Versión: ${version}
 Prepare	准备	準備	Preparar
 The QR code expired.	二维码已过期。	QR Code 已過期。	El código QR ha caducado.
 Tap for a new QR code	点这里换一个新二维码	點這裡換一個新 QR Code	Toca para obtener un nuevo código QR
-4-Deck Role	四轨角色	四軌角色	Rol de 4 decks
+Deck Role	碟轨角色	碟軌角色	Rol de deck
 Auto	自动	自動	Automático
 Turn Off	关机	關機	Apagar
 Power	电源	電源	Energía
@@ -327,7 +335,10 @@ Upfader	竖推	豎推	Upfader
 All	全部	全部	Todos
 Pad LED Brightness	打击垫亮度	打擊墊亮度	Brillo LED de pads
 Dual-Column Browser	双栏浏览	雙欄瀏覽	Navegador de dos columnas
+Track lists show Genre for every sort, or Year, Date Added or Comment when sorted by it	曲目列表在任何排序下都显示流派；按年份、添加日期或备注排序时显示该项	曲目列表在任何排序下都顯示曲風；依年份、新增日期或備註排序時顯示該項	Las listas de pistas muestran el género con cualquier orden, o el año, la fecha de adición o el comentario al ordenar por ellos
 Beat Jump Pad Bank	节拍跳跃打击垫	節拍跳躍打擊墊	Banco de pads Beat Jump
+Shift + LOOP: Pad 1 jumps back, Pad 2 jumps forward	Shift + LOOP：打击垫 1 向后跳拍，打击垫 2 向前跳拍	Shift + LOOP：打擊墊 1 向後跳拍，打擊墊 2 向前跳拍	Shift + LOOP: el pad 1 salta hacia atrás, el pad 2 hacia delante
+On-screen pads: Jump −, Jump +, ½ and ×2	屏幕打击垫：跳拍 −、跳拍 +、½ 和 ×2	螢幕打擊墊：跳拍 −、跳拍 +、½ 和 ×2	Pads en pantalla: Salto −, Salto +, ½ y ×2
 Swap Loop / Beat Jump	互换循环 / 节拍跳跃	互換循環 / 節拍跳躍	Intercambiar Loop / Beat Jump
 Reverse Jog Wheel	反转转盘方向	反轉轉盤方向	Invertir rueda jog
 Reverse Left Jog Wheel	反转左侧转盘方向	反轉左側轉盤方向	Invertir rueda jog izquierda
@@ -351,8 +362,6 @@ On-deck stems (basic quality): %1 only offers hpss, which is not used.	本机分
 For high-quality stems, that computer needs the htdemucs model.	如需高音质分轨，该电脑需要安装 htdemucs 模型。	如需高音質分軌，該電腦需要安裝 htdemucs 模型。	Para stems de alta calidad, ese ordenador necesita el modelo htdemucs.
 ~%1 min	约 %1 分钟	約 %1 分鐘	~%1 min
 <1 min	不到 1 分钟	不到 1 分鐘	<1 min
-Both decks are playing. Free one deck, then tap Stems again	两台都在播放，空出一台再点 Stems	兩台都在播放，空出一台再點 Stems	Los dos decks están sonando. Libera uno y vuelve a pulsar Stems
-All decks are playing. Free one deck, then tap Stems again	所有碟机都在播放，空出一台再点 Stems	所有碟機都在播放，空出一台再點 Stems	Todos los decks están sonando. Libera uno y vuelve a pulsar Stems
 Download failed	下载失败	下載失敗	Descarga fallida
 Stem	分轨 Stems	分軌 Stems	Separar
 Cue Countdown	热标拍数倒数	熱標拍數倒數	Cuenta atrás de Cue
@@ -370,9 +379,16 @@ All CDJ Mode: no track is loaded for any source (CDJ / Pro DJ Link view)	全部 
 All Engine Mode	全部 Engine 模式	全部 Engine 模式	Modo todo Engine
 All CDJ Mode	全部 CDJ 模式	全部 CDJ 模式	Modo todo CDJ
 All Engine Mode: no CDJ waveform on Line In	全部 Engine 模式下 Line In 不显示 CDJ 波形	全部 Engine 模式下 Line In 不顯示 CDJ 波形	Modo todo Engine: sin forma de onda de CDJ en la entrada de línea
+Pro DJ Link is off: no CDJ waveform	Pro DJ Link 未开启：不显示 CDJ 波形	Pro DJ Link 未開啟：不顯示 CDJ 波形	Pro DJ Link desactivado: sin forma de onda de CDJ
+Show Console	显示一体机	顯示一體機	Mostrar consola
+Show Console: the loaded decks of a linked console appear in this player's free lanes; display only	显示一体机：联机一体机已载入曲目的碟轨，会显示在本机空闲的波形区；仅显示，不会载入	顯示一體機：聯機一體機已載入曲目的碟軌，會顯示在本機空閒的波形區；僅顯示，不會載入	Mostrar consola: los decks cargados de una consola vinculada aparecen en los carriles libres de este reproductor; solo visualización
+Console deck	一体机碟轨	一體機碟軌	Deck de consola
+Share Decks	共享碟轨	共享碟軌	Compartir decks
+Share Decks: a linked console set to Line In shows this player's deck on a channel whose input is Line or AUX; display only, sent only while it asks	共享碟轨：联机视图设为线路输入的联机一体机，会在输入为 Line 或 AUX 的通道上显示本机的碟轨；仅显示，仅在一体机请求时发送	共享碟軌：聯機視圖設為線路輸入的聯機一體機，會在輸入為 Line 或 AUX 的通道上顯示本機的碟軌；僅顯示，僅在一體機請求時傳送	Compartir decks: una consola vinculada en Entrada de línea muestra el deck de este reproductor en un canal con entrada Line o AUX; solo visualización, se envía solo cuando lo pide
 Downloading	正在下载	正在下載	Descargando
 Loading	正在加载	正在載入	Cargando
 Waiting for source analysis	等待源碟机分析波形	等待來源碟機分析波形	Esperando el análisis de la fuente
+No source analysis yet; stopped waiting.	源碟机暂无分析数据，已停止等待。	來源碟機暫無分析資料，已停止等待。	Sin análisis de la fuente aún; se dejó de esperar.
 Failed to open file within appropriate time.	未能在规定时间内打开文件。	未能在規定時間內開啟檔案。	No se pudo abrir el archivo a tiempo.
 Could not load via network.	无法通过网络加载。	無法透過網路載入。	No se pudo cargar por la red.
 Retrying…	正在重试…	正在重試…	Reintentando…
@@ -631,6 +647,8 @@ No paired player	未连接配对碟机	未連接配對碟機	Sin reproductor emp
 Linked View	联机视图	聯機視圖	Vista vinculada
 Single / Dual layer: Shift + Layer, or Layout > PERFORMANCE LAYOUT > Deck Layout	单层 / 双层：Shift + Layer，或 布局 > 演出布局 > 碟机排列	單層 / 雙層：Shift + Layer，或 版面 > 演出配置 > 碟機排列	Simple / Doble: Shift + Layer, o Disposición > DISPOSICIÓN DE ACTUACIÓN > Disposición de decks
 Stock	原厂	原廠	Original
+Linked player	联机碟机	聯機碟機	Reproductor vinculado
+Line In: a linked player is shown on a channel while its input is Line or AUX; nothing is loaded and no deck is taken	线路输入：通道输入为 Line 或 AUX 时，该通道显示联机的碟机；不载入任何曲目，也不占用碟机	線路輸入：通道輸入為 Line 或 AUX 時，該通道顯示聯機的碟機；不載入任何曲目，也不佔用碟機	Entrada de línea: un reproductor vinculado se muestra en un canal mientras su entrada es Line o AUX; no se carga nada ni se ocupa ningún deck
 Preparing USB…	正在准备 USB…	正在準備 USB…	Preparando el USB…
 Loading USB…	U盘载入中…	隨身碟載入中…	Cargando USB…
 Loading SD card…	SD 卡载入中…	SD 卡載入中…	Cargando tarjeta SD…
@@ -788,3 +806,97 @@ Scan to open the console	扫码打开控制台	掃碼開啟控制台	Escanea par
 Scan the QR code at the bottom of About / Update to open the console	可在「关于 / 更新」最下方扫码进入控制台	可在「關於 / 更新」最下方掃碼進入控制台	Escanea el código QR al final de Acerca de / Actualizar para abrir la consola
 Starting…	正在启动…	正在啟動…	Iniciando…
 Error	错误	錯誤	Error
+rekordbox Library View	rekordbox 曲库视图	rekordbox 曲庫檢視	Vista de biblioteca rekordbox
+Three Folders	三个文件夹	三個資料夾	Tres carpetas
+Merged	合并曲库	合併曲庫	Combinada
+Device Library	Device Library	Device Library	Device Library
+OneLibrary	OneLibrary	OneLibrary	OneLibrary
+Merged Library	合并曲库	合併曲庫	Biblioteca combinada
+Applies at next insert	将在下次插入时生效	將在下次插入時生效	Se aplicará al volver a insertar
+WebDAV Servers	WebDAV 服务器	WebDAV 伺服器	Servidores WebDAV
+Edit	编辑	編輯	Editar
+Tap again to remove	再点一次移除	再點一次移除	Toca otra vez para quitar
+Add WebDAV server	添加 WebDAV 服务器	新增 WebDAV 伺服器	Añadir servidor WebDAV
+Edit WebDAV server	编辑 WebDAV 服务器	編輯 WebDAV 伺服器	Editar servidor WebDAV
+Server address	服务器地址	伺服器位址	Dirección del servidor
+Name (optional)	名称（可选）	名稱（選填）	Nombre (opcional)
+Leave empty to keep the saved password	留空则保留已保存的密码	留空則保留已儲存的密碼	Déjala vacía para conservar la contraseña guardada
+Next	下一步	下一步	Siguiente
+This server is already added	这个服务器已经添加过	這個伺服器已經新增過	Este servidor ya está añadido
+No more servers can be added	不能再添加更多服务器	無法再新增更多伺服器	No se pueden añadir más servidores
+Enter the server address with http:// or https://	请填写以 http:// 或 https:// 开头的服务器地址	請填寫以 http:// 或 https:// 開頭的伺服器位址	Escribe la dirección del servidor con http:// o https://
+Could not save the server	未能保存服务器	未能儲存伺服器	No se ha podido guardar el servidor
+This address is not a WebDAV server	这个地址不是 WebDAV 服务器	這個位址不是 WebDAV 伺服器	Esta dirección no es un servidor WebDAV
+NAS Servers	NAS 服务器	NAS 伺服器	Servidores NAS
+Add NAS server	添加 NAS 服务器	新增 NAS 伺服器	Añadir servidor NAS
+Edit NAS server	编辑 NAS 服务器	編輯 NAS 伺服器	Editar servidor NAS
+Enter manually	手动输入	手動輸入	Introducir manualmente
+Enter the server address with smb://	请填写以 smb:// 开头的服务器地址	請填寫以 smb:// 開頭的伺服器位址	Escribe la dirección del servidor con smb://
+Copy logins from another deck	从另一台设备复制登录信息	從另一台裝置複製登入資訊	Copiar inicios de sesión de otro deck
+Undo copied logins	撤销复制的登录信息	復原複製的登入資訊	Deshacer inicios de sesión copiados
+Device code	设备代码	裝置代碼	Código del dispositivo
+Copy	复制	複製	Copiar
+Logins copied	登录信息已复制	登入資訊已複製	Inicios de sesión copiados
+Copy logins failed	复制登录信息失败	複製登入資訊失敗	Error al copiar inicios de sesión
+Previous logins restored	已恢复之前的登录信息	已還原先前的登入資訊	Inicios de sesión anteriores restaurados
+Copied	已复制	已複製	Copiados
+Skipped	已跳过	已略過	Omitidos
+Nothing copied	未复制任何内容	未複製任何內容	No se copió nada
+Show Linked Player	显示联机碟机	顯示聯機碟機	Mostrar reproductor vinculado
+4 waveforms: all four decks	4 条波形：显示全部四个碟轨	4 條波形：顯示全部四個碟軌	4 ondas: los cuatro decks
+2 decks: your deck and the other player's deck	2 轨：本机当前层与另一台碟机的当前轨	2 軌：本機目前層與另一台碟機的目前軌	2 decks: tu deck y el deck del otro reproductor
+4 decks, 2 waveforms	4 轨、2 条波形	4 軌、2 條波形	4 decks, 2 ondas
+2 decks: needs Deck Role Auto, 1 or 2	2 轨需要碟轨角色为自动、1 或 2	2 軌需要碟軌角色為自動、1 或 2	2 decks necesita Rol de deck en Automático, 1 o 2
+Drive Removal Protection	设备拔出保护	儲存裝置拔除保護	Protección al extraer unidad
+This player: Deck %1	本机：碟轨 %1	本機：碟軌 %1	Este reproductor: Deck %1
+Both players are on Deck %1 — change Deck Role on one player	两台碟机同为碟轨 %1 — 请在其中一台更换碟轨角色	兩台碟機同為碟軌 %1 — 請在其中一台更換碟軌角色	Ambos reproductores están en Deck %1 — cambia Rol de deck en uno
+Layer A Output	Layer A 输出模式	Layer A 輸出模式	Salida Layer A
+Layer B Output	Layer B 输出模式	Layer B 輸出模式	Salida Layer B
+Line	Line 线性	Line 線性	Línea
+Phono 2 mV	Phono 2 mV	Phono 2 mV	Phono 2 mV
+Phono 5 mV	Phono 5 mV	Phono 5 mV	Phono 5 mV
+Phono 10 mV	Phono 10 mV	Phono 10 mV	Phono 10 mV
+Phono 20 mV	Phono 20 mV	Phono 20 mV	Phono 20 mV
+Enable PHONO Output	启用 PHONO 唱放输出	啟用 PHONO 唱放輸出	Activar salida PHONO
+Enable PHONO	启用 PHONO	啟用 PHONO	Activar PHONO
+Switch to LINE Output	切回 LINE 全电平输出	切回 LINE 全電平輸出	Cambiar a salida LINE
+Switch to Line	切回 Line	切回 Line	Cambiar a Line
+Connect RCA to mixer PHONO input with amplifier muted first; Safe Mode or stock firmware restores full 2 Vrms Line level!	请先关闭功放再将 RCA 接入混音台 PHONO 输入；安全模式或恢复原厂固件将恢复 2 Vrms Line 全电平输出！	請先關閉功放再將 RCA 接入混音台 PHONO 輸入；安全模式或恢復原廠韌體將恢復 2 Vrms Line 全電平輸出！	Conecta primero el RCA a una entrada PHONO con el amplificador silenciado; ¡el Modo Seguro o el firmware original restauran el nivel Line de 2 Vrms!
+Switch back to full 2 Vrms LINE level? Mute the amplifier or switch to a LINE input first so the mixer PHONO preamp is not overloaded!	切回全电平 2 Vrms LINE 输出？请先静音功放或将 RCA 换回混音台 LINE 输入，避免过载混音台 PHONO 唱放前级！	切回全電平 2 Vrms LINE 輸出？請先靜音功放或將 RCA 換回混音台 LINE 輸入，避免過載混音台 PHONO 唱放前級！	¿Volver a nivel LINE completo de 2 Vrms? ¡Silencia el amplificador o cambia el cable a entrada LINE antes para no sobrecargar el previo PHONO!
+FX Select Popup	效果选择弹窗停留	效果選擇彈窗停留	Ventana de selección FX
+Manual	手动	手動	Manual
+FX Knob Sensitivity	效果旋钮灵敏度	效果旋鈕靈敏度	Sensibilidad perilla FX
+Slowest	极慢	極慢	Muy lento
+Slow	慢	慢	Lento
+Fastest	最快	最快	Muy rápido
+Color FX Button	Color FX 触发按键	Color FX 觸發按鍵	Botón Color FX
+Offline Library	离线曲库	離線曲庫	Biblioteca sin conexión
+All Cached Tracks	全部已缓存曲目	全部已快取曲目	Todas las pistas en caché
+Refresh	刷新	重新整理	Actualizar
+Clear Cache	清空缓存	清除快取	Borrar caché
+Loaded to Deck %1	已加载至碟机 %1	已載入至碟機 %1	Cargada en Deck %1
+No cached tracks yet — play or download tracks from this service to listen offline	暂无已缓存曲目 — 播放或下载该服务的曲目即可离线收听	暫無已快取曲目 — 播放或下載該服務的曲目即可離線收聽	Aún no hay pistas en caché — reproduce o descarga pistas de este servicio para escucharlas sin conexión
+TIDAL (Engine)	TIDAL（原生离线）	TIDAL（原生離線）	TIDAL (Engine)
+EngineX Offline	EngineX 离线曲库	EngineX 離線曲庫	EngineX sin conexión
+Back to EngineX Offline	返回 EngineX 离线曲库	返回 EngineX 離線曲庫	Volver a EngineX sin conexión
+Downloading…	正在下载…	正在下載…	Descargando…
+Offline cache unavailable	离线缓存不可用	離線快取無法使用	Caché sin conexión no disponible
+Deck Bar Quick Action	碟轨栏快捷按钮	碟軌列快捷按鈕	Acción rápida de barra
+Slip	Slip 滑移	Slip 滑移	Slip
+Beat Jump ×1/2 ×2	节拍跳跃 ×1/2 ×2	節拍跳躍 ×1/2 ×2	Beat Jump ×1/2 ×2
+Hide Roll Triplets (1/4T, 1/2T)	隐藏 Roll 三连音（1/4T、1/2T）	隱藏 Roll 三連音（1/4T、1/2T）	Ocultar tresillos de Roll (1/4T, 1/2T)
+Roll pads show straight 1/32 to 4 beats after restart	重启后 Roll 打击垫仅显示 1/32 至 4 拍的常规节拍	重新啟動後 Roll 打擊墊僅顯示 1/32 至 4 拍的常規節拍	Tras reiniciar, los pads de Roll muestran 1/32 a 4 tiempos rectos
+Pad Mode Button 1	打击垫模式按键 1	打擊墊模式按鍵 1	Botón de modo de pad 1
+Pad Mode Button 2	打击垫模式按键 2	打擊墊模式按鍵 2	Botón de modo de pad 2
+Pad Mode Button 3	打击垫模式按键 3	打擊墊模式按鍵 3	Botón de modo de pad 3
+Pad Mode Button 4	打击垫模式按键 4	打擊墊模式按鍵 4	Botón de modo de pad 4
+Hot Cue	Hot Cue 热标	Hot Cue 熱標	Hot Cue
+Saved Loop	Saved Loop 循环	Saved Loop 循環	Loop guardado
+Auto Loop	Auto Loop 自动循环	Auto Loop 自動循環	Auto Loop
+Roll	Roll 滚奏	Roll 滾奏	Roll
+Slicer	Slicer 切片	Slicer 切片	Slicer
+Slicer Loop	Slicer Loop 切片循环	Slicer Loop 切片循環	Slicer Loop
+Sampler	采样器 Sampler	取樣器 Sampler	Sampler
+Beat Jump	节拍跳跃 Beat Jump	節拍跳躍 Beat Jump	Beat Jump
+Slot %1	槽位 %1	槽位 %1	Ranura %1
+Beat FX	节拍效果 Beat FX	節拍效果 Beat FX	Beat FX

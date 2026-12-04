@@ -11,7 +11,7 @@ static int exec_counted(void *db, const char *sql, int (*row)(void *, int, char 
     return sqlite3_exec(db, sql, row, arg, err);
 }
 static const char *db_main(void *db, const char *name) { return sqlite3_db_filename(db, name); }
-static const struct sc_rbx_sqlite sqlite = {exec_counted, db_main};
+static const struct sc_rbx_sqlite sqlite = {exec_counted, db_main, NULL};
 
 static void check_edits(sqlite3 *db, const char *want) {
     sqlite3_stmt *st;
@@ -63,6 +63,36 @@ static int filled(sqlite3 *db) {
 
 // A load through Engine's own SQL: what the hook does before Engine reads the row, with the
 // id in the text (prepare) and, as Engine 5.3.0 does it, bound to "= ?" (bind_int64).
+// Engine's own SQL function; here the size of what it is given, so a test sees the hash it read.
+static void album_art_size(sqlite3_context *ctx, int n, sqlite3_value **v) {
+    (void)n;
+    sqlite3_result_int(ctx, sqlite3_value_bytes(v[0]));
+}
+
+static void write_cover(const char *path, const unsigned char hash[20], const unsigned char *jpeg, size_t n) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite("RBXC1", 1, 5, f) == 5 && fwrite(hash, 1, 20, f) == 20 && fwrite(jpeg, 1, n, f) == n && !fclose(f));
+}
+
+static int pragma_text(sqlite3 *db, const char *sql, const char *want) {
+    sqlite3_stmt *st;
+    assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
+    int same = !strcmp((const char *)sqlite3_column_text(st, 0), want);
+    sqlite3_finalize(st);
+    return same;
+}
+
+static const char *art_row(sqlite3 *db, int id) {
+    static char got[200];
+    sqlite3_stmt *st;
+    char sql[160];
+    snprintf(sql, sizeof sql, "SELECT hex(hash)||'/'||CASE WHEN albumArt IS NULL THEN 'null' ELSE hex(albumArt) END FROM AlbumArt WHERE id=%d", id);
+    assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
+    snprintf(got, sizeof got, "%s", (const char *)sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    return got;
+}
+
 static const char *load(sqlite3 *db) {
     long long track = 0, id = 0;
     return sc_rbx_fill(&sqlite, db, SC_RBX_ANALYSIS_SELECT "16449", -1, &track, &id);
@@ -432,6 +462,64 @@ int main(void) {
     assert(f && fwrite(large, 1, large_n, f) == large_n && !fclose(f));
     free(large);
     assert(!load_bound(cover) && access(cover_path, F_OK));
+
+    // 5.4.0 regular streamed loads (Spotify, Deezer, ...): the gateway touches only
+    // .cover-loading. The cover goes in from the Track row alone, even when Engine has
+    // already analysed the row itself; the Pro DJ Link .bin path is not run.
+    char cover_mark[160];
+    snprintf(cover_mark, sizeof cover_mark, "%s/" SC_RBX_COVER_LOADING, dir);
+    struct timespec aged[2] = {{.tv_sec = time(NULL) - 2 * sc_rbx_window}, {.tv_sec = time(NULL) - 2 * sc_rbx_window}};
+    assert(!utimensat(AT_FDCWD, mark, aged, 0));
+    assert(sqlite3_exec(cover,
+        "UPDATE stm.AlbumArt SET hash='image://streaming/', albumArt=NULL WHERE id=1; UPDATE stm.Track SET albumArtId=1;"
+        "UPDATE stm.PerformanceData SET trackData=X'EE', beatData=X'EE', thirdPartySourceId=7", NULL, NULL, NULL) == SQLITE_OK);
+    write_cover(cover_path, hash, jpeg, sizeof jpeg);
+    statements = 0;
+    assert(!load_bound(cover) && !statements && !access(cover_path, F_OK)); // neither window open: not one statement
+    assert((f = fopen(cover_mark, "w")) && !fclose(f));
+    assert(!load_bound(cover) && access(cover_path, F_OK));
+    assert(!strcmp(art_row(cover, 1), "000102030405060708090A0B0C0D0E0F10111213/FFD8FFE00102"));
+    assert(pragma_text(cover, "SELECT hex(trackData)||'/'||hex(beatData)||'/'||thirdPartySourceId FROM PerformanceData", "EE/EE/7"));
+    // An empty row with 855.bin staged is still not filled without .loading.
+    assert(sqlite3_exec(cover, "UPDATE stm.PerformanceData SET trackData=NULL, beatData=NULL, thirdPartySourceId=NULL", NULL, NULL, NULL) == SQLITE_OK);
+    assert(!load_bound(cover));
+    assert(pragma_text(cover, "SELECT quote(trackData)||'/'||quote(beatData) FROM PerformanceData", "NULL/NULL"));
+
+    // Engine 5.4.0's jog-wheel read: the cover is written at the bind of its own
+    // statement, so the very first GET_ALBUM_ART_SIZE(hash) already sees it.
+    assert(sc_rbx_album_art_bound("SELECT GET_ALBUM_ART_SIZE(hash) FROM AlbumArt WHERE id = ?"));
+    assert(sc_rbx_album_art_bound("  /* art */ select get_album_art_size(hash) from AlbumArt where id = ? ; -- tail\n"));
+    assert(sc_rbx_album_art_bound(SC_RBX_ALBUM_ART_SIZE ";"));
+    assert(!sc_rbx_album_art_bound("SELECT albumArt FROM AlbumArt WHERE id = ?")); // not a 5.4.0 statement
+    assert(!sc_rbx_album_art_bound("SELECT GET_ALBUM_ART_SIZE(hash) FROM AlbumArt WHERE id = ? OR 1"));
+    assert(!sc_rbx_album_art_bound("SELECT GET_ALBUM_ART_SIZE(hash) FROM AlbumArt WHERE id = 5"));
+    assert(!sc_rbx_album_art_bound("SELECT GET_ALBUM_ART_SIZE(hash) FROM AlbumArt"));
+    assert(!sc_rbx_album_art_bound(SC_RBX_ANALYSIS_SELECT "?") && !sc_rbx_album_art_bound(NULL));
+    assert(sqlite3_create_function(cover, "GET_ALBUM_ART_SIZE", 1, SQLITE_UTF8, NULL, album_art_size, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_exec(cover, "UPDATE stm.AlbumArt SET hash='image://streaming/', albumArt=NULL WHERE id=1", NULL, NULL, NULL) == SQLITE_OK);
+    write_cover(cover_path, hash, jpeg, sizeof jpeg);
+    sqlite3_stmt *size_read;
+    assert(sqlite3_prepare_v2(cover, "SELECT GET_ALBUM_ART_SIZE(hash) FROM AlbumArt WHERE id = ?", -1, &size_read, NULL) == SQLITE_OK);
+    assert(sqlite3_bind_int64(size_read, 1, 1) == SQLITE_OK);
+    assert(sc_rbx_fill_album_art(&sqlite, sqlite3_db_handle(size_read), 1) == 1 && access(cover_path, F_OK));
+    assert(sqlite3_step(size_read) == SQLITE_ROW && sqlite3_column_int(size_read, 0) == 20); // the 20-byte SHA-1, not the placeholder
+    sqlite3_finalize(size_read);
+    assert(!strcmp(art_row(cover, 1), "000102030405060708090A0B0C0D0E0F10111213/FFD8FFE00102"));
+    // Never over an existing picture, nor for a row no streamed track uses, nor with both windows shut.
+    write_cover(cover_path, hash, jpeg, sizeof jpeg);
+    assert(sc_rbx_fill_album_art(&sqlite, cover, 1) == 0 && !access(cover_path, F_OK));
+    assert(sqlite3_exec(cover, "UPDATE stm.Track SET albumArtId=2", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sc_rbx_fill_album_art(&sqlite, cover, 2) == 0 && !strcmp(art_row(cover, 2), "6B656570/01"));
+    assert(sqlite3_exec(cover, "INSERT INTO stm.AlbumArt VALUES (3, 'image://streaming/', NULL);"
+                              "UPDATE stm.Track SET albumArtId=3, uri='/music/local.flac'", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sc_rbx_fill_album_art(&sqlite, cover, 3) == 0 && !strcmp(art_row(cover, 3), "696D6167653A2F2F73747265616D696E672F/null"));
+    assert(sqlite3_exec(cover, "UPDATE stm.Track SET uri='streaming://TIDAL/Track/855'", NULL, NULL, NULL) == SQLITE_OK);
+    assert(!utimensat(AT_FDCWD, cover_mark, aged, 0));
+    statements = 0;
+    assert(sc_rbx_fill_album_art(&sqlite, cover, 3) == 0 && !statements && sc_rbx_fill_album_art(&sqlite, cover, 0) == 0);
+    assert(!utimensat(AT_FDCWD, mark, NULL, 0));
+    assert(sc_rbx_fill_album_art(&sqlite, cover, 3) == 1 && !strcmp(art_row(cover, 3), "000102030405060708090A0B0C0D0E0F10111213/FFD8FFE00102"));
+    assert(!unlink(cover_mark));
     sqlite3_close(cover);
     pthread_mutex_lock(&sc_rbx_track_map_mu);
     memset(sc_rbx_track_maps, 0, sizeof sc_rbx_track_maps);

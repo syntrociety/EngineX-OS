@@ -14,7 +14,7 @@ import (
 
 const (
 	defaultTimesyncClockPath  = "/var/lib/systemd/timesync/clock"
-	clockPollInterval         = 2 * time.Second
+	clockPollInterval         = 15 * time.Second
 	clockPeriodicInterval     = 10 * time.Minute
 	clockForwardStepThreshold = 5 * time.Second
 	minSaneClockUnix          = 1735689600 // 2025-01-01T00:00:00Z

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -575,8 +576,9 @@ func TestFourDeckRole(t *testing.T) {
 		t.Fatalf("bad role accepted: %d", code)
 	}
 	// The UI locks loading by the role the guard applied (auto resolved), with 4 decks on.
+	roleBefore := fourDeckRolePath
 	fourDeckRolePath = filepath.Join(t.TempDir(), "role")
-	defer func() { fourDeckRolePath = "/run/enginex-assignments/role" }()
+	defer func() { fourDeckRolePath = roleBefore }()
 	os.WriteFile(fourDeckRolePath, []byte("13\n"), 0o644)
 	if _, v := uiPost(t, srv.URL, "fourDeckWaveform=1"); v.FourDeckRoleActive != "13" {
 		t.Fatalf("active role: %q", v.FourDeckRoleActive)
@@ -710,14 +712,14 @@ func TestUISettingsQoLFXAndStreamingSort(t *testing.T) {
 		t.Fatal("DebugTelemetry must default to false")
 	}
 	if v.StreamSortRole != "default" || v.StreamSortOrder != "asc" || v.BrowserDualColumn != false ||
-		!v.TracklistWaveform ||
-		v.SyncGuardPct != 0 || v.SwapLoopOrder != false || v.LedBrightness != 100 || !v.CueCountdown ||
+		!v.TracklistWaveform || v.RbLibraryView != "folders" ||
+		v.SyncGuardPct != 0 || v.SwapLoopOrder != false || v.LedBrightness != 100 || !v.CueCountdown || !v.DriveProtect ||
 		v.StemsEqMode != false || v.BeatJumpPads != false || v.PioneerFx != "off" {
 		t.Fatalf("unexpected defaults: %+v", v)
 	}
 
 	// 2. Update via POST /api/ui with query params and Bearer token
-	updateParams := "streamSortRole=bpm&streamSortOrder=desc&browserDualColumn=1&tracklistWaveform=0&cueCountdown=0&syncGuardPct=15&swapLoopOrder=1&ledBrightness=60&stemsEqMode=1&beatJumpPads=1&pioneerFx=spiral"
+	updateParams := "streamSortRole=bpm&streamSortOrder=desc&browserDualColumn=1&tracklistWaveform=0&rbLibraryView=onelibrary&cueCountdown=0&driveProtect=0&syncGuardPct=15&swapLoopOrder=1&ledBrightness=60&stemsEqMode=1&beatJumpPads=1&pioneerFx=spiral"
 	postReq, _ := http.NewRequest("POST", srv.URL+"/api/ui?"+updateParams, nil)
 	postReq.Header.Set("Authorization", "Bearer "+token)
 	postResp, err := client.Do(postReq)
@@ -730,8 +732,8 @@ func TestUISettingsQoLFXAndStreamingSort(t *testing.T) {
 	}
 	var updated uiSettings
 	json.NewDecoder(postResp.Body).Decode(&updated)
-	if updated.StreamSortRole != "bpm" || updated.StreamSortOrder != "desc" || !updated.BrowserDualColumn || updated.CueCountdown ||
-		updated.TracklistWaveform ||
+	if updated.StreamSortRole != "bpm" || updated.StreamSortOrder != "desc" || !updated.BrowserDualColumn || updated.CueCountdown || updated.DriveProtect ||
+		updated.TracklistWaveform || updated.RbLibraryView != "onelibrary" ||
 		updated.SyncGuardPct != 15 || !updated.SwapLoopOrder || updated.LedBrightness != 60 ||
 		!updated.StemsEqMode || !updated.BeatJumpPads || updated.PioneerFx != "spiral" {
 		t.Fatalf("updated values mismatch: %+v", updated)
@@ -748,7 +750,7 @@ func TestUISettingsQoLFXAndStreamingSort(t *testing.T) {
 	var fetched uiSettings
 	json.NewDecoder(getResp.Body).Decode(&fetched)
 	if fetched.StreamSortRole != "bpm" || fetched.StreamSortOrder != "desc" || !fetched.BrowserDualColumn ||
-		fetched.TracklistWaveform ||
+		fetched.TracklistWaveform || fetched.DriveProtect || fetched.RbLibraryView != "onelibrary" ||
 		fetched.SyncGuardPct != 15 || !fetched.SwapLoopOrder || fetched.LedBrightness != 60 ||
 		!fetched.StemsEqMode || !fetched.BeatJumpPads || fetched.PioneerFx != "spiral" {
 		t.Fatalf("fetched values mismatch: %+v", fetched)
@@ -765,6 +767,8 @@ func TestUISettingsQoLFXAndStreamingSort(t *testing.T) {
 		"stream_sort_order=desc",
 		"browser_dual_column=1",
 		"tracklist_waveform=0",
+		"drive_protect=0",
+		"rb_library_view=onelibrary",
 		"sync_guard_pct=15",
 		"swap_loop_order=1",
 		"led_brightness=60",
@@ -789,8 +793,8 @@ func TestUISettingsQoLFXAndStreamingSort(t *testing.T) {
 	defer resp2.Body.Close()
 	var reloaded uiSettings
 	json.NewDecoder(resp2.Body).Decode(&reloaded)
-	if reloaded.StreamSortRole != "bpm" || reloaded.StreamSortOrder != "desc" || !reloaded.BrowserDualColumn || reloaded.CueCountdown ||
-		reloaded.TracklistWaveform ||
+	if reloaded.StreamSortRole != "bpm" || reloaded.StreamSortOrder != "desc" || !reloaded.BrowserDualColumn || reloaded.CueCountdown || reloaded.DriveProtect ||
+		reloaded.TracklistWaveform || reloaded.RbLibraryView != "onelibrary" ||
 		reloaded.SyncGuardPct != 15 || !reloaded.SwapLoopOrder || reloaded.LedBrightness != 60 ||
 		!reloaded.StemsEqMode || !reloaded.BeatJumpPads || reloaded.PioneerFx != "spiral" {
 		t.Fatalf("reloaded values mismatch: %+v", reloaded)
@@ -800,9 +804,11 @@ func TestUISettingsQoLFXAndStreamingSort(t *testing.T) {
 	badCases := []string{
 		"streamSortRole=invalid",
 		"streamSortOrder=invalid",
+		"rbLibraryView=invalid",
 		"browserDualColumn=maybe",
 		"tracklistWaveform=maybe",
 		"cueCountdown=maybe",
+		"driveProtect=maybe",
 		"syncGuardPct=25",
 		"swapLoopOrder=notabool",
 		"ledBrightness=10",
@@ -944,7 +950,7 @@ func TestBoardCapabilitiesAndSettingsCompatJP07vsJC11(t *testing.T) {
 			player:    false,
 			caps: uiCapabilities{
 				Mixer: true, FourDeck: true, AutoLoopKnob: true, BeatJumpPads: false,
-				TrackSkipKeys: true, StemsEq: false, LineInAux: false, Gen2: true, RemoteStems: false, JogWheel: true,
+				TrackSkipKeys: true, StemsEq: true, LineInAux: false, Gen2: true, RemoteStems: false, JogWheel: true,
 			},
 		},
 		{
@@ -997,7 +1003,10 @@ func TestBoardCapabilitiesAndSettingsCompatJP07vsJC11(t *testing.T) {
 	if !strings.Contains(indexHTML, "caps.mixer!==undefined?!caps.mixer:!!v.player") {
 		t.Fatal("web console missing mixer capability gate for upfaderEcho")
 	}
-	if !strings.Contains(indexHTML, "tEcho:['Fader Echo','推子回音','推桿回音','Fader Echo']") || strings.Contains(indexHTML, "Echo Out") {
+	// Strip the 26-item MIXSTREAM_FX Beat FX catalog (which legitimately contains Engine's Beat FX named "Echo Out")
+	// before asserting that Fader Echo is never mislabeled "Echo Out" anywhere else in the Web Console.
+	indexWithoutFxCatalog := strings.Replace(indexHTML, "'Echo Out',", "", 1)
+	if !strings.Contains(indexHTML, "tEcho:['Fader Echo','推子回音','推桿回音','Fader Echo']") || strings.Contains(indexWithoutFxCatalog, "Echo Out") {
 		t.Fatal("web console must use Fader Echo everywhere")
 	}
 	for _, f := range hookFeatures {
@@ -1628,8 +1637,11 @@ func TestMixstreamPitchBendBeatJumpAndFxSlots(t *testing.T) {
 		t.Fatalf("reloaded mismatch: code=%d pitchBend=%v fx=%v", code, reloaded.PitchBendBeatJump, reloaded.MixstreamFx)
 	}
 
-	// Reject invalid FX effect name or invalid boolean.
-	for _, bad := range []string{"mixstreamFx2=Reverb", "mixstreamFx1=BadFx", "pitchBendBeatJump=maybe"} {
+	// Reject invalid FX effect name or invalid boolean. Reverb is one of the 26 Engine Beat FX now (#381).
+	if code, v := uiPost(t, srv.URL, "mixstreamFx2=Reverb"); code != 200 || v.MixstreamFx[1] != "Reverb" {
+		t.Fatalf("Reverb must be accepted: code=%d fx=%v", code, v.MixstreamFx)
+	}
+	for _, bad := range []string{"mixstreamFx2=Noise", "mixstreamFx1=BadFx", "pitchBendBeatJump=maybe"} {
 		code, _ = uiPost(t, srv.URL, bad)
 		if code != 400 {
 			t.Fatalf("expected 400 for %q, got %d", bad, code)
@@ -1738,5 +1750,658 @@ func TestScopeRejectsDisabledOrUnloggedAndPreservesUnchangedConf(t *testing.T) {
 	defer srvARL.Close()
 	if code, v := uiPost(t, srvARL.URL, "sources=deezer&scope=deezer"); code != 200 || v.Scope != "deezer" || !slices.Contains(v.LoggedIn, "deezer") {
 		t.Fatalf("ARL-only deezer scope: code=%d scope=%q loggedIn=%v", code, v.Scope, v.LoggedIn)
+	}
+}
+
+func TestRbLibraryViewSetting(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{AccessToken: "tok", UIDir: dir, StateDir: dir}
+	s := New(cfg, nil)
+	t.Cleanup(s.Close)
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+
+	// Default when settings.conf has no rb_library_view key is "folders".
+	if v := s.loadUI(); v.RbLibraryView != "folders" {
+		t.Fatalf("default RbLibraryView = %q, want folders", v.RbLibraryView)
+	}
+
+	// Cycle through all valid values and verify persistence and default omission.
+	for _, val := range []string{"merged", "device", "onelibrary", "folders"} {
+		code, updated := uiPost(t, srv.URL, "rbLibraryView="+val)
+		if code != 200 || updated.RbLibraryView != val {
+			t.Fatalf("POST rbLibraryView=%s: code=%d got=%q", val, code, updated.RbLibraryView)
+		}
+		conf, err := os.ReadFile(filepath.Join(dir, "settings.conf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if val == "folders" {
+			if strings.Contains(string(conf), "rb_library_view=") {
+				t.Fatalf("default folders should be omitted from settings.conf, got:\n%s", conf)
+			}
+		} else {
+			if !strings.Contains(string(conf), "rb_library_view="+val) {
+				t.Fatalf("settings.conf missing rb_library_view=%s:\n%s", val, conf)
+			}
+		}
+		if reloaded := s.loadUI(); reloaded.RbLibraryView != val {
+			t.Fatalf("loadUI after %s = %q, want %q", val, reloaded.RbLibraryView, val)
+		}
+	}
+
+	// Invalid value in settings.conf falls back to "folders".
+	if err := os.WriteFile(filepath.Join(dir, "settings.conf"), []byte("rb_library_view=bogus\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v := s.loadUI(); v.RbLibraryView != "folders" {
+		t.Fatalf("invalid settings.conf value gave %q, want folders", v.RbLibraryView)
+	}
+}
+
+func TestStemsTargetSettingsPersistenceAndConsole(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{UIDir: dir, StateDir: t.TempDir(), AccessToken: "fixture"}
+	s := New(cfg, nil)
+	defer s.Close()
+
+	// Default on both GET /v1/enginex/ui and GET /api/ui is "auto".
+	for _, path := range []string{"/v1/enginex/ui", "/api/ui"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		if strings.HasPrefix(path, "/api/") {
+			req.Header.Set("Authorization", "Bearer fixture")
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, w.Code, w.Body.String())
+		}
+		var got uiSettings
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatalf("GET %s decode: %v", path, err)
+		}
+		if got.StemsTarget != "auto" {
+			t.Fatalf("GET %s default stemsTarget = %q, want auto", path, got.StemsTarget)
+		}
+	}
+
+	// All 4 valid targets persist through both /api/ui and /v1/enginex/ui and survive restart.
+	for _, target := range []string{"lan", "server", "local", "auto"} {
+		t.Run(target, func(t *testing.T) {
+			for _, path := range []string{"/api/ui", "/v1/enginex/ui"} {
+				req := httptest.NewRequest(http.MethodPost, path+"?stemsTarget="+target, nil)
+				req.RemoteAddr = "127.0.0.1:1234"
+				if strings.HasPrefix(path, "/api/") {
+					req.Header.Set("Authorization", "Bearer fixture")
+				}
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("POST %s?stemsTarget=%s: %d %s", path, target, w.Code, w.Body.String())
+				}
+				var got uiSettings
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatalf("POST %s decode: %v", path, err)
+				}
+				if got.StemsTarget != target {
+					t.Fatalf("POST %s stemsTarget = %q, want %q", path, got.StemsTarget, target)
+				}
+			}
+			b, err := os.ReadFile(filepath.Join(dir, "settings.conf"))
+			if err != nil || !strings.Contains(string(b), "stems_target="+target+"\n") {
+				t.Fatalf("stems_target=%s not saved in settings.conf: %v\n%s", target, err, string(b))
+			}
+			again := New(cfg, nil)
+			defer again.Close()
+			again.uiMu.Lock()
+			loaded := again.loadUI().StemsTarget
+			again.uiMu.Unlock()
+			if loaded != target {
+				t.Fatalf("reloaded stemsTarget = %q, want %q", loaded, target)
+			}
+		})
+	}
+
+	before, err := os.ReadFile(filepath.Join(dir, "settings.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "cloud", "AUTO", "../bad"} {
+		for _, path := range []string{"/api/ui", "/v1/enginex/ui"} {
+			req := httptest.NewRequest(http.MethodPost, path+"?stemsTarget="+bad, nil)
+			req.RemoteAddr = "127.0.0.1:1234"
+			if strings.HasPrefix(path, "/api/") {
+				req.Header.Set("Authorization", "Bearer fixture")
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("POST %s?stemsTarget=%q accepted: %d", path, bad, w.Code)
+			}
+		}
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "settings.conf"))
+	if err != nil || string(after) != string(before) {
+		t.Fatal("invalid stemsTarget modified settings.conf")
+	}
+
+	// Unknown saved value in settings.conf falls back to "auto".
+	if err := os.WriteFile(filepath.Join(dir, "settings.conf"), []byte("stems_target=bogus\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.uiMu.Lock()
+	fallback := s.loadUI().StemsTarget
+	s.uiMu.Unlock()
+	if fallback != "auto" {
+		t.Fatalf("invalid saved stems_target gave %q, want auto", fallback)
+	}
+
+	page, err := assets.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(page)
+	for _, want := range []string{
+		`id="stemsTarget"`,
+		`data-i18n="stemsTarget"`,
+		`value="auto"`,
+		`value="lan"`,
+		`value="server"`,
+		`value="local"`,
+		`caps.remoteStems===false`,
+		`setVal('stemsTarget'`,
+		`stemsTarget:$('stemsTarget').value`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("pkg/webui/index.html missing %s", want)
+		}
+	}
+}
+
+func TestPhonoOutputSettingAndBoardGate(t *testing.T) {
+	oldCompat := deviceCompatiblePath
+	compatPath := filepath.Join(t.TempDir(), "compatible")
+	deviceCompatiblePath = compatPath
+	t.Cleanup(func() { deviceCompatiblePath = oldCompat })
+	setBoard := func(code string) {
+		if err := os.WriteFile(compatPath, []byte("inmusic,"+strings.ToLower(code)+"\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dir := t.TempDir()
+	cfg := Config{UIDir: dir, StateDir: t.TempDir(), AccessToken: "fixture"}
+	s := New(cfg, nil)
+	defer s.Close()
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+
+	// Gen-1 player board (JP07): default is "line", omitted from settings.conf.
+	setBoard("JP07")
+	if code, v := uiPost(t, srv.URL, ""); code != 200 || v.PhonoA != "line" || v.PhonoB != "line" {
+		t.Fatalf("default phono: code=%d A=%q B=%q", code, v.PhonoA, v.PhonoB)
+	}
+	for _, tc := range []struct {
+		query string
+		wantA string
+		wantB string
+	}{
+		{"phonoA=2mv&phonoB=5mv", "2mv", "5mv"},
+		{"phono_a=10MV&phono_b=20Mv", "10mv", "20mv"},
+		{"phonoA=line&phonoB=line", "line", "line"},
+	} {
+		code, v := uiPost(t, srv.URL, tc.query)
+		if code != 200 || v.PhonoA != tc.wantA || v.PhonoB != tc.wantB {
+			t.Fatalf("POST %s: code=%d A=%q B=%q", tc.query, code, v.PhonoA, v.PhonoB)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "settings.conf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.wantA == "line" {
+			if strings.Contains(string(b), "phono_a=") || strings.Contains(string(b), "phono_b=") {
+				t.Fatalf("default line must be omitted from settings.conf:\n%s", b)
+			}
+		} else if !strings.Contains(string(b), "phono_a="+tc.wantA+"\n") || !strings.Contains(string(b), "phono_b="+tc.wantB+"\n") {
+			t.Fatalf("settings.conf missing phono_a/b (%s/%s):\n%s", tc.wantA, tc.wantB, b)
+		}
+	}
+
+	// Reject invalid PHONO modes with HTTP 400.
+	for _, bad := range []string{"phonoA=1mv", "phonoB=on", "phono_a=line2"} {
+		if code, _ := uiPost(t, srv.URL, bad); code != http.StatusBadRequest {
+			t.Fatalf("invalid %s accepted with code=%d", bad, code)
+		}
+	}
+
+	// Verify SC6000M (JP14) allows PHONO and settings_copy NEVER exports phonoA/phonoB.
+	setBoard("JP14")
+	code, v := uiPost(t, srv.URL, "phonoA=5mv&phonoB=10mv")
+	if code != 200 || v.PhonoA != "5mv" || v.PhonoB != "10mv" {
+		t.Fatalf("JP14 phono: code=%d A=%q B=%q", code, v.PhonoA, v.PhonoB)
+	}
+	exported := copyUIExport(v)
+	if _, ok := exported["phonoA"]; ok {
+		t.Fatal("phonoA must never be exported in settings copy")
+	}
+	if _, ok := exported["phonoB"]; ok {
+		t.Fatal("phonoB must never be exported in settings copy")
+	}
+
+	// Strictly rejected (HTTP 400) on all-in-one consoles (JC11, NH08, JP21, JP24) AND unknown/empty board.
+	for _, tc := range []struct {
+		name   string
+		compat string
+	}{
+		{"JC11 PRIME 4", "inmusic,jc11\x00"},
+		{"NH08 Mixstream Pro", "inmusic,nh08\x00"},
+		{"JP21 SC LIVE 4", "inmusic,jp21\x00"},
+		{"JP24 PRIME 4 G2", "inmusic,jp24\x00"},
+		{"empty unknown board", ""},
+		{"unrecognized board", "inmusic,unknown99\x00"},
+	} {
+		if err := os.WriteFile(compatPath, []byte(tc.compat), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, badPost := range []string{"phonoA=5mv", "phonoB=20mv", "phono_a=2mv", "phono_b=10mv"} {
+			if code, _ := uiPost(t, srv.URL, badPost); code != http.StatusBadRequest {
+				t.Fatalf("%s POST %s: got code=%d, want 400 Bad Request", tc.name, badPost, code)
+			}
+		}
+		// Explicitly setting "line" remains allowed cleanly.
+		if code, v := uiPost(t, srv.URL, "phonoA=line&phonoB=line"); code != 200 || v.PhonoA != "line" || v.PhonoB != "line" {
+			t.Fatalf("%s POST line: code=%d A=%q B=%q", tc.name, code, v.PhonoA, v.PhonoB)
+		}
+		// Even if settings.conf had phono_a/b on disk, GET status fails closed to "line".
+		if err := os.WriteFile(filepath.Join(dir, "settings.conf"), []byte("phono_a=5mv\nphono_b=10mv\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(srv.URL + "/v1/enginex/ui")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st uiSettings
+		_ = json.NewDecoder(resp.Body).Decode(&st)
+		resp.Body.Close()
+		if st.PhonoA != "line" || st.PhonoB != "line" {
+			t.Fatalf("%s GET leaked phono: A=%q B=%q", tc.name, st.PhonoA, st.PhonoB)
+		}
+	}
+
+	b, err := assets.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(b)
+	if !strings.Contains(html, "const phonoPlayers=['SC5000','SC5000M','SC6000','SC6000M']") ||
+		!strings.Contains(html, "!(v.player&&phonoPlayers.includes(v.board))") {
+		t.Fatal("pkg/webui/index.html must require explicit standalone player board for phono controls")
+	}
+}
+
+func TestUISettingsUpgradeIgnoresLegacyHifiOutput(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "settings.conf")
+	if err := os.WriteFile(confPath, []byte("hifi_output=1\nauto_gain=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+
+	code, v := uiPost(t, srv.URL, "masterLimiter=1")
+	if code != 200 || !v.AutoGain || !v.MasterLimiter {
+		t.Fatalf("POST after legacy settings.conf: code=%d %+v", code, v)
+	}
+	raw, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "hifi_output") {
+		t.Fatalf("saved settings.conf still contains legacy hifi_output:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "auto_gain=1") || !strings.Contains(string(raw), "master_limiter=1") {
+		t.Fatalf("saved settings.conf dropped valid settings:\n%s", raw)
+	}
+}
+
+// #381: the four FX slots offer all 26 Engine Beat FX, spelled as Engine's MainFxCollection spells them.
+func TestMixstreamFxAll26Choices(t *testing.T) {
+	want := []string{
+		"Echo", "Echo Out", "Swell Verb", "Delay", "Flanger", "Phaser", "Hold Echo", "Ping Pong", "Recycler",
+		"Roll", "Stutter Out", "Riser", "Pitch Down", "Scale Down", "Reverb", "LFO Verb", "Reverb Drop",
+		"Reverse Verb", "Reverb Rise", "Flanger (-)", "Flex Gate", "BeatBreak", "LFO Filter", "Backspin",
+		"Brake", "Crush",
+	}
+	if !slices.Equal(uiMixstreamFxChoices, want) || len(want) != 26 {
+		t.Fatalf("uiMixstreamFxChoices = %v", uiMixstreamFxChoices)
+	}
+	if !slices.Equal(uiMixstreamFxDefaults, []string{"Echo", "Flanger", "Delay", "Phaser"}) {
+		t.Fatalf("defaults changed: %v", uiMixstreamFxDefaults)
+	}
+	dir := t.TempDir()
+	srv := httptest.NewServer(New(Config{UIDir: dir, StateDir: t.TempDir()}, nil))
+	defer srv.Close()
+	conf := func() string { b, _ := os.ReadFile(filepath.Join(dir, "settings.conf")); return string(b) }
+
+	// Every effect is accepted in every slot, one by one, and survives a restart.
+	for slot := 1; slot <= 4; slot++ {
+		for _, fx := range want {
+			q := fmt.Sprintf("mixstreamFx%d=%s", slot, url.QueryEscape(fx))
+			if code, v := uiPost(t, srv.URL, q); code != 200 || v.MixstreamFx[slot-1] != fx {
+				t.Fatalf("%s: code=%d fx=%v", q, code, v.MixstreamFx)
+			}
+		}
+	}
+	// The combined form takes effects with spaces, parentheses and mixed case, and rewrites the file.
+	combined := []string{"Flanger (-)", "Reverse Verb", "BeatBreak", "LFO Filter"}
+	if code, v := uiPost(t, srv.URL, "mixstreamFx="+url.QueryEscape(strings.Join(combined, ","))); code != 200 || !slices.Equal(v.MixstreamFx, combined) {
+		t.Fatalf("combined: code=%d fx=%v", code, v.MixstreamFx)
+	}
+	if !strings.Contains(conf(), "mixstream_fx=Flanger (-),Reverse Verb,BeatBreak,LFO Filter\n") {
+		t.Fatalf("settings.conf lost the new effects:\n%s", conf())
+	}
+	reloaded := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
+	defer reloaded.Close()
+	if got := reloaded.loadUI().MixstreamFx; !slices.Equal(got, combined) {
+		t.Fatalf("reload = %v", got)
+	}
+	// A stored list with an unknown effect or the wrong length falls back to the defaults.
+	for _, bad := range []string{"mixstream_fx=Echo,Nope,Delay,Phaser", "mixstream_fx=Echo,Flanger,Delay", "mixstream_fx=echo,flanger,delay,phaser"} {
+		d := t.TempDir()
+		os.WriteFile(filepath.Join(d, "settings.conf"), []byte(bad+"\n"), 0o600)
+		bs := New(Config{UIDir: d, StateDir: t.TempDir()}, nil)
+		if got := bs.loadUI().MixstreamFx; !slices.Equal(got, uiMixstreamFxDefaults) {
+			t.Fatalf("%q loaded %v", bad, got)
+		}
+		bs.Close()
+	}
+	// Names are case-sensitive and the list has exactly four entries; a rejected write changes nothing.
+	before := conf()
+	for _, bad := range []string{"mixstreamFx1=echo", "mixstreamFx3=Flanger%20(%2B)", "mixstreamFx=Echo,Roll,Crush", "mixstreamFx=Echo,Roll,Crush,Brake,Riser", "mixstreamFx=Echo,Roll,Crush,Nope", "mixstreamFx4="} {
+		if code, _ := uiPost(t, srv.URL, bad); code != 400 {
+			t.Fatalf("%s accepted with code=%d", bad, code)
+		}
+	}
+	if conf() != before {
+		t.Fatalf("a rejected write changed settings.conf:\n%s", conf())
+	}
+	// Back to the defaults drops the key again.
+	if code, v := uiPost(t, srv.URL, "mixstreamFx=Echo,Flanger,Delay,Phaser"); code != 200 || !slices.Equal(v.MixstreamFx, uiMixstreamFxDefaults) || strings.Contains(conf(), "mixstream_fx") {
+		t.Fatalf("defaults: code=%d fx=%v conf=%q", code, v.MixstreamFx, conf())
+	}
+}
+
+// #381: deckBarAction picks what fills the empty spot of the deck control row; slip is the default.
+func TestDeckBarActionDefaultPersistenceAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	srv := httptest.NewServer(New(Config{UIDir: dir, StateDir: t.TempDir()}, nil))
+	defer srv.Close()
+	conf := func() string { b, _ := os.ReadFile(filepath.Join(dir, "settings.conf")); return string(b) }
+
+	if code, v := uiPost(t, srv.URL, ""); code != 200 || v.DeckBarAction != "slip" {
+		t.Fatalf("default: code=%d deckBarAction=%q", code, v.DeckBarAction)
+	}
+	if strings.Contains(conf(), "deck_bar_action") {
+		t.Fatalf("the default is not written:\n%s", conf())
+	}
+	if !slices.Equal(uiDeckBarActions, []string{"slip", "beatjump", "off"}) {
+		t.Fatalf("choices = %v", uiDeckBarActions)
+	}
+	// The JSON GET carries the field under its contract name.
+	resp, err := http.Get(srv.URL + "/v1/enginex/ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	json.NewDecoder(resp.Body).Decode(&raw)
+	resp.Body.Close()
+	if raw["deckBarAction"] != "slip" {
+		t.Fatalf("GET deckBarAction = %v", raw["deckBarAction"])
+	}
+
+	// Neighbouring Mixstream settings stay as they were when deckBarAction changes.
+	uiPost(t, srv.URL, "pitchBendBeatJump=1&mixstreamFx1=Reverb")
+	for _, want := range []string{"beatjump", "off", "slip"} {
+		code, v := uiPost(t, srv.URL, "deckBarAction="+want)
+		if code != 200 || v.DeckBarAction != want || !v.PitchBendBeatJump || v.MixstreamFx[0] != "Reverb" {
+			t.Fatalf("%s: code=%d %+v", want, code, v)
+		}
+		fresh := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
+		got := fresh.loadUI().DeckBarAction
+		fresh.Close()
+		if got != want {
+			t.Fatalf("reload of %s = %q", want, got)
+		}
+		if has := strings.Contains(conf(), "deck_bar_action="+want+"\n"); has != (want != "slip") {
+			t.Fatalf("%s: conf has key = %v:\n%s", want, has, conf())
+		}
+	}
+	// JSON body form.
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/enginex/ui", strings.NewReader(`{"deckBarAction":"off"}`))
+	req.Header.Set("Content-Type", "application/json")
+	jr, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jv uiSettings
+	json.NewDecoder(jr.Body).Decode(&jv)
+	jr.Body.Close()
+	if jr.StatusCode != 200 || jv.DeckBarAction != "off" || !strings.Contains(conf(), "deck_bar_action=off\n") {
+		t.Fatalf("JSON body: code=%d %q", jr.StatusCode, jv.DeckBarAction)
+	}
+	// Invalid values are refused with 400 and leave the file alone.
+	before := conf()
+	for _, bad := range []string{"deckBarAction=Slip", "deckBarAction=bogus", "deckBarAction=", "deckBarAction=1", "deckBarAction=beat_jump", "deckBarAction=slip,off"} {
+		if code, _ := uiPost(t, srv.URL, bad); code != 400 {
+			t.Fatalf("%s accepted with code=%d", bad, code)
+		}
+	}
+	if conf() != before {
+		t.Fatalf("a rejected write changed settings.conf:\n%s", conf())
+	}
+	// A stored value outside the choices loads as the default.
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "settings.conf"), []byte("deck_bar_action=sideways\n"), 0o600)
+	bs := New(Config{UIDir: d, StateDir: t.TempDir()}, nil)
+	defer bs.Close()
+	if got := bs.loadUI().DeckBarAction; got != "slip" {
+		t.Fatalf("corrupt value loaded %q", got)
+	}
+}
+
+// #381: rollHideTriplets is read by engine_ui_hook.c straight from settings.conf as roll_hide_triplets=1.
+func TestRollHideTripletsDefaultPersistenceAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	srv := httptest.NewServer(New(Config{UIDir: dir, StateDir: t.TempDir()}, nil))
+	defer srv.Close()
+	conf := func() string { b, _ := os.ReadFile(filepath.Join(dir, "settings.conf")); return string(b) }
+	hasLine := func(line string) bool { return slices.Contains(strings.Split(conf(), "\n"), line) }
+
+	if code, v := uiPost(t, srv.URL, ""); code != 200 || v.RollHideTriplets || strings.Contains(conf(), "roll_hide_triplets") {
+		t.Fatalf("default: code=%d on=%v conf=%q", code, v.RollHideTriplets, conf())
+	}
+	resp, err := http.Get(srv.URL + "/v1/enginex/ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	json.NewDecoder(resp.Body).Decode(&raw)
+	resp.Body.Close()
+	if on, ok := raw["rollHideTriplets"].(bool); !ok || on {
+		t.Fatalf("GET rollHideTriplets = %v", raw["rollHideTriplets"])
+	}
+	uiPost(t, srv.URL, "deckBarAction=off&padModeSlot1=ROLL")
+	if code, v := uiPost(t, srv.URL, "rollHideTriplets=1"); code != 200 || !v.RollHideTriplets || v.DeckBarAction != "off" || v.PadModeSlots[0] != "ROLL" {
+		t.Fatalf("On: code=%d %+v", code, v)
+	}
+	if !hasLine("roll_hide_triplets=1") {
+		t.Fatalf("the hook reads roll_hide_triplets=1:\n%s", conf())
+	}
+	fresh := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
+	if !fresh.loadUI().RollHideTriplets {
+		t.Fatal("not restored from settings.conf")
+	}
+	fresh.Close()
+	if code, v := uiPost(t, srv.URL, "rollHideTriplets=0"); code != 200 || v.RollHideTriplets || strings.Contains(conf(), "roll_hide_triplets") {
+		t.Fatalf("Off: code=%d on=%v conf=%q", code, v.RollHideTriplets, conf())
+	}
+	if code, v := uiPost(t, srv.URL, "rollHideTriplets=true"); code != 200 || !v.RollHideTriplets {
+		t.Fatalf("true: code=%d", code)
+	}
+	before := conf()
+	for _, bad := range []string{"rollHideTriplets=maybe", "rollHideTriplets=2", "rollHideTriplets=", "rollHideTriplets=yes"} {
+		if code, _ := uiPost(t, srv.URL, bad); code != 400 {
+			t.Fatalf("%s accepted with code=%d", bad, code)
+		}
+	}
+	if conf() != before {
+		t.Fatalf("a rejected write changed settings.conf:\n%s", conf())
+	}
+}
+
+// #381: padModeSlots are four slots, each one of ten pad modes; both the list and padModeSlot1..4 are accepted.
+func TestPadModeSlotsDefaultPersistenceAndValidation(t *testing.T) {
+	choices := []string{"Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP"}
+	if !slices.Equal(uiPadModeSlotChoices, choices) || !slices.Equal(uiPadModeSlotDefaults, []string{"Default", "Default", "Default", "Default"}) {
+		t.Fatalf("choices %v defaults %v", uiPadModeSlotChoices, uiPadModeSlotDefaults)
+	}
+	dir := t.TempDir()
+	srv := httptest.NewServer(New(Config{UIDir: dir, StateDir: t.TempDir()}, nil))
+	defer srv.Close()
+	conf := func() string { b, _ := os.ReadFile(filepath.Join(dir, "settings.conf")); return string(b) }
+	reload := func() []string {
+		fresh := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
+		defer fresh.Close()
+		return fresh.loadUI().PadModeSlots
+	}
+
+	if code, v := uiPost(t, srv.URL, ""); code != 200 || !slices.Equal(v.PadModeSlots, uiPadModeSlotDefaults) || strings.Contains(conf(), "pad_mode_slots") {
+		t.Fatalf("default: code=%d slots=%v conf=%q", code, v.PadModeSlots, conf())
+	}
+	resp, err := http.Get(srv.URL + "/v1/enginex/ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	json.NewDecoder(resp.Body).Decode(&raw)
+	resp.Body.Close()
+	if got, _ := raw["padModeSlots"].([]any); len(got) != 4 || got[0] != "Default" {
+		t.Fatalf("GET padModeSlots = %v", raw["padModeSlots"])
+	}
+	// Every mode is accepted in every slot.
+	for slot := 1; slot <= 4; slot++ {
+		for _, mode := range choices {
+			if code, v := uiPost(t, srv.URL, fmt.Sprintf("padModeSlot%d=%s", slot, mode)); code != 200 || v.PadModeSlots[slot-1] != mode {
+				t.Fatalf("slot %d %s: code=%d %v", slot, mode, code, v.PadModeSlots)
+			}
+		}
+	}
+	// The combined form replaces all four and is written comma-separated, in slot order.
+	want := []string{"CUES", "LOOPS", "AUTO", "ROLL"}
+	if code, v := uiPost(t, srv.URL, "padModeSlots="+strings.Join(want, ",")); code != 200 || !slices.Equal(v.PadModeSlots, want) {
+		t.Fatalf("combined: code=%d %v", code, v.PadModeSlots)
+	}
+	if !slices.Contains(strings.Split(conf(), "\n"), "pad_mode_slots=CUES,LOOPS,AUTO,ROLL") || !slices.Equal(reload(), want) {
+		t.Fatalf("persistence:\n%s", conf())
+	}
+	// One slot changes only that slot (and the other new/neighbouring settings are untouched).
+	uiPost(t, srv.URL, "rollHideTriplets=1&deckBarAction=beatjump&mixstreamFx2=Crush")
+	code, v := uiPost(t, srv.URL, "padModeSlot3=STEMS")
+	if code != 200 || !slices.Equal(v.PadModeSlots, []string{"CUES", "LOOPS", "STEMS", "ROLL"}) || !v.RollHideTriplets || v.DeckBarAction != "beatjump" || v.MixstreamFx[1] != "Crush" {
+		t.Fatalf("single slot: code=%d %+v", code, v)
+	}
+	// Wrong counts and unknown or differently cased modes are refused with 400 and change nothing.
+	before := conf()
+	for _, bad := range []string{
+		"padModeSlots=CUES,LOOPS,AUTO", "padModeSlots=CUES,LOOPS,AUTO,ROLL,SLICER", "padModeSlots=", "padModeSlots=CUES,LOOPS,AUTO,nope",
+		"padModeSlots=cues,loops,auto,roll", "padModeSlot1=Hot%20Cue", "padModeSlot2=cues", "padModeSlot4=", "padModeSlot1=CUES,LOOPS",
+		"padModeSlots=CUES,LOOPS,AUTO,ROLL&padModeSlot2=bogus",
+	} {
+		if code, _ := uiPost(t, srv.URL, bad); code != 400 {
+			t.Fatalf("%s accepted with code=%d", bad, code)
+		}
+	}
+	if conf() != before {
+		t.Fatalf("a rejected write changed settings.conf:\n%s", conf())
+	}
+	// Back to the defaults drops the key. A stored list of the wrong length or with an unknown mode loads as the defaults.
+	if code, v := uiPost(t, srv.URL, "padModeSlots=Default,Default,Default,Default"); code != 200 || !slices.Equal(v.PadModeSlots, uiPadModeSlotDefaults) || strings.Contains(conf(), "pad_mode_slots") {
+		t.Fatalf("defaults: code=%d %v conf=%q", code, v.PadModeSlots, conf())
+	}
+	for _, bad := range []string{"pad_mode_slots=CUES,LOOPS", "pad_mode_slots=CUES,LOOPS,AUTO,Hot Cue", "pad_mode_slots="} {
+		d := t.TempDir()
+		os.WriteFile(filepath.Join(d, "settings.conf"), []byte(bad+"\n"), 0o600)
+		bs := New(Config{UIDir: d, StateDir: t.TempDir()}, nil)
+		got := bs.loadUI().PadModeSlots
+		bs.Close()
+		if !slices.Equal(got, uiPadModeSlotDefaults) {
+			t.Fatalf("%q loaded %v", bad, got)
+		}
+	}
+}
+
+// #381: the console page offers the new settings in all four languages and fills the selects from the exact enums.
+func TestUIIndexOffersDeckBarRollAndPadModeSlots(t *testing.T) {
+	b, err := assets.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(b)
+	for _, want := range []string{`id="deckBarAction"`, `data-toggle="rollHideTriplets"`, `id="padModeSlot1"`, `id="padModeSlot4"`, `id="mixstreamFx1"`, `id="mixstreamFx4"`, "caps.beatJumpPads"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("index.html missing %s", want)
+		}
+	}
+	// The selects are filled from these two arrays: they must be the Go enums, in the same order.
+	if want := "const MIXSTREAM_FX=['" + strings.Join(uiMixstreamFxChoices, "','") + "'];"; !strings.Contains(html, want) {
+		t.Errorf("index.html FX list differs from uiMixstreamFxChoices, want %s", want)
+	}
+	pads := make([]string, 0, len(uiPadModeSlotChoices))
+	for _, mode := range uiPadModeSlotChoices {
+		pads = append(pads, "['"+mode+"','pad")
+	}
+	padLine := html[strings.Index(html, "const PAD_MODES="):]
+	padLine = padLine[:strings.Index(padLine, "\n")]
+	if n := strings.Count(padLine, "['"); n != len(uiPadModeSlotChoices) {
+		t.Errorf("PAD_MODES offers %d modes, want %d", n, len(uiPadModeSlotChoices))
+	}
+	for _, p := range pads {
+		if !strings.Contains(padLine, p) {
+			t.Errorf("PAD_MODES lacks %s", p)
+		}
+	}
+	for _, v := range uiDeckBarActions {
+		if !strings.Contains(html, `<option value="`+v+`"`) {
+			t.Errorf("deckBarAction %s is not offered", v)
+		}
+	}
+	// Every new key has all four languages (en, zh-Hans, zh-Hant, es).
+	keys := []string{"tDeckBarAction", "sDeckBarAction", "deckBarSlip", "deckBarBeatJump", "deckBarOff", "tRollHideTriplets", "sRollHideTriplets", "sPadModeSlot",
+		"tPadModeSlot1", "tPadModeSlot2", "tPadModeSlot3", "tPadModeSlot4", "padDefault", "padCues", "padLoops", "padAuto", "padRoll", "padSlicer", "padFixed", "padSampler", "padStems", "padBeatJump"}
+	for _, k := range keys {
+		line := ""
+		for _, l := range strings.Split(html, "\n") {
+			if strings.HasPrefix(l, k+":[") {
+				line = l
+			}
+		}
+		if line == "" {
+			t.Errorf("no translation entry for %s", k)
+			continue
+		}
+		if n := strings.Count(line, "','") + 1; n != 4 {
+			t.Errorf("%s has %d of 4 languages", k, n)
+		}
+	}
+	for _, line := range strings.Split(html, "\n") {
+		if strings.HasPrefix(line, "sRollHideTriplets:[") {
+			for _, want := range []string{"1/4T", "1/2T", "1T"} {
+				if strings.Count(line, want) != 4 {
+					t.Errorf("sRollHideTriplets must mention %s in every language", want)
+				}
+			}
+		}
 	}
 }

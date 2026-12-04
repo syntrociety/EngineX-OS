@@ -1,0 +1,2 @@
+# Dynamic AC <-> battery power profile switching via systemd (no long udev helpers).
+SUBSYSTEM=="power_supply", ACTION=="change", TAG+="systemd", ENV{SYSTEMD_WANTS}+="enginex-power-profile.service"

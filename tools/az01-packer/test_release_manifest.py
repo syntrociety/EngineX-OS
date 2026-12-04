@@ -15,9 +15,10 @@ BUNDLES = [f"B{i}" for i in range(8)]
 PLATFORMS = ["linux-amd64.tar.gz", "macos-amd64.zip", "macos-arm64.zip", "windows-amd64.zip"]
 
 
-def release_files(version=VERSION):
+def release_files(version=VERSION, bundles=False):
     names = [f"{m}-{version}-EngineX-OS-Model-{m}-Update.img" for m in MODELS]
-    names += [f"{b}-{version}-EngineX-OS-Data-Bundle.tar.gz" for b in BUNDLES]
+    if bundles:
+        names += [f"{b}-{version}-EngineX-OS-Data-Bundle.tar.gz" for b in BUNDLES]
     names += [f"EngineX-Installer-{version}-{p}" for p in PLATFORMS]
     return names
 
@@ -30,9 +31,9 @@ class ReleaseManifestCheck(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp(prefix="manifest-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def build(self, tag=TAG, version=VERSION, extra=(), skip=()):
+    def build(self, tag=TAG, version=VERSION, extra=(), skip=(), bundles=False):
         (self.dir / "RELEASE-TAG.txt").write_text(tag + "\n")
-        names = [n for n in release_files(version) if n not in skip]
+        names = [n for n in release_files(version, bundles=bundles) if n not in skip]
         for n in names:
             (self.dir / n).write_bytes(n.encode())
         for n in extra:
@@ -60,7 +61,7 @@ class ReleaseManifestCheck(unittest.TestCase):
         self.build()
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("29 entries", r.stdout)  # 28 artifacts + RELEASE-TAG.txt
+        self.assertIn("21 entries", r.stdout)  # 20 artifacts + RELEASE-TAG.txt
 
     def test_signing_hook_uses_only_the_release_key_path(self):
         self.build()
@@ -86,10 +87,10 @@ chmod 755 "$2"
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(log.read_text().strip(), "/root/.config/enginex/release.key")
 
-    def test_plain_tag_and_later_releases_without_bundles(self):
-        self.build(tag="v5.3.0.6", version="5.3.0.6", skip=[n for n in release_files("5.3.0.6") if "Data-Bundle" in n])
-        self.assertEqual(self.check(ENGINEX_EXPECT_BUNDLES=0).returncode, 0)
-        self.assertRefused("expected 8 *-Data-Bundle.tar.gz")  # the default is the 5.3.0.4/5.3.0.5 set
+    def test_plain_tag_and_legacy_bundle_override(self):
+        self.build(tag="v5.4.0.1", version="5.4.0.1")
+        self.assertEqual(self.check().returncode, 0)
+        self.assertRefused("expected 8 *-Data-Bundle.tar.gz", ENGINEX_EXPECT_BUNDLES=8)
 
     def test_a_backup_file_does_not_stand_in_for_the_image(self):
         # The review's reproduction: both files exist, the list names only the backup.
@@ -152,7 +153,7 @@ chmod 755 "$2"
         # rewrites the list; sign-release.sh runs this check and verifies the signature for the tag.
         rel = (REPO / "tools/az01-packer/build-release.sh").read_text()
         self.assertIn('printf \'%s\\n\' "$TAG" > RELEASE-TAG.txt', rel)
-        self.assertIn("*-Data-Bundle.tar.gz RELEASE-TAG.txt > SHA256SUMS.txt", rel)
+        self.assertIn("sha256sum *-Update.img RELEASE-TAG.txt > SHA256SUMS.txt", rel)
         self.assertIn("RELEASE-TAG.txt; do", (REPO / "tools/az01-packer/build-installer.sh").read_text())
         sign = (REPO / "tools/az01-packer/sign-release.sh").read_text()
         self.assertIn("check-release-manifest.sh", sign)

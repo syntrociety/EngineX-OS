@@ -37,6 +37,7 @@ const (
 	defaultZLPTimeout     = 30 * time.Second
 	defaultStatusTimeout  = 300 * time.Second
 	replyReadSize         = 512
+	maxStaleReplyDrain    = 8
 )
 
 var (
@@ -253,7 +254,7 @@ func (c *Client) WriteData(ctx context.Context, img proto.Image, progress proto.
 		if err := c.writeExact(ctx, hdr, c.cmdTimeout); err != nil {
 			return "", fmt.Errorf("azupdate send header for %q: %w", part, err)
 		}
-		reply, err := c.readReply(ctx, seq, c.cmdTimeout)
+		reply, err := c.readReply(ctx, seq, c.cmdTimeout, true)
 		if err != nil {
 			return "", fmt.Errorf("azupdate read ready for %q: %w", part, err)
 		}
@@ -295,7 +296,7 @@ func (c *Client) WriteData(ctx context.Context, img proto.Image, progress proto.
 		return "", proto.MarkOutcomeUnknown("azupdate write ZLP", err)
 	}
 
-	finalReply, err := c.readReply(ctx, activeSeq, c.statusTimeout)
+	finalReply, err := c.readReply(ctx, activeSeq, c.statusTimeout, false)
 	if err != nil {
 		return "", proto.MarkOutcomeUnknown("azupdate final status", err)
 	}
@@ -303,6 +304,16 @@ func (c *Client) WriteData(ctx context.Context, img proto.Image, progress proto.
 		return "", proto.MarkOutcomeUnknown("azupdate confirm "+activePart, &RefusedError{Partition: activePart, Status: finalReply.Status, Phase: "confirm"})
 	}
 	return activePart, nil
+}
+
+func (c *Client) staleReply(rx []byte) bool {
+	if len(rx) < ReplySize || string(rx[0:4]) != ReplyMagic {
+		return false
+	}
+	cmd := binary.LittleEndian.Uint32(rx[4:8])
+	seq := binary.LittleEndian.Uint32(rx[16:20])
+	pktLen := binary.LittleEndian.Uint16(rx[22:24])
+	return cmd == CmdWritePart && pktLen >= ReplySize && int(pktLen) <= len(rx) && seq > 0 && seq < c.initialSeq
 }
 
 func (c *Client) writeExact(ctx context.Context, data []byte, timeout time.Duration) error {
@@ -321,19 +332,29 @@ func (c *Client) writeExact(ctx context.Context, data []byte, timeout time.Durat
 	return nil
 }
 
-func (c *Client) readReply(ctx context.Context, expectedSeq uint32, timeout time.Duration) (Reply, error) {
+func (c *Client) readReply(ctx context.Context, expectedSeq uint32, timeout time.Duration, skipStale bool) (Reply, error) {
 	if err := ctx.Err(); err != nil {
 		return Reply{}, err
 	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	buf := make([]byte, replyReadSize)
-	n, err := c.dev.ReadBulk(tctx, c.eps.In, buf)
-	if err != nil {
-		return Reply{}, err
+	attempts := 1
+	if skipStale {
+		attempts = maxStaleReplyDrain + 1
 	}
-	if n < 0 || n > len(buf) {
-		return Reply{}, fmt.Errorf("azupdate: invalid ReadBulk count %d", n)
+	for i := 0; i < attempts; i++ {
+		n, err := c.dev.ReadBulk(tctx, c.eps.In, buf)
+		if err != nil {
+			return Reply{}, err
+		}
+		if n < 0 || n > len(buf) {
+			return Reply{}, fmt.Errorf("azupdate: invalid ReadBulk count %d", n)
+		}
+		if skipStale && i+1 < attempts && c.staleReply(buf[:n]) {
+			continue
+		}
+		return ParseReply(buf[:n], CmdWritePart, expectedSeq)
 	}
-	return ParseReply(buf[:n], CmdWritePart, expectedSeq)
+	return Reply{}, errors.New("azupdate: exceeded stale reply drain budget")
 }

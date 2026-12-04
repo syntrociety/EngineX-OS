@@ -55,9 +55,9 @@ const (
 	rbxArtTime       = 3 * time.Second
 )
 
-// uiScopes are the sources the deck's browser can show: the services, and rekordbox
-// while a computer with rekordbox is on the link.
-var uiScopes = append(slices.Clone(uiServices), rekordboxScope)
+// uiScopes are the sources the deck's browser can show: the services, rekordbox
+// while a computer with rekordbox is on the link, and nas when configured.
+var uiScopes = append(slices.Clone(uiServices), rekordboxScope, nasScope) // and each server's "<kind>:<id>"
 
 type rbxLink interface {
 	Tracks() ([]prolink.RekordboxTrack, error)
@@ -116,6 +116,10 @@ func (s *Server) rekordboxHost() *rbxHost {
 	s.uiMu.Lock()
 	on := s.loadUI().ProlinkShare
 	s.uiMu.Unlock()
+	return s.rekordboxHostIf(on)
+}
+
+func (s *Server) rekordboxHostIf(on bool) *rbxHost {
 	if !on {
 		return nil
 	}
@@ -303,6 +307,60 @@ func (g *tidalGateway) rbxRows(ctx context.Context, ip, list string) ([]prolink.
 	return rows, first, err
 }
 
+// rbxBackgroundPrefetchMax bounds how many tracks a browse's background analysis
+// prefetch registers and analyses, so >40k collections never evict page 1 from the
+// gateway map (maxTracks = 40000) or churn /run tmpfs.
+const rbxBackgroundPrefetchMax = 1000
+
+type rbxPrefetchTarget struct {
+	id  int64
+	tid uint32
+}
+
+func rbxTrackRef(ip string, slot byte, t prolink.RekordboxTrack) trackRef {
+	// The list shows the key as the wheel notation or not at all: its tempo column reads nothing else.
+	key := ""
+	if n, mode, ok := enginedb.Camelot(t.Key); ok {
+		key = fmt.Sprintf("%d%c", n, mode)
+	}
+	ref := trackRef{track: providers.Track{
+		ID:         "rbx\x00" + ip + "\x00" + strconv.FormatUint(uint64(t.ID), 10),
+		Title:      t.Title,
+		Artist:     t.Artist,
+		BPM:        t.BPM,
+		Key:        key,
+		DurationMS: t.DurationMS,
+		Provider:   rekordboxScope,
+	}}
+	if slot == 0 && t.Art != 0 { // a computer's cover; a player's medium is left as it was
+		ref.track.CoverURL = rbxCoverScheme + ip + "/" + strconv.FormatUint(uint64(t.Art), 10)
+	}
+	return ref
+}
+
+func (g *tidalGateway) rbxRegisterRows(ip string, slot byte, rows []prolink.RekordboxTrack) ([]any, []rbxPrefetchTarget) {
+	items := make([]any, 0, len(rows))
+	targets := make([]rbxPrefetchTarget, 0, len(rows))
+	admitted := make([]trackRef, 0, len(rows))
+	for _, t := range rows {
+		ref := rbxTrackRef(ip, slot, t)
+		id := g.addTrack(ref)
+		if id == 0 {
+			continue
+		}
+		admitted = append(admitted, ref)
+		targets = append(targets, rbxPrefetchTarget{id: id, tid: t.ID})
+		v := g.trackJSON(id, ref.track)
+		flat := map[string]any{"item": v, "type": "track"}
+		for k, f := range v {
+			flat[k] = f
+		}
+		items = append(items, flat)
+	}
+	g.prewarmArt(admitted)
+	return items, targets
+}
+
 // rbxTracks answers a rekordbox list's tracks. When none of the computer's files can be
 // reached, the first row says so: better than a load that fails.
 func (g *tidalGateway) rbxTracks(w http.ResponseWriter, r *http.Request, ref playlistRef) {
@@ -312,52 +370,73 @@ func (g *tidalGateway) rbxTracks(w http.ResponseWriter, r *http.Request, ref pla
 	prefetch := g.rbxBrowse.begin()
 	rows, first, err := g.rbxRows(r.Context(), ip, list)
 	if err != nil && len(rows) == 0 {
-		fail(w, 502, errors.New(g.s.rbxText("unreadable")))
+		openErr := errors.New(g.s.rbxText("unreadable"))
+		g.logPlaylistOpenFailure(r, http.StatusBadGateway, ref.list.ID, &ref, openErr)
+		fail(w, http.StatusBadGateway, openErr)
 		return
 	}
-	refs := make([]trackRef, len(rows))
-	_, slot := rbxMedia(ip)
-	for i, t := range rows {
-		// The list shows the key as the wheel notation or not at all: its tempo column reads nothing else.
-		key := ""
-		if n, mode, ok := enginedb.Camelot(t.Key); ok {
-			key = fmt.Sprintf("%d%c", n, mode)
-		}
-		refs[i] = trackRef{track: providers.Track{ID: "rbx\x00" + ip + "\x00" + strconv.FormatUint(uint64(t.ID), 10), Title: t.Title, Artist: t.Artist, BPM: t.BPM, Key: key, DurationMS: t.DurationMS, Provider: rekordboxScope}}
-		if slot == 0 && t.Art != 0 { // a computer's cover; a player's medium is left as it was
-			refs[i].track.CoverURL = rbxCoverScheme + ip + "/" + strconv.FormatUint(uint64(t.Art), 10)
-		}
-	}
-	items := g.refItems(refs)
-	noticeCount := 0
+	var notice []any
 	if first != "" {
 		if _, _, _, err := g.rbxFind(r.Context(), ip, first); err != nil {
-			notice := g.trackItems("", false, []providers.Track{{Provider: listNoticeProvider, ID: "rekordbox-files", Title: g.s.rbxText("noshare")}})
-			items = append(notice, items...)
-			noticeCount = len(notice)
+			notice = g.trackItems("", false, []providers.Track{{Provider: listNoticeProvider, ID: "rekordbox-files", Title: g.s.rbxText("noshare")}})
 		}
 	}
-	result := page(r, 500, items)
-	shown := result["items"].([]any)
-	offset := result["offset"].(int) - noticeCount
-	if offset < 0 {
-		shown = shown[min(-offset, len(shown)):]
-		offset = 0
+	noticeCount := len(notice)
+	q := r.URL.Query()
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, lerr := strconv.Atoi(q.Get("limit"))
+	if lerr != nil || limit <= 0 {
+		limit = 500
 	}
+	total := noticeCount + len(rows)
+	offset = max(0, min(offset, total))
+	end := min(total, offset+min(limit, 10000))
+
+	pageItems := make([]any, 0, end-offset)
+	if offset < noticeCount {
+		pageItems = append(pageItems, notice[offset:min(end, noticeCount)]...)
+	}
+	rowStart := max(0, offset-noticeCount)
+	rowEnd := max(rowStart, end-noticeCount)
+	_, slot := rbxMedia(ip)
+	trackItems, pageTargets := g.rbxRegisterRows(ip, slot, rows[rowStart:rowEnd])
+	pageItems = append(pageItems, trackItems...)
+	dropped := (rowEnd - rowStart) - len(pageTargets)
+	result := map[string]any{
+		"limit":              limit,
+		"offset":             offset,
+		"totalNumberOfItems": total - dropped,
+		"items":              pageItems,
+	}
+
 	front, cancel := context.WithCancel(r.Context())
 	stop := context.AfterFunc(prefetch, cancel)
-	if g.rbxPrefetch(front, ip, rows, shown, offset) {
+	if g.rbxPrefetch(front, ip, pageTargets) {
 		rbxMarkLoading()
 	}
 	stop()
 	cancel()
 	respond(w, result)
-	if _, slot := rbxMedia(ip); slot == 0 && len(rows) != 0 {
-		g.rbxBrowse.enqueue(prefetch, func() {
-			release := rbxClaim()
-			defer release()
-			g.rbxPrefetchContinue(prefetch, ip, rows, items[noticeCount:], offset)
-		})
+	if slot == 0 && len(rows) != 0 {
+		var extraRows []prolink.RekordboxTrack
+		if rem := rbxBackgroundPrefetchMax - (rowEnd - rowStart); rem > 0 {
+			after := rows[rowEnd:min(len(rows), rowEnd+rem)]
+			extraRows = append(extraRows, after...)
+			if rem -= len(after); rem > 0 && rowStart > 0 {
+				extraRows = append(extraRows, rows[:min(rowStart, rem)]...)
+			}
+		}
+		bgTargets := pageTargets
+		if len(bgTargets) > rbxBackgroundPrefetchMax {
+			bgTargets = bgTargets[:rbxBackgroundPrefetchMax]
+		}
+		if len(bgTargets) > 0 || len(extraRows) > 0 {
+			g.rbxBrowse.enqueue(prefetch, func() {
+				release := rbxClaim()
+				defer release()
+				g.rbxPrefetchContinue(prefetch, ip, bgTargets, extraRows)
+			})
+		}
 	}
 }
 
@@ -688,9 +767,10 @@ func (g *tidalGateway) rbxStageCopy(ip, p string, size, mtime int64, fetch func(
 		if skip[dir] || syscall.Statfs(dir, &fs) != nil || fs.Flags&1 != 0 || !rbxOwnCache(dir, cache) { // ST_RDONLY
 			continue
 		}
-		// One budget for everything staged on the drive: the Pro DJ Link libraries count too.
+		// Budget for on-demand rekordbox playback copies (.rekordbox-cache). Leftover
+		// .prolink-cache directories are untouched and already reflected in fs.Bavail.
 		room := func() int64 {
-			return rbxRoom(&fs, prolink.DirSize(cache)+prolink.DirSize(filepath.Join(dir, prolink.StagedDir)))
+			return rbxRoom(&fs, prolink.DirSize(cache))
 		}
 		for room() < size && dropOldest(cache) {
 			_ = syscall.Statfs(dir, &fs)

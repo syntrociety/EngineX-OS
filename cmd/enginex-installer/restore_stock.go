@@ -14,19 +14,19 @@ import (
 
 const stockDownloadPage = "https://enginedj.com/downloads"
 const stockUpdateGuide = "https://support.enginedj.com/support/solutions/articles/69000797882"
-const stockReleaseURL = "https://public.inmusiccdn.com/Engine/5.3.0/RELEASE/d41cd81e67f225bf/"
+const stockReleaseURL = "https://public.inmusiccdn.com/Engine/5.4.0/RELEASE/dfc200413d8b1d63/"
 
 // Published by Engine DJ's download page; hashes measured from those exact URLs.
 // EngineX repacks retain the stock AZ01 header, so header identity alone is insufficient.
 var stockFirmware = map[string]struct{ URL, SHA256 string }{
-	"SC5000":       {stockReleaseURL + "SC5000-5.3.0-Update.img", "b6536da4d181d08dfa6b5c3a3b3e90cfaece889cfd7a28d013b3df1349a6c0a6"},
-	"SC5000M":      {stockReleaseURL + "SC5000M-5.3.0-Update.img", "b6536da4d181d08dfa6b5c3a3b3e90cfaece889cfd7a28d013b3df1349a6c0a6"},
-	"SC6000":       {stockReleaseURL + "SC6000-5.3.0-Update.img", "6d004688e643efeb1e430d06308dde255ebe77ff351fd3f168ed164af4ba57cd"},
-	"SC6000M":      {stockReleaseURL + "SC6000M-5.3.0-Update.img", "6d004688e643efeb1e430d06308dde255ebe77ff351fd3f168ed164af4ba57cd"},
-	"PRIMEGO":      {stockReleaseURL + "PRIMEGO-5.3.0-Update.img", "b6536da4d181d08dfa6b5c3a3b3e90cfaece889cfd7a28d013b3df1349a6c0a6"},
-	"PRIME4":       {stockReleaseURL + "PRIME4-5.3.0-Update.img", "8e49313be0ef338d5452631c5772ee5b1d72e076cae65bf69a6df8b5b210029f"},
-	"PRIME2":       {stockReleaseURL + "PRIME2-5.3.0-Update.img", "8e49313be0ef338d5452631c5772ee5b1d72e076cae65bf69a6df8b5b210029f"},
-	"MIXSTREAMPRO": {stockReleaseURL + "MIXSTREAMPRO-5.3.0-Update.img", "8e49313be0ef338d5452631c5772ee5b1d72e076cae65bf69a6df8b5b210029f"},
+	"SC5000":       {stockReleaseURL + "SC5000-5.4.0-Update.img", "42bcc1df69dfc610edbd867351b785309c329f1acada83ee495fbce42849ea7f"},
+	"SC5000M":      {stockReleaseURL + "SC5000M-5.4.0-Update.img", "42bcc1df69dfc610edbd867351b785309c329f1acada83ee495fbce42849ea7f"},
+	"SC6000":       {stockReleaseURL + "SC6000-5.4.0-Update.img", "8a157918f847e835667c5ae69af65ad48f3e3a69a4ae81ac00a3d42986c7a77c"},
+	"SC6000M":      {stockReleaseURL + "SC6000M-5.4.0-Update.img", "8a157918f847e835667c5ae69af65ad48f3e3a69a4ae81ac00a3d42986c7a77c"},
+	"PRIMEGO":      {stockReleaseURL + "PRIMEGO-5.4.0-Update.img", "42bcc1df69dfc610edbd867351b785309c329f1acada83ee495fbce42849ea7f"},
+	"PRIME4":       {stockReleaseURL + "PRIME4-5.4.0-Update.img", "884f4864a2280805795c9828b87a212573610988c53c7e34d5f03f5d1a8c8d13"},
+	"PRIME2":       {stockReleaseURL + "PRIME2-5.4.0-Update.img", "884f4864a2280805795c9828b87a212573610988c53c7e34d5f03f5d1a8c8d13"},
+	"MIXSTREAMPRO": {stockReleaseURL + "MIXSTREAMPRO-5.4.0-Update.img", "884f4864a2280805795c9828b87a212573610988c53c7e34d5f03f5d1a8c8d13"},
 }
 
 const stockEngineXCmd = "test -f /etc/enginex/version.txt || test -f " + migration.ImageDir + "/version.txt"
@@ -49,9 +49,9 @@ func stockImage(ctx context.Context, o *options, prefix string) (string, error) 
 	}
 	path := o.Bundle
 	if path == "" {
-		path = filepath.Join(o.WorkDir, prefix+"-5.3.0-Update.img")
+		path = filepath.Join(o.WorkDir, prefix+"-5.4.0-Update.img")
 		if digest, err := fileSHA256(path); err != nil || digest != firmware.SHA256 {
-			o.say("正在从 Engine DJ 官方下载 "+prefix+" 5.3.0…", "Downloading official Engine DJ 5.3.0 for "+prefix+"...")
+			o.say("正在从 Engine DJ 官方下载 "+prefix+" 5.4.0…", "Downloading official Engine DJ 5.4.0 for "+prefix+"...")
 			if err := downloadLimit(ctx, o, firmware.URL, firmware.SHA256, path, 2<<30); err != nil {
 				return "", fmt.Errorf("official download: %w; download from %s and pass --image <file>; nothing flashed", err, stockDownloadPage)
 			}
@@ -62,7 +62,7 @@ func stockImage(ctx context.Context, o *options, prefix string) (string, error) 
 		return "", err
 	}
 	if digest != firmware.SHA256 {
-		return "", errors.New("不是已验证的官方 Engine OS 5.3.0 镜像，拒绝 EngineX 或修改过的镜像；没有刷写任何东西 / not the verified official Engine OS 5.3.0 image; EngineX or modified images are refused; nothing flashed")
+		return "", errors.New("不是已验证的官方 Engine OS 5.4.0 镜像，拒绝 EngineX 或修改过的镜像；没有刷写任何东西 / not the verified official Engine OS 5.4.0 image; EngineX or modified images are refused; nothing flashed")
 	}
 	return path, nil
 }

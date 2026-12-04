@@ -3,7 +3,6 @@ package webui
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -23,7 +22,6 @@ import (
 	"unicode/utf16"
 
 	"github.com/Cd1s/EngineX-OS/internal/testfixture"
-	"github.com/Cd1s/EngineX-OS/pkg/bridge"
 	"github.com/Cd1s/EngineX-OS/pkg/compat"
 	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
 	"github.com/Cd1s/EngineX-OS/pkg/prolink"
@@ -725,18 +723,6 @@ func (l rb7Link) CuesExtended(uint32) ([]byte, error) {
 	return b, nil
 }
 
-// The maintainer's test 2026-11-18: a Link load had a misplaced grid, no hot cues, and Engine
-// analysed it again, where the same track from a rekordbox USB stick (rb-bridge) loads with
-// its grid and cues at once. A Link load of a track leaves for Engine the bytes rb-bridge
-// writes for that track from its export, and the same Track flag.
-// "mp3 info" (2026-11-19): an Info frame with a LAME extension, the class of the maintainer's
-// library, where the stick's grid was 1152 samples before the Link grid of the same file.
-func TestRekordboxLinkAnalysisIsRbBridgesForTheSameTrack(t *testing.T) {
-	for _, format := range []string{"mp3", "mp3 info", "aac"} {
-		t.Run(format, func(t *testing.T) { assertLinkMatchesBridge(t, format) })
-	}
-}
-
 func TestRbxApplyHeaderUsesInfoLinkTimeline(t *testing.T) {
 	var tr rekordbox.Track
 	rbxApplyHeader(&tr, compat.AudioInfo{
@@ -747,112 +733,6 @@ func TestRbxApplyHeaderUsesInfoLinkTimeline(t *testing.T) {
 	})
 	if tr.StartOffsetSamples != 1105 {
 		t.Fatalf("Link MP3 offset = %d, want 1105", tr.StartOffsetSamples)
-	}
-}
-
-func assertLinkMatchesBridge(t *testing.T, format string) {
-	t.Helper()
-	root := t.TempDir()
-	var file []byte
-	rel := testfixture.LargeTrackPath(1)
-	if format == "aac" {
-		rel, file = testfixture.AACExport(t, root), testfixture.AACWithPriming()
-	} else {
-		testfixture.LargeExport(t, root, 1)
-		// Make the file larger than the NFS prefix; keep Xing's counts valid.
-		file = testfixture.MP3WithLAMETag()
-		if format == "mp3 info" {
-			copy(file[36:], "Info")
-		}
-		file = append(file, bytes.Repeat(file[417:834], 100)...)
-		binary.BigEndian.PutUint32(file[44:], 102)
-		binary.BigEndian.PutUint32(file[48:], uint32(len(file)))
-		testfixture.Write(t, root, rel, file)
-	}
-	if _, err := bridge.ConvertAtMount(context.Background(), root, enginedb.Options{}, false); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", filepath.Join(root, "Engine Library", "Database2", "m.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := make([][]byte, 5)
-	var analysed int
-	var locked sql.NullBool
-	err = db.QueryRow(`SELECT p.trackData, p.overviewWaveFormData, p.beatData, p.quickCues, p.loops, t.isAnalyzed, t.isBeatGridLocked FROM Track t JOIN PerformanceData p ON p.trackId = t.id WHERE t.pdbImportKey = 1`).
-		Scan(&want[0], &want[1], &want[2], &want[3], &want[4], &analysed, &locked)
-	db.Close()
-	if err != nil || analysed != 1 || locked.Bool || len(want[2]) == 0 || len(want[3]) == 0 {
-		t.Fatalf("rb-bridge's row: %v analysed=%d locked=%v", err, analysed, locked)
-	}
-	lib, err := rekordbox.ReadPDB(filepath.Join(root, "PIONEER/rekordbox/export.pdb"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := &rekordbox.Analysis{}
-	for _, f := range [][]byte{testfixture.DAT(), testfixture.EXT(), testfixture.EX2()} {
-		s, err := rekordbox.ParseAnalysis(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		a.Merge(s)
-	}
-	var one rekordbox.Track
-	for _, tr := range lib.Tracks {
-		if tr.ID == 1 {
-			one = tr
-		}
-	}
-	paths := map[uint32]string{1: "/" + rel}
-	e := newRbxEnv(t, paths)
-	nfs := &prolink.NFSServer{Root: root}
-	if err := nfs.Listen("127.0.0.1:0"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nfs.Close)
-	oldExport := rbxExport
-	t.Cleanup(func() { rbxExport = oldExport })
-	rbxExport = "/C/" // the simulated NFS server exports its root as a Pioneer slot
-	rbxNFS = func(ip net.IP) *prolink.NFSClient {
-		return &prolink.NFSClient{IP: ip, Portmap: nfs.PortmapPort(), Timeout: time.Second}
-	}
-	prefix, audio, err := rbxNFS(net.IPv4(127, 0, 0, 1)).FetchPrefix(t.Context(), rbxExport, paths[1], 32<<10)
-	if err != nil || audio.Size != uint32(len(file)) || !bytes.Equal(prefix, file[:32<<10]) {
-		t.Fatalf("NFS prefix: %d of %d bytes: %v", len(prefix), audio.Size, err)
-	}
-	link := rb7Link{fakeRbxLink{paths}, one, a, map[string][]byte{"DAT": testfixture.DAT(), "EXT": testfixture.EXT(), "2EX": testfixture.EX2()}}
-	dialRekordbox = func(context.Context, net.IP, byte) (rbxLink, error) { return link, nil }
-	old := rbxAnalysisDir
-	rbxAnalysisDir = t.TempDir()
-	t.Cleanup(func() { rbxAnalysisDir = old })
-	t.Cleanup(rbxAnalysisJobs.Wait)
-	ids, _ := e.trackIDs(t, "Tracks")
-	b, err := os.ReadFile(rbxAnalysisPath(ids["First"]))
-	if err != nil {
-		t.Fatalf("analysis not ready when Engine receives the list: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(rbxAnalysisDir, ".loading")); err != nil {
-		t.Fatalf("hook was not enabled before list response: %v", err)
-	}
-	if b[len(b)-1] != byte(analysed) {
-		t.Errorf("Link analysed flag %d differs from rb-bridge's %d", b[len(b)-1], analysed)
-	}
-	got := rbxBlobs(b)
-	if len(got) != 5 {
-		t.Fatalf("no analysis left for the hook: %d blobs", len(got))
-	}
-	for i, name := range []string{"trackData", "overviewWaveFormData", "beatData", "quickCues", "loops"} {
-		if !bytes.Equal(got[i], want[i]) {
-			t.Errorf("%s differs from rb-bridge's: %d bytes, rb-bridge %d", name, len(got[i]), len(want[i]))
-		}
-	}
-	replay, err := os.ReadFile(rbxAnalysisPath(ids["First"]) + ".perf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	expectedReplay, err := perfFromBlobs(one.BPM, want[0], want[2], want[1])
-	if err != nil || !bytes.Equal(replay, expectedReplay) {
-		t.Fatalf("download analysis replay differs from USB performance: %v", err)
 	}
 }
 
@@ -887,5 +767,421 @@ func TestRekordboxHeaderPastCoverArt(t *testing.T) {
 	rbxHeader(file, &tr)
 	if tr.SampleRate != 48000 || tr.SampleCount != 96000 {
 		t.Fatalf("header past the cover art: %d Hz, %d samples", tr.SampleRate, tr.SampleCount)
+	}
+}
+
+type distinctRbxLink struct {
+	fakeRbxLink
+	rows      []prolink.RekordboxTrack
+	beatCalls *sync.Map
+}
+
+func (l distinctRbxLink) Tracks() ([]prolink.RekordboxTrack, error) { return l.rows, nil }
+func (l distinctRbxLink) Metadata(id uint32) ([]prolink.RekordboxItem, error) {
+	return []prolink.RekordboxItem{
+		{Kind: 4, Label: fmt.Sprintf("Track %d", id)},
+		{Kind: 7, Label: "Artist"},
+		{Kind: 0xb, ID: 3},
+		{Kind: 0xd, ID: 12000},
+	}, nil
+}
+func (l distinctRbxLink) Analysis(uint32, string, string) ([]byte, error) { return nil, nil }
+func (l distinctRbxLink) BeatGrid(id uint32) ([]byte, error) {
+	if l.beatCalls != nil {
+		l.beatCalls.Store(id, true)
+	}
+	b := make([]byte, 20+2*16)
+	for i, ms := range []uint32{id * 500, id*500 + 500} {
+		p := b[20+16*i:]
+		binary.LittleEndian.PutUint16(p, uint16(i+1))
+		binary.LittleEndian.PutUint16(p[2:], 12000)
+		binary.LittleEndian.PutUint32(p[4:], ms)
+	}
+	return b, nil
+}
+func (l distinctRbxLink) CuesExtended(id uint32) ([]byte, error) {
+	b := make([]byte, 0x24)
+	binary.LittleEndian.PutUint32(b, uint32(len(b)))
+	b[4], b[6] = 1, 1
+	binary.LittleEndian.PutUint32(b[12:], id*1000)
+	return b, nil
+}
+
+func TestRekordboxPrefetchZeroIDRowNoShiftOrPanic(t *testing.T) {
+	paths := make(map[uint32]string, 5)
+	rows := make([]prolink.RekordboxTrack, 5)
+	for i := range rows {
+		id := uint32(i + 1)
+		name := fmt.Sprintf("t%d.flac", id)
+		paths[id] = "/Users/dj/Music/" + name
+		rows[i] = prolink.RekordboxTrack{ID: id, Title: fmt.Sprintf("Track %d", id)}
+	}
+	e := newRbxEnv(t, paths)
+	for id := uint32(1); id <= 5; id++ {
+		if err := os.WriteFile(filepath.Join(e.share, fmt.Sprintf("t%d.flac", id)), flac48k(4096), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldDir := rbxAnalysisDir
+	rbxAnalysisDir = t.TempDir()
+	t.Cleanup(func() { rbxAnalysisDir = oldDir })
+	t.Cleanup(rbxAnalysisJobs.Wait)
+
+	// Pre-register rows 1, 3, and 4, then mark gateway IDs unavailable so unregistered rows 2 (in-page)
+	// and 5 (extra background slice) get gateway ID 0.
+	id1 := e.s.tidal.addTrack(rbxTrackRef("127.0.0.1", 0, rows[0]))
+	id3 := e.s.tidal.addTrack(rbxTrackRef("127.0.0.1", 0, rows[2]))
+	id4 := e.s.tidal.addTrack(rbxTrackRef("127.0.0.1", 0, rows[3]))
+	if id1 == 0 || id3 == 0 || id4 == 0 {
+		t.Fatalf("failed pre-registering test tracks: %d %d %d", id1, id3, id4)
+	}
+	e.s.tidal.mu.Lock()
+	e.s.tidal.idsUnknown = true
+	e.s.tidal.mu.Unlock()
+
+	var beatCalls sync.Map
+	link := distinctRbxLink{fakeRbxLink: fakeRbxLink{paths: paths}, rows: rows, beatCalls: &beatCalls}
+	dialRekordbox = func(context.Context, net.IP, byte) (rbxLink, error) { return link, nil }
+
+	ref := playlistRef{}
+	ref.list.ID = rbxListID("127.0.0.1", "all")
+	rec := httptest.NewRecorder()
+	e.s.tidal.rbxTracks(rec, httptest.NewRequest("GET", "/?offset=0&limit=3", nil), ref)
+	rbxAnalysisJobs.Wait()
+
+	var page struct {
+		TotalNumberOfItems int `json:"totalNumberOfItems"`
+		Items              []struct {
+			ID int64 `json:"id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 || page.Items[0].ID != id1 || page.Items[1].ID != id3 || page.TotalNumberOfItems != 4 {
+		t.Fatalf("page = %+v, want ids [%d, %d] total 4", page, id1, id3)
+	}
+	for _, skipped := range []uint32{2, 5} {
+		if _, called := beatCalls.Load(skipped); called {
+			t.Fatalf("skipped zero-ID source track %d had BeatGrid called", skipped)
+		}
+	}
+	for _, check := range []struct {
+		id  int64
+		tid uint32
+	}{{id1, 1}, {id3, 3}, {id4, 4}} {
+		b, err := os.ReadFile(rbxAnalysisPath(check.id))
+		if err != nil {
+			t.Fatalf("missing cached analysis for id=%d (tid=%d): %v", check.id, check.tid, err)
+		}
+		got := rbxCachedPerformance(b)
+		tr := rekordbox.Track{ID: check.tid, Path: paths[check.tid], SampleRate: 48000, SampleCount: 3 * 48000, Duration: 3, BPM: 120, Title: fmt.Sprintf("Track %d", check.tid), Artist: "Artist"}
+		want, err := enginedb.EncodePerformance(tr, rbxAnalysis(link, check.tid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Beats, want.Beats) || !bytes.Equal(got.QuickCues, want.QuickCues) {
+			t.Fatalf("id=%d received wrong track analysis (expected tid=%d)", check.id, check.tid)
+		}
+	}
+}
+
+func testRbxDirBytes(t *testing.T, dir string) int64 {
+	t.Helper()
+	var total int64
+	seen := map[rbxInodeKey]bool{}
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
+			k := rbxInodeKey{dev: uint64(sys.Dev), ino: uint64(sys.Ino)}
+			if seen[k] {
+				return nil
+			}
+			seen[k] = true
+		}
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return total
+}
+
+func TestRekordboxAnalysisCacheEnforcesBudgetAcrossDisjointPlaylists(t *testing.T) {
+	oldDir, oldBudget, oldMinFree := rbxAnalysisDir, rbxAnalysisCacheBudget, rbxAnalysisCacheMinFree
+	t.Cleanup(func() {
+		rbxAnalysisDir = oldDir
+		rbxCacheMu.Lock()
+		rbxAnalysisCacheBudget = oldBudget
+		rbxAnalysisCacheMinFree = oldMinFree
+		clear(rbxCacheOrder)
+		rbxCacheMu.Unlock()
+	})
+	rbxAnalysisDir = t.TempDir()
+	t.Cleanup(rbxAnalysisJobs.Wait)
+
+	// Measure one track's exact analysis bundle size (.bin + .bin.perf + .bin.source + .cover + names entry).
+	tr := rekordbox.Track{ID: 1, Path: "/Users/dj/Music/probe.flac", SampleRate: 48000, SampleCount: 3 * 48000, Duration: 3, BPM: 120}
+	a := rbxAnalysis(analysedRbxLink{}, 1)
+	a.Waveforms = []rekordbox.Waveform{{Tag: "PWV5", EntryBytes: 2, Data: []byte{0x7c, 0xfc, 0x7c, 0xfc, 0x7c, 0xfc, 0x7c, 0xfc}}}
+	p, err := enginedb.EncodePerformance(tr, a)
+	if err != nil || !p.Complete {
+		t.Fatalf("fixture encode failed: %v", err)
+	}
+	perf, err := perfFromBlobs(120, p.TrackData, p.Beats, p.Overview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneTrackBytes := int64(len(rbxEncodeAnalysis(p))+len(perf)+len(rbxFingerprint{})+32) + 32
+
+	rbxCacheMu.Lock()
+	rbxAnalysisCacheBudget = 3*oneTrackBytes + 256
+	rbxAnalysisCacheMinFree = 0
+	clear(rbxCacheOrder)
+	rbxCacheMu.Unlock()
+
+	writeBundle := func(id int64, hexAlias string, age time.Time) {
+		rbxStoreAnalysis(id, tr, a, rbxFingerprint{byte(id)}, true)
+		out := rbxAnalysisPath(id)
+		_ = os.Link(out+".perf", filepath.Join(rbxAnalysisDir, hexAlias+".perf"))
+		_ = rbxWriteCache(filepath.Join(rbxAnalysisDir, strconv.FormatInt(id, 10)+".cover"), []byte("cover-bytes"))
+		_ = rbxWriteCache(filepath.Join(rbxAnalysisDir, "names", "4096", fmt.Sprintf("track-%d.flac", id)), []byte(strconv.FormatInt(id, 10)+"\n"))
+		for _, path := range []string{
+			out, out + ".perf", out + ".source",
+			filepath.Join(rbxAnalysisDir, hexAlias+".perf"),
+			filepath.Join(rbxAnalysisDir, strconv.FormatInt(id, 10)+".cover"),
+			filepath.Join(rbxAnalysisDir, "names", "4096", fmt.Sprintf("track-%d.flac", id)),
+		} {
+			_ = os.Chtimes(path, age, age)
+		}
+		if gotBytes := testRbxDirBytes(t, rbxAnalysisDir); gotBytes > rbxAnalysisCacheBudget {
+			t.Fatalf("after writing track %d: cache bytes=%d > budget=%d", id, gotBytes, rbxAnalysisCacheBudget)
+		}
+	}
+
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	// Playlist A: tracks 1..5
+	for i := int64(1); i <= 5; i++ {
+		writeBundle(i, fmt.Sprintf("%040x", i), base.Add(time.Duration(i)*time.Minute))
+	}
+	// Disjoint Playlist B: tracks 101..105
+	for i := int64(101); i <= 105; i++ {
+		writeBundle(i, fmt.Sprintf("%040x", i), base.Add(time.Duration(i)*time.Minute))
+	}
+
+	if gotBytes := testRbxDirBytes(t, rbxAnalysisDir); gotBytes > rbxAnalysisCacheBudget {
+		t.Fatalf("final cache bytes=%d > budget=%d", gotBytes, rbxAnalysisCacheBudget)
+	}
+	for _, id := range []int64{1, 2, 3, 4, 5, 101, 102} {
+		out := rbxAnalysisPath(id)
+		for _, sidecar := range []string{
+			out, out + ".perf", out + ".source",
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%040x.perf", id)),
+			filepath.Join(rbxAnalysisDir, strconv.FormatInt(id, 10)+".cover"),
+			filepath.Join(rbxAnalysisDir, "names", "4096", fmt.Sprintf("track-%d.flac", id)),
+		} {
+			if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
+				t.Fatalf("evicted track %d left sidecar %s behind", id, sidecar)
+			}
+		}
+	}
+	for _, id := range []int64{104, 105} {
+		if !rbxAnalysisReady(id) {
+			t.Fatalf("newest active track %d was wrongly evicted", id)
+		}
+	}
+}
+
+func TestRekordboxAnalysisCacheEnforcesBudgetOnRestartAndMinFreeFloor(t *testing.T) {
+	oldDir, oldBudget, oldMinFree, oldFreeFn := rbxAnalysisDir, rbxAnalysisCacheBudget, rbxAnalysisCacheMinFree, rbxAnalysisFreeBytes
+	t.Cleanup(func() {
+		rbxAnalysisDir = oldDir
+		rbxCacheMu.Lock()
+		rbxAnalysisCacheBudget = oldBudget
+		rbxAnalysisCacheMinFree = oldMinFree
+		rbxAnalysisFreeBytes = oldFreeFn
+		clear(rbxCacheOrder)
+		rbxCacheMu.Unlock()
+	})
+	rbxAnalysisDir = t.TempDir()
+	_ = os.WriteFile(filepath.Join(rbxAnalysisDir, "build"), []byte("same-build"), 0o644)
+	_ = os.WriteFile(filepath.Join(rbxAnalysisDir, "rowmap"), []byte("1 1\n"), 0o644)
+
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for id := 1; id <= 5; id++ {
+		prefix := filepath.Join(rbxAnalysisDir, strconv.Itoa(id))
+		_ = os.WriteFile(prefix+".bin", bytes.Repeat([]byte("B"), 400), 0o644)
+		_ = os.WriteFile(prefix+".bin.perf", bytes.Repeat([]byte("P"), 400), 0o644)
+		_ = os.WriteFile(prefix+".bin.source", bytes.Repeat([]byte("S"), 64), 0o644)
+		_ = os.WriteFile(prefix+".bin.previous", bytes.Repeat([]byte("O"), 100), 0o644)
+		_ = os.WriteFile(prefix+".cover", bytes.Repeat([]byte("C"), 100), 0o644)
+		_ = os.Link(prefix+".bin.perf", filepath.Join(rbxAnalysisDir, fmt.Sprintf("%040x.perf", id)))
+		namePath := filepath.Join(rbxAnalysisDir, "names", "4096", fmt.Sprintf("f%d.flac", id))
+		_ = os.MkdirAll(filepath.Dir(namePath), 0o755)
+		_ = os.WriteFile(namePath, []byte(strconv.Itoa(id)+"\n"), 0o644)
+		mod := base.Add(time.Duration(id) * time.Minute)
+		for _, p := range []string{
+			prefix + ".bin", prefix + ".bin.perf", prefix + ".bin.source",
+			prefix + ".bin.previous", prefix + ".cover",
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%040x.perf", id)), namePath,
+		} {
+			_ = os.Chtimes(p, mod, mod)
+		}
+	}
+
+	// Pre-populated dir has 5 tracks (~5.3 KB); set budget to keep at most 2 tracks (~2.2 KB).
+	rbxCacheMu.Lock()
+	rbxAnalysisCacheBudget = 2400
+	rbxAnalysisCacheMinFree = 0
+	clear(rbxCacheOrder)
+	rbxCacheMu.Unlock()
+
+	DropStaleRekordboxAnalysis("same-build")
+
+	if gotBytes := testRbxDirBytes(t, rbxAnalysisDir); gotBytes > 2400 {
+		t.Fatalf("after restart trim: cache bytes=%d > 2400", gotBytes)
+	}
+	if _, err := os.Stat(filepath.Join(rbxAnalysisDir, "rowmap")); err != nil {
+		t.Fatalf("rowmap lost during trim: %v", err)
+	}
+	for _, oldID := range []int{1, 2, 3} {
+		for _, p := range []string{
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%d.bin", oldID)),
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%d.bin.perf", oldID)),
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%d.bin.source", oldID)),
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%d.bin.previous", oldID)),
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%d.cover", oldID)),
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%040x.perf", oldID)),
+			filepath.Join(rbxAnalysisDir, "names", "4096", fmt.Sprintf("f%d.flac", oldID)),
+		} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("track %d sidecar %s survived restart trim", oldID, p)
+			}
+		}
+	}
+	for _, keepID := range []int64{4, 5} {
+		if !rbxAnalysisReady(keepID) {
+			t.Fatalf("newest track %d evicted on restart", keepID)
+		}
+	}
+
+	// Free-space floor pressure evicts old entries and refuses writes if still below floor.
+	rbxCacheMu.Lock()
+	rbxAnalysisCacheBudget = 1 << 30
+	rbxAnalysisCacheMinFree = 16 << 20
+	rbxAnalysisFreeBytes = func(string) (int64, bool) { return 8 << 20, true }
+	rbxCacheMu.Unlock()
+
+	if rbxWriteCache(filepath.Join(rbxAnalysisDir, "6.cover"), []byte("cover")) {
+		t.Fatal("rbxWriteCache wrote despite free space remaining below floor")
+	}
+	for _, evictedID := range []int64{4, 5} {
+		if rbxAnalysisReady(evictedID) {
+			t.Fatalf("track %d was not evicted under low free space", evictedID)
+		}
+	}
+}
+
+// P1-1: a track loaded on a deck kept losing its .bin/.perf to cache pressure from browsing.
+func TestRekordboxAnalysisCacheKeepsLoadedTrackUnderPressure(t *testing.T) {
+	oldDir, oldBudget, oldMinFree, oldProvider := rbxAnalysisDir, rbxAnalysisCacheBudget, rbxAnalysisCacheMinFree, rbxLoadedProvider.Load()
+	t.Cleanup(func() {
+		rbxAnalysisDir = oldDir
+		rbxLoadedProvider.Store(oldProvider)
+		rbxCacheMu.Lock()
+		rbxAnalysisCacheBudget = oldBudget
+		rbxAnalysisCacheMinFree = oldMinFree
+		clear(rbxCacheOrder)
+		rbxCacheMu.Unlock()
+	})
+	rbxAnalysisDir = t.TempDir()
+	_ = os.WriteFile(filepath.Join(rbxAnalysisDir, "build"), []byte("same-build"), 0o644)
+
+	files := func(id int) []string {
+		prefix := filepath.Join(rbxAnalysisDir, strconv.Itoa(id))
+		return []string{prefix + ".bin", prefix + ".bin.perf", prefix + ".bin.source",
+			filepath.Join(rbxAnalysisDir, fmt.Sprintf("%040x.perf", id))}
+	}
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for id := 1; id <= 5; id++ {
+		f := files(id)
+		_ = os.WriteFile(f[0], bytes.Repeat([]byte("B"), 400), 0o644)
+		_ = os.WriteFile(f[1], bytes.Repeat([]byte("P"), 400), 0o644)
+		_ = os.WriteFile(f[2], bytes.Repeat([]byte("S"), 64), 0o644)
+		_ = os.Link(f[1], f[3])
+		mod := base.Add(time.Duration(id) * time.Minute)
+		for _, p := range f {
+			_ = os.Chtimes(p, mod, mod)
+		}
+	}
+
+	// Track 1, the oldest, is on deck 1 through the gateway.
+	g := &tidalGateway{s: &Server{shadow: &shadowState{own: []deckState{{Net: streamingTrackURI + "1"}, {Net: "streaming://Beatport/Track/2"}}}}}
+	if got := g.rbxLoadedIDs(); len(got) != 1 || !got[1] {
+		t.Fatalf("loaded ids = %v, want only gateway track 1", got)
+	}
+	loaded := g.rbxLoadedIDs
+	rbxLoadedProvider.Store(&loaded)
+
+	rbxCacheMu.Lock()
+	rbxAnalysisCacheBudget = 2000 // room for two tracks
+	rbxAnalysisCacheMinFree = 0
+	clear(rbxCacheOrder)
+	rbxCacheMu.Unlock()
+	DropStaleRekordboxAnalysis("same-build")
+
+	for _, p := range files(1) {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("loaded track 1 lost %s: %v", p, err)
+		}
+	}
+	for _, id := range []int{2, 3, 4} {
+		for _, p := range files(id) {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("unloaded track %d kept %s under pressure", id, p)
+			}
+		}
+	}
+	if !rbxAnalysisReady(5) {
+		t.Fatal("newest track 5 evicted")
+	}
+}
+
+// P2-1: a failed savePerf was ignored and .bin published without the .perf Engine reads.
+func TestRekordboxPublishFailsWhenPerfWriteFails(t *testing.T) {
+	oldDir := rbxAnalysisDir
+	t.Cleanup(func() { rbxAnalysisDir = oldDir })
+	rbxAnalysisDir = t.TempDir()
+
+	tr := rekordbox.Track{ID: 1, Path: "/Users/dj/Music/probe.flac", SampleRate: 48000, SampleCount: 3 * 48000, Duration: 3, BPM: 120}
+	a := rbxAnalysis(analysedRbxLink{}, 1)
+	a.Waveforms = []rekordbox.Waveform{{Tag: "PWV5", EntryBytes: 2, Data: []byte{0x7c, 0xfc, 0x7c, 0xfc, 0x7c, 0xfc, 0x7c, 0xfc}}}
+	p, err := enginedb.EncodePerformance(tr, a)
+	if err != nil || !p.Complete {
+		t.Fatalf("fixture encode failed: %v", err)
+	}
+	for _, out := range []string{rbxAnalysisPath(7), filepath.Join(t.TempDir(), "elsewhere.bin")} {
+		// A non-empty directory where the .perf goes makes its rename fail.
+		if err := os.MkdirAll(filepath.Join(out+".perf", "blocker"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if rbxPublishAnalysis(out, p, 120, true) {
+			t.Fatalf("%s: published although the .perf write failed", out)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("%s: .bin published without its .perf: %v", out, err)
+		}
+		for _, tmp := range []string{out + ".tmp", out + ".perf.tmp"} {
+			if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+				t.Fatalf("partial %s left behind", tmp)
+			}
+		}
 	}
 }

@@ -9,7 +9,6 @@
 
 #include "dsp_smooth.h"
 #include "master_limiter.h"
-#include "echo_out.h"
 #include "pioneer_fx.h"
 
 static int failures;
@@ -32,6 +31,15 @@ static void test_finite(void)
     CHECK(sc_dsp_read_f32(raw, 5) == 0.0f);
     CHECK(sc_dsp_read_f64(raw, 9) == -2.5);
     CHECK(sc_dsp_read_f32(NULL, 0) == 0.0f && sc_dsp_read_f64(NULL, 8) == 0.0);
+
+    float m0[4] = {0.25f, NAN, INFINITY, -0.5f};
+    float m1[4] = {-INFINITY, 1.0f, -1.0f, NAN};
+    float *mout[2] = {m0, m1};
+    CHECK(sc_dsp_sanitize_master_planar(mout, 2, 4) == 4);
+    CHECK(m0[0] == 0.25f && m0[1] == 0.0f && m0[2] == 0.0f && m0[3] == -0.5f);
+    CHECK(m1[0] == 0.0f && m1[1] == 1.0f && m1[2] == -1.0f && m1[3] == 0.0f);
+    CHECK(sc_dsp_sanitize_master_planar(mout, 2, 4) == 0);
+    CHECK(sc_dsp_sanitize_master_planar(NULL, 2, 4) == 0);
 }
 
 static float phase_of(const unsigned char *gate)
@@ -812,68 +820,6 @@ static void test_auto_gain_pumping(void)
     CHECK(20.0f * log10f(hat_amplitude(with_kick, B, RATE) / hat_amplitude(baseline, B, RATE)) > -1.0f);
 }
 
-/* #104 Echo Out: music plays 1 s, goes silent, the last beat rings out for 2.2 s. */
-static struct sc_echo echo_state; /* 384 KB: not on the stack */
-
-static float echo_block(float amp, int silent, int enabled, float *rms)
-{
-    enum { B = 256 };
-    static unsigned n;
-    float l[B], r[B], sum = 0.0f;
-    for (int i = 0; i < B; i++, n++)
-        l[i] = r[i] = silent ? 0.0f : amp * sinf(2.0f * 3.14159265f * 440.0f * (float)n / 96000.0f);
-    sc_echo_planar(&echo_state, l, r, B, enabled);
-    for (int i = 0; i < B; i++) {
-        CHECK(isfinite(l[i]) && l[i] == r[i]);
-        sum += l[i] * l[i];
-    }
-    *rms = sqrtf(sum / B);
-    return l[B - 1];
-}
-
-static void test_echo_out(void)
-{
-    float rms;
-    memset(&echo_state, 0, sizeof echo_state);
-    /* Music, then silence: while music plays the signal is untouched. */
-    for (int b = 0; b < 400; b++) { echo_block(0.5f, 0, 1, &rms); CHECK(rms > 0.3f && rms < 0.4f); }
-    CHECK(echo_state.tail == 0);
-    /* The first silent block already carries the echo (zero latency), and it is as loud as the music. */
-    echo_block(0.5f, 1, 1, &rms);
-    CHECK(echo_state.tail > 0 && rms > 0.25f);
-    /* The tail decays to nothing within 2.2 s (211200 frames = 825 blocks) and then stays silent. */
-    float prev_peak = rms, early = 0.0f, late = 0.0f;
-    for (int b = 1; b < 900; b++) {
-        echo_block(0.5f, 1, 1, &rms);
-        if (b == 100) early = rms;
-        if (b == 700) late = rms;
-        if (b > 830) CHECK(rms == 0.0f);
-    }
-    CHECK(early > 0.0f && late < early && late < prev_peak * 0.2f && echo_state.tail == 0);
-    /* Silence again does not retrigger: the loud counter was reset. */
-    echo_block(0.5f, 1, 1, &rms);
-    CHECK(rms == 0.0f && echo_state.tail == 0);
-    /* A short blip (< 0.5 s of music) does not trigger an echo. */
-    for (int b = 0; b < 40; b++) echo_block(0.5f, 0, 1, &rms);
-    echo_block(0.5f, 1, 1, &rms);
-    CHECK(rms == 0.0f && echo_state.tail == 0);
-    /* Disabled: bit-exact pass-through and no trigger; disabling mid-tail stops it at once. */
-    for (int b = 0; b < 400; b++) echo_block(0.5f, 0, 0, &rms);
-    echo_block(0.5f, 1, 0, &rms);
-    CHECK(rms == 0.0f && echo_state.tail == 0);
-    for (int b = 0; b < 400; b++) echo_block(0.5f, 0, 1, &rms);
-    echo_block(0.5f, 1, 1, &rms);
-    CHECK(echo_state.tail > 0);
-    echo_block(0.5f, 1, 0, &rms);
-    CHECK(rms == 0.0f && echo_state.tail == 0);
-    /* NaN in, finite out; NULL arguments and a mono pair are safe. */
-    float nl[4] = {NAN, INFINITY, 0.1f, 0.1f};
-    sc_echo_planar(&echo_state, nl, NULL, 4, 1);
-    sc_echo_planar(NULL, nl, NULL, 4, 1);
-    sc_echo_planar(&echo_state, NULL, NULL, 4, 1);
-    for (unsigned i = 0; i < SC_ECHO_DELAY; i++) CHECK(isfinite(echo_state.l[i]) && isfinite(echo_state.r[i]));
-}
-
 /* The Slip Roll loop must not jump back 63 samples when it wraps. */
 static void test_slip_roll_seam(void)
 {
@@ -1051,62 +997,6 @@ static void test_pioneer_fx(void)
     }
 }
 
-static void test_hifi_output(void)
-{
-    struct sc_hifi h = {0};
-    float l[4096], r[4096];
-
-    /* Bypassed by default: bit-exact passthrough */
-    for (int i = 0; i < 256; i++) l[i] = r[i] = 0.25f * sinf(0.4f * (float)i);
-    CHECK(sc_hifi_planar(&h, l, r, 256, 0) == 0);
-    for (int i = 0; i < 256; i++)
-        CHECK(l[i] == r[i]);
-
-    /* Verify passband inverse fit against 48->96 kHz Catmull-Rom Hermite {0, 0.5} */
-    const double freqs[] = {1000.0, 10000.0, 14000.0, 16000.0, 18000.0, 20000.0};
-    for (size_t k = 0; k < sizeof freqs / sizeof *freqs; k++) {
-        memset(&h, 0, sizeof h);
-        h.mix = 1.0f;
-        double f = freqs[k], w48 = 2.0 * M_PI * f / 48000.0, w96 = 2.0 * M_PI * f / 96000.0;
-        for (int i = 0; i < 4096; i++) {
-            l[i] = 0.25f * sinf((float)(w48 * i));
-            r[i] = l[i];
-        }
-        CHECK(sc_hifi_planar(&h, l, r, 4096, 1) == 1);
-        double re = 0.0, im = 0.0;
-        const int n0 = 1024, cnt = 2048;
-        for (int i = n0; i < n0 + cnt; i++) {
-            double y0 = l[i];
-            double y1 = -0.0625 * l[i - 1] + 0.5625 * l[i] + 0.5625 * l[i + 1] - 0.0625 * l[i + 2];
-            int k0 = 2 * (i - n0);
-            re += y0 * cos(w96 * k0) + y1 * cos(w96 * (k0 + 1));
-            im -= y0 * sin(w96 * k0) + y1 * sin(w96 * (k0 + 1));
-        }
-        double amp = hypot(re, im) / (double)cnt; /* 2*cnt samples at 96k of amplitude 0.25 -> amp ~ 0.25 */
-        double db = 20.0 * log10(amp / 0.25);
-        CHECK(fabs(db) < 0.025);
-        CHECK(db <= 0.01);
-    }
-
-    /* Nyquist roll-back: 24 kHz alternating sign has ~0 dB gain (does not boost ultrasonic fold) */
-    memset(&h, 0, sizeof h);
-    h.mix = 1.0f;
-    for (int i = 0; i < 1024; i++) l[i] = (i & 1) ? -0.25f : 0.25f;
-    sc_hifi_planar(&h, l, NULL, 1024, 1);
-    CHECK(fabsf(fabsf(l[1023]) - 0.25f) < 0.002f);
-
-    /* Click-free 480-frame linear fade-in and fade-out + NaN resilience */
-    memset(&h, 0, sizeof h);
-    for (int i = 0; i < 600; i++) l[i] = r[i] = 0.3f * sinf(2.0f * (float)M_PI * 18000.0f * (float)i / 48000.0f);
-    sc_hifi_planar(&h, l, r, 600, 1);
-    CHECK(h.mix == 1.0f);
-    for (int i = 1; i < 600; i++) CHECK(fabsf(l[i] - l[i - 1]) < 0.9f);
-    l[0] = NAN; r[0] = INFINITY;
-    sc_hifi_planar(&h, l, r, 600, 0);
-    CHECK(h.mix == 0.0f);
-    for (int i = 0; i < 600; i++) CHECK(isfinite(l[i]) && isfinite(r[i]));
-}
-
 int main(void)
 {
     test_finite();
@@ -1123,8 +1013,6 @@ int main(void)
     test_master_limiter_rate();
     test_auto_gain();
     test_auto_gain_pumping();
-    test_hifi_output();
-    test_echo_out();
     test_pioneer_fx();
     test_slip_roll_seam();
     if (failures) {

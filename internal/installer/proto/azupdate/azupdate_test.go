@@ -299,3 +299,50 @@ func TestWriteDataFaultInjectionAndOutcomeUnknown(t *testing.T) {
 		t.Fatalf("non-written final status must return ErrRefused, got %v", err)
 	}
 }
+
+func TestAZUpdateDefaultChunkSizeAndRetrySeqSkipsStaleReply(t *testing.T) {
+	if azupdate.DefaultChunkSize != 256*1024 {
+		t.Fatalf("DefaultChunkSize = %d, want %d (256 KiB r1 default)", azupdate.DefaultChunkSize, 256*1024)
+	}
+	payload := []byte("az04-64mib-header")
+
+	// Default New must start at seq=1, matching r1.
+	devDefault := &fakeAZDevice{
+		replies: [][]byte{
+			buildReply(azupdate.CmdWritePart, 1, azupdate.StatusReady, 24),
+			buildReply(azupdate.CmdWritePart, 1, azupdate.StatusWritten, 24),
+		},
+	}
+	clDefault, err := azupdate.New(devDefault, proto.Endpoints{In: 0x81, Out: 0x01})
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := clDefault.WriteData(context.Background(), proto.Image{Data: bytes.NewReader(payload), Size: int64(len(payload))}, nil)
+	if err != nil || part != "data" {
+		t.Fatalf("default WriteData part=%q err=%v, want data", part, err)
+	}
+	if len(devDefault.writes) == 0 || binary.LittleEndian.Uint32(devDefault.writes[0][16:20]) != 1 {
+		t.Fatalf("default first header seq != 1")
+	}
+
+	// On a safe pre-write retry (WithInitialSeq(3)), stale AZ0I replies from seq=1,2 are drained.
+	devRetry := &fakeAZDevice{
+		replies: [][]byte{
+			buildReply(azupdate.CmdWritePart, 1, azupdate.StatusNoEntry, 24),
+			buildReply(azupdate.CmdWritePart, 2, azupdate.StatusNoEntry, 24),
+			buildReply(azupdate.CmdWritePart, 3, azupdate.StatusReady, 24),
+			buildReply(azupdate.CmdWritePart, 3, azupdate.StatusWritten, 24),
+		},
+	}
+	clRetry, err := azupdate.New(devRetry, proto.Endpoints{In: 0x81, Out: 0x01}, azupdate.WithInitialSeq(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err = clRetry.WriteData(context.Background(), proto.Image{Data: bytes.NewReader(payload), Size: int64(len(payload))}, nil)
+	if err != nil || part != "data" {
+		t.Fatalf("retry part=%q err=%v, want data without ErrNoPartition", part, err)
+	}
+	if len(devRetry.writes) != 3 {
+		t.Fatalf("writes=%d, want 3 (header + payload + ZLP) without userdata probe", len(devRetry.writes))
+	}
+}

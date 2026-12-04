@@ -27,7 +27,7 @@ Item {
     }
     function findLinkedEntry(o) {
         if (!o) return null
-        if (o.text !== undefined && String(o.text) === "Linked View") return o
+        if (o.objectName === "EngineX_ShowLinkedPlayer" || (o.text !== undefined && String(o.text) === "Show Linked Player")) return o
         if (o.children) {
             for (let i = 0; i < o.children.length; i++) {
                 const r = findLinkedEntry(o.children[i])

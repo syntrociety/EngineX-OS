@@ -1,0 +1,55 @@
+--- a/apfsfuse/ApfsFuse.cpp	2026-11-30 20:26:21
++++ b/apfsfuse/ApfsFuse.cpp	2026-11-30 20:26:21
+@@ -710,6 +710,22 @@
+ 	return 1;
+ }
+ 
++// EngineX: the FUSE root (inode 1) is the volume's root directory, as on a Mac, instead of a
++// synthetic directory holding "root" and "private-dir": Engine and rb-bridge look for PIONEER/,
++// Engine Library/ and the music at the top of the stick.
++static inline fuse_ino_t ex_ino(fuse_ino_t ino) { return ino == FUSE_ROOT_ID ? ROOT_DIR_INO_NUM : ino; }
++static void ex_getattr(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi) { apfs_getattr(req, ex_ino(ino), fi); }
++#ifdef __linux__
++static void ex_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size) { apfs_getxattr(req, ex_ino(ino), name, size); }
++#endif
++static void ex_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size) { apfs_listxattr(req, ex_ino(ino), size); }
++static void ex_lookup(fuse_req_t req, fuse_ino_t ino, const char *name) { apfs_lookup(req, ex_ino(ino), name); }
++static void ex_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi) { apfs_open(req, ex_ino(ino), fi); }
++static void ex_opendir(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi) { apfs_opendir(req, ex_ino(ino), fi); }
++static void ex_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi) { apfs_read(req, ex_ino(ino), size, off, fi); }
++static void ex_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi) { apfs_readdir(req, ex_ino(ino), size, off, fi); }
++static void ex_readlink(fuse_req_t req, fuse_ino_t ino) { apfs_readlink(req, ex_ino(ino)); }
++
+ int main(int argc, char *argv[])
+ {
+ 	struct fuse_args args = FUSE_ARGS_INIT(0, nullptr);
+@@ -734,20 +750,20 @@
+ 
+ 	// ops.bmap = apfs_bmap;
+ 	// ops.destroy = apfs_destroy;
+-	ops.getattr = apfs_getattr;
++	ops.getattr = ex_getattr;
+ #ifdef __linux__
+-	ops.getxattr = apfs_getxattr;
++	ops.getxattr = ex_getxattr;
+ #endif
+ #ifdef __APPLE__
+ 	ops.getxattr = apfs_getxattr_mac;
+ #endif
+-	ops.listxattr = apfs_listxattr;
+-	ops.lookup = apfs_lookup;
+-	ops.open = apfs_open;
+-	ops.opendir = apfs_opendir;
+-	ops.read = apfs_read;
+-	ops.readdir = apfs_readdir;
+-	ops.readlink = apfs_readlink;
++	ops.listxattr = ex_listxattr;
++	ops.lookup = ex_lookup;
++	ops.open = ex_open;
++	ops.opendir = ex_opendir;
++	ops.read = ex_read;
++	ops.readdir = ex_readdir;
++	ops.readlink = ex_readlink;
+ 	ops.release = apfs_release;
+ 	ops.releasedir = apfs_releasedir;
+ 	ops.statfs = apfs_statfs;

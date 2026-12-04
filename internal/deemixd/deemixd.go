@@ -19,6 +19,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -26,6 +28,18 @@ import (
 
 	"github.com/Cd1s/EngineX-OS/internal/deezer"
 	"github.com/Cd1s/EngineX-OS/internal/stems"
+	"github.com/Cd1s/EngineX-OS/pkg/resourceguard"
+)
+
+var (
+	applyDeemixResourceGuard = func(cfg resourceguard.Config) error {
+		_, err := resourceguard.New(cfg).ApplyToProcess(0)
+		return err
+	}
+	deemixListenAddr    = "127.0.0.1:6595"
+	deemixNotifyContext = func() (context.Context, context.CancelFunc) {
+		return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	}
 )
 
 const (
@@ -36,6 +50,7 @@ const (
 	defaultPassword    = "change-me-in-config"
 	maxJobs            = 200
 	maxPending         = 20
+	defaultMemLimit    = 48 << 20
 )
 
 type queueRequest struct {
@@ -65,12 +80,134 @@ type daemon struct {
 	jobs                  map[string]job
 	order                 []string
 	wg                    sync.WaitGroup
+	cleaned               bool
 }
 
 func newDaemon(ctx context.Context, stateDir, downloadDir string) *daemon {
-	return &daemon{stateDir: stateDir, downloadDir: downloadDir, ctx: ctx,
-		hc:       &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		download: downloadDirect, sem: make(chan struct{}, 1), jobs: make(map[string]job)}
+	return &daemon{stateDir: stateDir, downloadDir: downloadDir, ctx: ctx, download: downloadDirect}
+}
+
+func (d *daemon) httpClient() *http.Client {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.hc == nil {
+		d.hc = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	return d.hc
+}
+
+// ensureActiveLocked allocates worker/queue state only when the first download is enqueued.
+func (d *daemon) ensureActiveLocked() {
+	if d.sem == nil {
+		d.sem = make(chan struct{}, 1)
+	}
+	if d.jobs == nil {
+		d.jobs = make(map[string]job)
+	}
+}
+
+func (d *daemon) reset() {
+	d.mu.Lock()
+	if d.hc != nil {
+		d.hc.CloseIdleConnections()
+		d.hc = nil
+	}
+	d.sem = nil
+	d.jobs = nil
+	d.order = nil
+	d.cleaned = false
+	d.mu.Unlock()
+}
+
+func (d *daemon) activeAllocations() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.jobs != nil || d.sem != nil || d.hc != nil
+}
+
+// EmbeddedServer is an in-process deemixd instance managed by stream-sync.
+// Worker/queue structures are allocated lazily on the first POST /api/queue
+// request and released cleanly on Shutdown.
+type EmbeddedServer struct {
+	d         *daemon
+	srv       *http.Server
+	ln        net.Listener
+	cancel    context.CancelFunc
+	serveDone chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// StartEmbedded binds addr immediately and serves /healthz and /api/queue without
+// eagerly allocating worker/queue state until a queue request arrives.
+func StartEmbedded(addr, stateDir, downloadDir string) (*EmbeddedServer, error) {
+	if addr == "" {
+		addr = deemixListenAddr
+	}
+	absDir, err := filepath.Abs(downloadDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := newDaemon(ctx, stateDir, absDir)
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           d.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ln)
+	}()
+	return &EmbeddedServer{
+		d:         d,
+		srv:       srv,
+		ln:        ln,
+		cancel:    cancel,
+		serveDone: serveDone,
+	}, nil
+}
+
+// Addr returns the bound listener address.
+func (e *EmbeddedServer) Addr() string {
+	if e == nil || e.ln == nil {
+		return ""
+	}
+	return e.ln.Addr().String()
+}
+
+// ActiveAllocations reports whether the lazy download queue/client has been allocated.
+func (e *EmbeddedServer) ActiveAllocations() bool {
+	if e == nil || e.d == nil {
+		return false
+	}
+	return e.d.activeAllocations()
+}
+
+// Shutdown stops the listener, cancels active downloads, releases queue/HTTP buffers,
+// and returns unused Go heap pages to the OS.
+func (e *EmbeddedServer) Shutdown(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	e.closeOnce.Do(func() {
+		e.cancel()
+		e.closeErr = e.srv.Shutdown(ctx)
+		<-e.serveDone
+		e.d.wg.Wait()
+		e.d.reset()
+		debug.FreeOSMemory()
+	})
+	return e.closeErr
 }
 
 func preferredDownloadDir() string {
@@ -82,6 +219,11 @@ func preferredDownloadDir() string {
 
 // Main runs the daemon until SIGINT/SIGTERM.
 func Main(args []string) error {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	if os.Getenv("GOMEMLIMIT") == "" {
+		prevLimit := debug.SetMemoryLimit(defaultMemLimit)
+		defer debug.SetMemoryLimit(prevLimit)
+	}
 	fs := flag.NewFlagSet("enginex-deemixd", flag.ContinueOnError)
 	downloadDir := fs.String("download-dir", preferredDownloadDir(), "directory for original FLAC/MP3 downloads")
 	stateDir := fs.String("state-dir", defaultStateDir, "EngineX state directory")
@@ -95,10 +237,10 @@ func Main(args []string) error {
 	if err := os.MkdirAll(absDir, 0755); err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := deemixNotifyContext()
 	defer stop()
 	d := newDaemon(ctx, *stateDir, absDir)
-	srv := &http.Server{Addr: "127.0.0.1:6595", Handler: d.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	srv := &http.Server{Addr: deemixListenAddr, Handler: d.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	listener, err := net.Listen("tcp", srv.Addr)
 	if errors.Is(err, syscall.EADDRINUSE) {
 		// stream-sync already supervises a downloader here (#159). Exit 0 so
@@ -108,6 +250,10 @@ func Main(args []string) error {
 	}
 	if err != nil {
 		return err
+	}
+	// Once we own the listening socket, isolate this daemon off audio cores.
+	if err := applyDeemixResourceGuard(resourceguard.DefaultConfig()); err != nil {
+		log.Printf("enginex-deemixd: resource guard: %v", err)
 	}
 	// Binding first ensures another live daemon cannot have its active partial
 	// downloads removed by a second instance starting on the same directory.
@@ -223,6 +369,10 @@ func (d *daemon) enqueue(w http.ResponseWriter, r *http.Request) {
 	}
 	j := job{ID: hex.EncodeToString(nonce[:]), State: "downloading", Progress: 0.1}
 	d.mu.Lock()
+	d.ensureActiveLocked()
+	cleanNeeded := !d.cleaned
+	d.cleaned = true
+	sem := d.sem
 	pending := 0
 	for _, x := range d.jobs {
 		if x.State == "downloading" {
@@ -247,14 +397,21 @@ func (d *daemon) enqueue(w http.ResponseWriter, r *http.Request) {
 	d.jobs[j.ID] = j
 	d.order = append(d.order, j.ID)
 	d.mu.Unlock()
+	if cleanNeeded {
+		_ = cleanupPartials(d.downloadDir)
+	}
 	d.wg.Add(1)
-	go func() { defer d.wg.Done(); d.run(j.ID, trackID, opts) }()
+	go func() { defer d.wg.Done(); d.run(j.ID, trackID, opts, sem) }()
 	respond(w, http.StatusAccepted, j)
 }
 
 func (d *daemon) poll(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
-	j, ok := d.jobs[r.PathValue("id")]
+	var j job
+	var ok bool
+	if d.jobs != nil {
+		j, ok = d.jobs[r.PathValue("id")]
+	}
 	d.mu.Unlock()
 	if !ok {
 		respond(w, 404, map[string]string{"error": "unknown job"})
@@ -263,20 +420,23 @@ func (d *daemon) poll(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, j)
 }
 
-func (d *daemon) run(id, trackID string, opts deezer.DownloadOptions) {
+func (d *daemon) run(id, trackID string, opts deezer.DownloadOptions, sem chan struct{}) {
 	ctx, cancel := context.WithTimeout(d.ctx, 10*time.Minute)
 	defer cancel()
 	var path string
 	var err error
 	select {
-	case d.sem <- struct{}{}:
-		defer func() { <-d.sem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 		path, err = d.fetch(ctx, trackID, opts)
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.jobs == nil {
+		return
+	}
 	j := d.jobs[id]
 	if err != nil {
 		j.State = "error"
@@ -425,7 +585,7 @@ func (d *daemon) credentials(ctx context.Context) (string, error) {
 		return "", errors.New("invalid relay request")
 	}
 	req.Header.Set("X-Deemix-Password", password)
-	resp, err := d.hc.Do(req)
+	resp, err := d.httpClient().Do(req)
 	if err != nil {
 		return "", errors.New("credential relay connection failed")
 	}

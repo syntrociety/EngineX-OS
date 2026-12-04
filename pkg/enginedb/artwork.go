@@ -3,21 +3,14 @@ package enginedb
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
-	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"image/jpeg"
 	"image/png"
 	"io"
-	"log"
-	"net/url"
 	"os"
 	"path/filepath"
-	"time"
-
-	"github.com/Cd1s/EngineX-OS/pkg/compat"
 )
 
 // Engine 5.3.0 answers GET_ALBUM_ART(hash) and GET_ALBUM_ART_SIZE(hash), which
@@ -26,8 +19,75 @@ import (
 // 40-character TEXT hash yields nothing, so remote decks show no cover.
 const artworkDir = "Engine Library/Artwork"
 
+var (
+	legacyArtworkWriteChunk = 64 << 10
+	legacyArtworkEncodeStep = 16 << 10
+	maxLegacyArtworkBytes   = maxArtworkBytes
+)
+
+type stopReader struct {
+	r    io.Reader
+	stop func() error
+	step int
+	seen int
+}
+
+func (sr *stopReader) Read(p []byte) (int, error) {
+	step := sr.step
+	if step <= 0 {
+		step = 16 << 10
+	}
+	if sr.seen == 0 || sr.seen >= step {
+		sr.seen = 0
+		if err := sr.stop(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := sr.r.Read(p)
+	sr.seen += n
+	return n, err
+}
+
+type stopWriter struct {
+	w    io.Writer
+	stop func() error
+	step int
+	seen int
+}
+
+func (sw *stopWriter) Write(p []byte) (int, error) {
+	step := sw.step
+	if step <= 0 {
+		step = 16 << 10
+	}
+	if sw.seen == 0 || sw.seen >= step {
+		sw.seen = 0
+		if err := sw.stop(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := sw.w.Write(p)
+	sw.seen += n
+	return n, err
+}
+
 // putArtwork writes data as the file Engine looks up for sum, unless it exists.
 func putArtwork(dir string, sum, data []byte) error {
+	return putArtworkBounded(dir, sum, data, nil)
+}
+
+// putArtworkBounded writes the Engine artwork file in bounded chunks, aborting conversion or I/O
+// immediately when stop returns an error (and removing any temporary file before rename).
+func putArtworkBounded(dir string, sum, data []byte, stop func() error) error {
+	if stop == nil {
+		stop = func() error { return nil }
+	}
+	if err := stop(); err != nil {
+		return err
+	}
+	if len(data) > maxLegacyArtworkBytes {
+		return errors.New("artwork: image exceeds safe size limit")
+	}
 	p := filepath.Join(dir, base64.RawURLEncoding.EncodeToString(sum)+".jpg")
 	if _, e := os.Lstat(p); e == nil {
 		return nil
@@ -40,148 +100,65 @@ func putArtwork(dir string, sum, data []byte) error {
 		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 16<<20 {
 			return errors.New("artwork: PNG dimensions exceed safe limit")
 		}
-		img, e := png.Decode(bytes.NewReader(data))
+		if err := stop(); err != nil {
+			return err
+		}
+		step := legacyArtworkEncodeStep
+		img, e := png.Decode(&stopReader{r: bytes.NewReader(data), stop: stop, step: step})
 		if e != nil {
 			return e
 		}
+		if err := stop(); err != nil {
+			return err
+		}
 		var buf bytes.Buffer
-		if e = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); e != nil {
+		if e = jpeg.Encode(&stopWriter{w: &buf, stop: stop, step: step}, img, &jpeg.Options{Quality: 90}); e != nil {
 			return e
+		}
+		if err := stop(); err != nil {
+			return err
 		}
 		data = buf.Bytes()
 	}
-	if e := os.WriteFile(p+".tmp", data, 0o644); e != nil {
+	if err := stop(); err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	f, e := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if e != nil {
 		return e
 	}
-	return os.Rename(p+".tmp", p)
-}
-
-// migrateArtwork turns earlier builds' TEXT hashes into BLOB hashes plus an
-// Artwork file. A row whose file cannot be written keeps its TEXT hash, so
-// the next run retries it.
-func migrateArtwork(ctx context.Context, tx *sql.Tx, dir string, deadline time.Time, now func() time.Time) (migrated int, err error) {
-	past := func() bool { return !deadline.IsZero() && !now().Before(deadline) }
-	if past() {
-		return 0, nil
+	chunk := legacyArtworkWriteChunk
+	if chunk <= 0 {
+		chunk = 64 << 10
 	}
-	// Index existing regular files once, instead of an Lstat per cover. Read
-	// bounded batches so cancellation or a mount's read budget stops the scan.
-	f, err := os.Open(dir)
-	if err != nil {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
+	for off := 0; off < len(data); {
+		if err := stop(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
 		}
-		log.Printf("rb-bridge: artwork directory scan skipped: %v", err)
-		return 0, nil
+		end := min(off+chunk, len(data))
+		if _, e = f.Write(data[off:end]); e != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return e
+		}
+		off = end
 	}
-	defer f.Close()
-	exists := map[string]bool{}
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if past() {
-			return 0, nil
-		}
-		entries, e := f.ReadDir(128)
-		for _, ent := range entries {
-			if ent.Type().IsRegular() {
-				exists[ent.Name()] = true
-			}
-		}
-		if e == io.EOF {
-			break
-		}
-		if e != nil {
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			log.Printf("rb-bridge: artwork directory scan skipped: %v", e)
-			return 0, nil
-		}
+	if e = f.Close(); e != nil {
+		_ = os.Remove(tmp)
+		return e
 	}
-	var last int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return migrated, err
-		}
-		if past() {
-			return migrated, nil
-		}
-		var id int64
-		var raw any
-		// Read metadata first: already migrated covers must not load every
-		// albumArt BLOB again on every Sync or stamp-bypassed mount.
-		e := tx.QueryRowContext(ctx, `SELECT id,hash FROM AlbumArt WHERE id>? AND albumArt IS NOT NULL ORDER BY id LIMIT 1`, last).Scan(&id, &raw)
-		if e == sql.ErrNoRows {
-			return migrated, nil
-		}
-		if e != nil {
-			return migrated, e
-		}
-		last = id
-		if b, ok := raw.([]byte); ok && len(b) == 20 && exists[base64.RawURLEncoding.EncodeToString(b)+".jpg"] {
-			continue
-		}
-		if past() {
-			return migrated, nil
-		}
-		var data []byte
-		if e = tx.QueryRowContext(ctx, `SELECT albumArt FROM AlbumArt WHERE id=?`, id).Scan(&data); e != nil {
-			return migrated, e
-		}
-		var sum []byte
-		if b, ok := raw.([]byte); ok && len(b) == 20 {
-			sum = b
-		} else {
-			// Anything else (TEXT hex, wrong length) is rehashed from the image itself.
-			h := sha1.Sum(data)
-			sum = h[:]
-		}
-		if e = putArtwork(dir, sum, data); e != nil {
-			log.Printf("rb-bridge: artwork %d left as is: %v", id, e)
-			continue
-		}
-		exists[base64.RawURLEncoding.EncodeToString(sum)+".jpg"] = true
-		if b, ok := raw.([]byte); ok && bytes.Equal(b, sum) {
-			continue
-		}
-		if _, e = tx.ExecContext(ctx, `UPDATE AlbumArt SET hash=? WHERE id=?`, sum, id); e != nil {
-			return migrated, e
-		}
-		migrated++
+	if err := stop(); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
-}
-
-// MigrateArtwork upgrades the library under mount in place. Engine must not
-// have m.db open: bridge only ever writes it before Engine attaches the volume.
-func MigrateArtwork(ctx context.Context, mount string) (int, error) {
-	return MigrateArtworkBefore(ctx, mount, time.Time{})
-}
-
-// MigrateArtworkBefore upgrades covers until deadline, committing progress for
-// the next mount. A zero deadline allows a complete explicit migration.
-func MigrateArtworkBefore(ctx context.Context, mount string, deadline time.Time) (int, error) {
-	dir, err := compat.SafeOutputDir(mount, artworkDir)
-	if err != nil {
-		return 0, err
+	if e = os.Rename(tmp, p); e != nil {
+		_ = os.Remove(tmp)
+		return e
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(mount, "Engine Library/Database2/m.db")}).String()+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		return 0, err
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	n, err := migrateArtwork(ctx, tx, dir, deadline, time.Now)
-	if err != nil {
-		return 0, err
-	}
-	return n, tx.Commit()
+	return nil
 }
 
 var (
@@ -218,60 +195,125 @@ func findImageOffset(b []byte) int {
 	return -1
 }
 
+const extractReadChunkSize = 64 << 10
+
+type ctxReadSeeker struct {
+	ctx context.Context
+	rs  io.ReadSeeker
+}
+
+func (c *ctxReadSeeker) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(p) > extractReadChunkSize {
+		p = p[:extractReadChunkSize]
+	}
+	return c.rs.Read(p)
+}
+
+func (c *ctxReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.rs.Seek(offset, whence)
+}
+
 // ExtractEmbeddedArtwork extracts embedded cover artwork from an audio file (MP3 ID3v2 APIC,
 // FLAC METADATA_BLOCK_PICTURE, or MP4/M4A covr->data atoms), verifying PNG or JPEG headers.
 func ExtractEmbeddedArtwork(audioPath string) ([]byte, error) {
+	return ExtractEmbeddedArtworkContext(context.Background(), audioPath)
+}
+
+// ExtractEmbeddedArtworkContext extracts embedded cover artwork from audioPath while
+// honoring ctx cancellation before opening and during bounded tag/atom reads.
+func ExtractEmbeddedArtworkContext(ctx context.Context, audioPath string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(audioPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return extractEmbeddedArtworkFromReadSeeker(ctx, f, filepath.Ext(audioPath))
+}
 
+func extractEmbeddedArtworkFromReadSeeker(ctx context.Context, rs io.ReadSeeker, ext string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	crs := &ctxReadSeeker{ctx: ctx, rs: rs}
+	if _, err := crs.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
 	hdr := make([]byte, 12)
-	n, err := f.ReadAt(hdr, 0)
-	if err != nil && err != io.EOF {
+	n, err := io.ReadFull(crs, hdr)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if n < 4 {
 		return nil, ErrNoArtwork
 	}
 
-	if string(hdr[:3]) == "ID3" {
-		if _, err := f.Seek(0, io.SeekStart); err == nil {
-			if art, err := extractMP3Artwork(f); err == nil {
-				return art, nil
+	tryParse := func(fn func(context.Context, io.ReadSeeker) ([]byte, error)) ([]byte, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if _, err := crs.Seek(0, io.SeekStart); err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
 			}
+			return nil, false, nil
+		}
+		art, err := fn(ctx, crs)
+		if err == nil {
+			return art, true, nil
+		}
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return nil, false, nil
+	}
+
+	if string(hdr[:3]) == "ID3" {
+		if art, ok, err := tryParse(extractMP3ArtworkContext); err != nil {
+			return nil, err
+		} else if ok {
+			return art, nil
 		}
 	}
 	if string(hdr[:4]) == "fLaC" {
-		if _, err := f.Seek(0, io.SeekStart); err == nil {
-			if art, err := extractFLACArtwork(f); err == nil {
-				return art, nil
-			}
+		if art, ok, err := tryParse(extractFLACArtworkContext); err != nil {
+			return nil, err
+		} else if ok {
+			return art, nil
 		}
 	}
 	if (n >= 8 && (string(hdr[4:8]) == "ftyp" || string(hdr[4:8]) == "moov")) ||
-		filepath.Ext(audioPath) == ".m4a" || filepath.Ext(audioPath) == ".mp4" {
-		if _, err := f.Seek(0, io.SeekStart); err == nil {
-			if art, err := extractMP4Artwork(f); err == nil {
-				return art, nil
-			}
+		ext == ".m4a" || ext == ".mp4" {
+		if art, ok, err := tryParse(extractMP4ArtworkContext); err != nil {
+			return nil, err
+		} else if ok {
+			return art, nil
 		}
 	}
 
 	// General fallbacks in case header check was indeterminate
-	if _, err := f.Seek(0, io.SeekStart); err == nil {
-		if art, err := extractMP3Artwork(f); err == nil {
-			return art, nil
-		}
-	}
-	if _, err := f.Seek(0, io.SeekStart); err == nil {
-		if art, err := extractFLACArtwork(f); err == nil {
-			return art, nil
-		}
-	}
-	if _, err := f.Seek(0, io.SeekStart); err == nil {
-		if art, err := extractMP4Artwork(f); err == nil {
+	for _, fn := range []func(context.Context, io.ReadSeeker) ([]byte, error){
+		extractMP3ArtworkContext,
+		extractFLACArtworkContext,
+		extractMP4ArtworkContext,
+	} {
+		if art, ok, err := tryParse(fn); err != nil {
+			return nil, err
+		} else if ok {
 			return art, nil
 		}
 	}
@@ -298,6 +340,13 @@ func remaining(f io.ReadSeeker) (int64, error) {
 }
 
 func extractMP3Artwork(f io.ReadSeeker) ([]byte, error) {
+	return extractMP3ArtworkContext(context.Background(), f)
+}
+
+func extractMP3ArtworkContext(ctx context.Context, f io.ReadSeeker) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	hdr := make([]byte, 10)
 	if _, err := io.ReadFull(f, hdr); err != nil {
 		return nil, err
@@ -320,7 +369,7 @@ func extractMP3Artwork(f io.ReadSeeker) ([]byte, error) {
 		return nil, err
 	}
 	if ver == 2 {
-		return id3v22Artwork(tagData)
+		return id3v22ArtworkContext(ctx, tagData)
 	}
 
 	// Every length below is a 32-bit claim of the file: compared in int64, so that on the
@@ -339,7 +388,12 @@ func extractMP3Artwork(f io.ReadSeeker) ([]byte, error) {
 		offset = int(extSize)
 	}
 
-	for offset+10 <= len(tagData) {
+	for frames := 0; offset+10 <= len(tagData); frames++ {
+		if frames&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if tagData[offset] == 0 {
 			break
 		}
@@ -368,7 +422,16 @@ func extractMP3Artwork(f io.ReadSeeker) ([]byte, error) {
 // id3v22Artwork finds a PIC frame in an ID3v2.2 tag, whose frame headers are 6 bytes (a 3-byte ID
 // and a 3-byte size) instead of v2.3/v2.4's 10 (BH-GC1-14).
 func id3v22Artwork(tagData []byte) ([]byte, error) {
-	for offset := 0; offset+6 <= len(tagData) && tagData[offset] != 0; {
+	return id3v22ArtworkContext(context.Background(), tagData)
+}
+
+func id3v22ArtworkContext(ctx context.Context, tagData []byte) ([]byte, error) {
+	for offset, frames := 0, 0; offset+6 <= len(tagData) && tagData[offset] != 0; frames++ {
+		if frames&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		frameSize := int(tagData[offset+3])<<16 | int(tagData[offset+4])<<8 | int(tagData[offset+5])
 		if frameSize <= 0 || offset+6+frameSize > len(tagData) {
 			break
@@ -385,6 +448,13 @@ func id3v22Artwork(tagData []byte) ([]byte, error) {
 }
 
 func extractFLACArtwork(f io.ReadSeeker) ([]byte, error) {
+	return extractFLACArtworkContext(context.Background(), f)
+}
+
+func extractFLACArtworkContext(ctx context.Context, f io.ReadSeeker) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	magic := make([]byte, 4)
 	if _, err := io.ReadFull(f, magic); err != nil {
 		return nil, err
@@ -394,8 +464,14 @@ func extractFLACArtwork(f io.ReadSeeker) ([]byte, error) {
 	}
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(f, hdr); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, ErrNoArtwork
 		}
 		isLast := (hdr[0] & 0x80) != 0
@@ -434,6 +510,9 @@ func extractFLACArtwork(f io.ReadSeeker) ([]byte, error) {
 			}
 		} else {
 			if _, err := f.Seek(int64(blockLen), io.SeekCurrent); err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				return nil, ErrNoArtwork
 			}
 		}
@@ -445,10 +524,21 @@ func extractFLACArtwork(f io.ReadSeeker) ([]byte, error) {
 }
 
 func extractMP4Artwork(f io.ReadSeeker) ([]byte, error) {
-	return parseMP4Atoms(f, 0, 0)
+	return extractMP4ArtworkContext(context.Background(), f)
+}
+
+func extractMP4ArtworkContext(ctx context.Context, f io.ReadSeeker) ([]byte, error) {
+	return parseMP4AtomsContext(ctx, f, 0, 0)
 }
 
 func parseMP4Atoms(f io.ReadSeeker, start, length int64) ([]byte, error) {
+	return parseMP4AtomsContext(context.Background(), f, start, length)
+}
+
+func parseMP4AtomsContext(ctx context.Context, f io.ReadSeeker, start, length int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if length == 0 {
 		size, err := f.Seek(0, io.SeekEnd)
 		if err != nil {
@@ -458,11 +548,20 @@ func parseMP4Atoms(f io.ReadSeeker, start, length int64) ([]byte, error) {
 	}
 	curr := start
 	for curr+8 <= start+length {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, err := f.Seek(curr, io.SeekStart); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			break
 		}
 		hdr := make([]byte, 8)
 		if _, err := io.ReadFull(f, hdr); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			break
 		}
 		atomSize := int64(binary.BigEndian.Uint32(hdr[:4]))
@@ -471,6 +570,9 @@ func parseMP4Atoms(f io.ReadSeeker, start, length int64) ([]byte, error) {
 		if atomSize == 1 {
 			extHdr := make([]byte, 8)
 			if _, err := io.ReadFull(f, extHdr); err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				break
 			}
 			atomSize = int64(binary.BigEndian.Uint64(extHdr))
@@ -484,19 +586,31 @@ func parseMP4Atoms(f io.ReadSeeker, start, length int64) ([]byte, error) {
 
 		switch atomType {
 		case "moov", "udta", "ilst":
-			if art, err := parseMP4Atoms(f, curr+headerLen, atomSize-headerLen); err == nil && art != nil {
+			art, err := parseMP4AtomsContext(ctx, f, curr+headerLen, atomSize-headerLen)
+			if err == nil && art != nil {
 				return art, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 		case "meta":
 			metaOffset := headerLen + 4
 			if atomSize > metaOffset {
-				if art, err := parseMP4Atoms(f, curr+metaOffset, atomSize-metaOffset); err == nil && art != nil {
+				art, err := parseMP4AtomsContext(ctx, f, curr+metaOffset, atomSize-metaOffset)
+				if err == nil && art != nil {
 					return art, nil
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
 			}
 		case "covr":
-			if art, err := parseMP4Covr(f, curr+headerLen, atomSize-headerLen); err == nil && art != nil {
+			art, err := parseMP4CovrContext(ctx, f, curr+headerLen, atomSize-headerLen)
+			if err == nil && art != nil {
 				return art, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 		}
 		curr += atomSize
@@ -505,13 +619,26 @@ func parseMP4Atoms(f io.ReadSeeker, start, length int64) ([]byte, error) {
 }
 
 func parseMP4Covr(f io.ReadSeeker, start, length int64) ([]byte, error) {
+	return parseMP4CovrContext(context.Background(), f, start, length)
+}
+
+func parseMP4CovrContext(ctx context.Context, f io.ReadSeeker, start, length int64) ([]byte, error) {
 	curr := start
 	for curr+8 <= start+length {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, err := f.Seek(curr, io.SeekStart); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			break
 		}
 		hdr := make([]byte, 8)
 		if _, err := io.ReadFull(f, hdr); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			break
 		}
 		atomSize := int64(binary.BigEndian.Uint32(hdr[:4]))
@@ -526,7 +653,11 @@ func parseMP4Covr(f io.ReadSeeker, start, length int64) ([]byte, error) {
 				if _, err := f.Seek(curr+16, io.SeekStart); err == nil {
 					if _, err := io.ReadFull(f, payload); err == nil {
 						return validateImage(payload)
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
 					}
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
 			}
 		}

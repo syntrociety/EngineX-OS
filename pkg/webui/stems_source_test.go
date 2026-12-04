@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -133,6 +134,7 @@ func TestStemsListSaysWhenStemsAreNotReady(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer db.Close()
 	// Engine keeps a row's path relative to the library directory.
 	for _, q := range []string{
 		`CREATE TABLE Track (id INTEGER PRIMARY KEY, path TEXT, filename TEXT)`,
@@ -472,6 +474,7 @@ func TestStemsSourceNamesItsNotReadyRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer db.Close()
 	for _, q := range []string{
 		`CREATE TABLE Track (id INTEGER PRIMARY KEY, path TEXT, filename TEXT)`,
 		`INSERT INTO Track VALUES (9, '../../../../enginex/Stream/Stems/spotify-a/DJ - One.ogg', 'DJ - One.ogg')`,
@@ -559,4 +562,197 @@ func TestStemsLocalNamesTheTrackProvider(t *testing.T) {
 	// A notice row and an id the gateway never saw (real TIDAL's) name no service.
 	ask(strconv.FormatInt(s.tidal.addTrack(trackRef{track: providers.Track{ID: "n1", Provider: listNoticeProvider}}), 10), "")
 	ask("999999", "")
+}
+
+func TestStemsLocalReportsReadyOnlyAfterStemsFileExists(t *testing.T) {
+	data := t.TempDir()
+	prev := shadowDataRoot
+	shadowDataRoot = data
+	defer func() { shadowDataRoot = prev }()
+
+	dl := filepath.Join(data, "enginex/Stream")
+	os.MkdirAll(dl, 0o755)
+	os.WriteFile(filepath.Join(dl, "spotify-sp1.ogg"), []byte("OggS-fake-vorbis"), 0o644)
+
+	lib := filepath.Join(data, "AppDataUser/AIR Music Technology/Engine/Engine Library")
+	os.MkdirAll(filepath.Join(lib, "Database2"), 0o755)
+	os.MkdirAll(filepath.Join(lib, "Stems"), 0o755)
+	db, err := sql.Open("sqlite", filepath.Join(lib, "Database2/m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE Track (id INTEGER PRIMARY KEY, path TEXT, filename TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+
+	s, _ := stemsSourceServer(t, dl, 0)
+	gid := s.tidal.addTrack(trackRef{track: providers.Track{ID: "sp1", Title: "ReadyCheck", Artist: "DJ", Provider: "spotify"}})
+	idStr := strconv.FormatInt(gid, 10)
+
+	getJSON := func(target string) (int, string, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest("GET", target, nil)
+		req.RemoteAddr = "127.0.0.1:41000"
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		return w.Code, w.Header().Get(providerHeader), body
+	}
+
+	code, _, src := getJSON("/v1/enginex/stems/source?id=" + idStr)
+	if code != 200 {
+		t.Fatalf("stems/source code=%d body=%v", code, src)
+	}
+	wantPath := filepath.Join(dl, "Stems", "spotify-sp1", "DJ - ReadyCheck.ogg")
+	if src["path"] != wantPath {
+		t.Fatalf("stems/source path=%v want %q", src["path"], wantPath)
+	}
+
+	// 1. Not imported into m.db yet -> HTTP 200 with X-Enginex-Provider + ready=false.
+	code, hdr, loc := getJSON("/v1/enginex/stems/local?id=" + idStr)
+	if code != 200 || hdr != "spotify" || loc["path"] != wantPath || loc["ready"] != false {
+		t.Fatalf("before db import: code=%d hdr=%q body=%v", code, hdr, loc)
+	}
+
+	// 2. Imported into m.db, but .stems not rendered yet -> ready=false.
+	if _, err := db.Exec(`INSERT INTO Track VALUES (42, '../../../../enginex/Stream/Stems/spotify-sp1/DJ - ReadyCheck.ogg', 'DJ - ReadyCheck.ogg')`); err != nil {
+		t.Fatal(err)
+	}
+	code, hdr, loc = getJSON("/v1/enginex/stems/local?id=" + idStr)
+	if code != 200 || hdr != "spotify" || loc["path"] != wantPath || loc["ready"] != false {
+		t.Fatalf("before stems file: code=%d hdr=%q body=%v", code, hdr, loc)
+	}
+
+	// 3. Stems file exists -> ready=true.
+	os.WriteFile(filepath.Join(lib, "Stems", "42 libuuid.stems"), []byte("stems"), 0o644)
+	code, hdr, loc = getJSON("/v1/enginex/stems/local?id=" + idStr)
+	if code != 200 || hdr != "spotify" || loc["path"] != wantPath || loc["ready"] != true {
+		t.Fatalf("after stems file: code=%d hdr=%q body=%v", code, hdr, loc)
+	}
+}
+
+func TestStemsSourceReturnsExistingInternalTrackID(t *testing.T) {
+	data := t.TempDir()
+	prev := shadowDataRoot
+	shadowDataRoot = data
+	defer func() { shadowDataRoot = prev }()
+
+	dl := filepath.Join(data, "enginex/Stream")
+	os.MkdirAll(dl, 0o755)
+	os.WriteFile(filepath.Join(dl, "spotify-sp2.ogg"), []byte("OggS-fake-vorbis"), 0o644)
+
+	lib := filepath.Join(data, "AppDataUser/AIR Music Technology/Engine/Engine Library")
+	os.MkdirAll(filepath.Join(lib, "Database2"), 0o755)
+	db, err := sql.Open("sqlite", filepath.Join(lib, "Database2/m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE Track (id INTEGER PRIMARY KEY, path TEXT, filename TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+
+	s, _ := stemsSourceServer(t, dl, 0)
+	gid := s.tidal.addTrack(trackRef{track: providers.Track{ID: "sp2", Title: "FastPath", Artist: "DJ", Provider: "spotify"}})
+	idStr := strconv.FormatInt(gid, 10)
+
+	ask := func() float64 {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/v1/enginex/stems/source?id="+idStr, nil)
+		req.RemoteAddr = "127.0.0.1:41000"
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("stems/source code=%d body=%s", w.Code, w.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		v, _ := body["trackId"].(float64)
+		return v
+	}
+
+	if got := ask(); got != 0 {
+		t.Fatalf("before import trackId=%v, want 0", got)
+	}
+	if _, err := db.Exec(`INSERT INTO Track VALUES (77, '../../../../enginex/Stream/Stems/spotify-sp2/DJ - FastPath.ogg', 'DJ - FastPath.ogg')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if got := ask(); got != 77 {
+		t.Fatalf("after import trackId=%v, want 77", got)
+	}
+}
+
+// P1-2 / P1-3: an m.db that exists but cannot be read (locked by an import or a Stems render, or
+// damaged) answered trackId 0 on stems/source and ready=true on stems/local, so the UI reloaded a
+// loaded track before its Stems existed. A missing m.db (a deck with no library yet) keeps the old answers.
+func TestStemsUnreadableInternalDBIsNotReady(t *testing.T) {
+	data := t.TempDir()
+	prev := shadowDataRoot
+	shadowDataRoot = data
+	defer func() { shadowDataRoot = prev }()
+
+	dl := filepath.Join(data, "enginex/Stream")
+	os.MkdirAll(dl, 0o755)
+	os.WriteFile(filepath.Join(dl, "spotify-sp3.ogg"), []byte("OggS-fake-vorbis"), 0o644)
+	lib := filepath.Join(data, "AppDataUser/AIR Music Technology/Engine/Engine Library")
+	mdb := filepath.Join(lib, "Database2/m.db")
+
+	s, _ := stemsSourceServer(t, dl, 0)
+	idStr := strconv.FormatInt(s.tidal.addTrack(trackRef{track: providers.Track{ID: "sp3", Title: "Busy", Artist: "DJ", Provider: "spotify"}}), 10)
+	getJSON := func(target string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest("GET", target, nil)
+		req.RemoteAddr = "127.0.0.1:41000"
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		return w.Code, body
+	}
+
+	// No m.db: unchanged answers.
+	if code, src := getJSON("/v1/enginex/stems/source?id=" + idStr); code != 200 || src["trackId"] != float64(0) {
+		t.Fatalf("missing m.db: stems/source code=%d body=%v", code, src)
+	}
+	if code, loc := getJSON("/v1/enginex/stems/local?id=" + idStr); code != 200 || loc["ready"] != true {
+		t.Fatalf("missing m.db: stems/local code=%d body=%v", code, loc)
+	}
+
+	check := func(what string) {
+		t.Helper()
+		if code, src := getJSON("/v1/enginex/stems/source?id=" + idStr); code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: stems/source code=%d body=%v, want 503", what, code, src)
+		}
+		if code, loc := getJSON("/v1/enginex/stems/local?id=" + idStr); code != 200 || loc["ready"] != false {
+			t.Fatalf("%s: stems/local code=%d body=%v, want ready=false", what, code, loc)
+		}
+	}
+
+	// Unreadable: not a database.
+	os.MkdirAll(filepath.Dir(mdb), 0o755)
+	os.WriteFile(mdb, bytes.Repeat([]byte("not sqlite "), 512), 0o644)
+	check("damaged m.db")
+
+	// Locked: another connection holds an exclusive lock, as Engine does while writing.
+	os.Remove(mdb)
+	db, err := sql.Open("sqlite", mdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE Track (id INTEGER PRIMARY KEY, path TEXT, filename TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	// One pooled connection, so BEGIN EXCLUSIVE and ROLLBACK run on the same one (rollback journal: readers are shut out).
+	if _, err := db.Exec(`BEGIN EXCLUSIVE`); err != nil {
+		t.Fatal(err)
+	}
+	check("locked m.db")
+	db.Exec(`ROLLBACK`)
 }

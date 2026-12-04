@@ -33,6 +33,102 @@ APPLETS = ('stream-sync', 'rb-bridge', 'enginex-deemixd', 'stems-processor', 'en
 
 WRAPPER = '#!/bin/sh\nexec "$(dirname "$0")/enginex-suite" {} "$@"\n'
 
+SPACE_HELPERS = r"""avail_kib() {
+    df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print ($4 ~ /^[0-9]+$/) ? $4 : 0; f = 1 } END { if (!f) print 0 }'
+}
+mounted_targets() {
+    awk '{
+        for (i = 7; i <= NF; i++) {
+            if ($i == "-") {
+                p = $5
+                gsub(/\\040/, " ", p); gsub(/\\011/, "\t", p); gsub(/\\012/, "\n", p); gsub(/\\134/, "\\", p)
+                print p
+                break
+            }
+        }
+    }' "${ENGINEX_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null || :
+}
+is_mounted() {
+    im_m=$(mounted_targets)
+    [ -n "$im_m" ] || return 1
+    printf '%s\n' "$im_m" | grep -Fxq -- "$1"
+}
+reap_path() {
+    rp_kind=$1
+    rp_p=$2
+    [ -n "$rp_p" ] || return 0
+    [ ! -L "$rp_p" ] || return 0
+    rp_m=$(mounted_targets)
+    [ -n "$rp_m" ] || return 0
+    ! printf '%s\n' "$rp_m" | awk -v p="$rp_p" '$0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' || return 0
+    if [ "$rp_kind" = file ]; then
+        [ ! -f "$rp_p" ] || rm -f -- "$rp_p" 2>/dev/null || :
+    else
+        rm -rf -- "$rp_p" 2>/dev/null || :
+    fi
+}
+is_active_workdir() {
+    aw_cand=$1
+    aw_keep=${2:-}
+    aw_p=$(cd "$aw_cand" 2>/dev/null && pwd -P) || aw_p=$aw_cand
+    aw_cwd=$(pwd -P 2>/dev/null || pwd)
+    case $aw_cwd in "$aw_p"|"$aw_p"/*) return 0 ;; esac
+    if [ -n "$aw_keep" ]; then
+        aw_kp=$(cd "$aw_keep" 2>/dev/null && pwd -P) || aw_kp=$aw_keep
+        case $aw_kp in "$aw_p"|"$aw_p"/*) return 0 ;; esac
+    fi
+    if [ -f "$aw_cand/.pid" ] && [ ! -L "$aw_cand/.pid" ]; then
+        aw_pid=$(cat "$aw_cand/.pid" 2>/dev/null || :)
+        case $aw_pid in
+            ''|*[!0-9]*) ;;
+            *) kill -0 "$aw_pid" 2>/dev/null && return 0 ;;
+        esac
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+        for aw_c in /proc/[0-9]*/cwd; do
+            [ -L "$aw_c" ] || continue
+            aw_target=$(readlink "$aw_c" 2>/dev/null || :)
+            case $aw_target in "$aw_p"|"$aw_p"/*) return 0 ;; esac
+        done
+    fi
+    return 1
+}
+reclaim_rebuildable() {
+    rs_d=$1
+    rs_keep=${2:-}
+    [ -d "$rs_d" ] && [ ! -L "$rs_d" ] || return 0
+    rs_m=$(mounted_targets)
+    [ -n "$rs_m" ] || return 0
+    for rs_p in "$rs_d"/.prepare.* "$rs_d"/.bundle.* "$rs_d"/.img-install.* "$rs_d"/.ota-* \
+        "$rs_d"/ui/.install.*; do
+        [ -e "$rs_p" ] || continue
+        ! is_active_workdir "$rs_p" "$rs_keep" || continue
+        reap_path tree "$rs_p"
+    done
+    for rs_p in "$rs_d"/ui/.settings-* "$rs_d"/ui/.ui-scale-* "$rs_d"/ui/qml-cache \
+        "$rs_d"/bin/enginex-suite.*.tmp "$rs_d"/cache/browse-v1 \
+        "$rs_d"/Stream/.part-* "$rs_d"/Stream/.deemix-*.part "$rs_d"/settings-copy/.settings-copy-*; do
+        [ -e "$rs_p" ] || continue
+        reap_path tree "$rs_p"
+    done
+    for rs_p in "$rs_d"/shadow-v3/.fetch-* "$rs_d"/shadow-v3/*/.fetch-* "$rs_d"/shadow-v3/*/*/.fetch-*; do
+        [ -e "$rs_p" ] || continue
+        reap_path tree "$rs_p"
+    done
+    if [ -d "$rs_d/Stream" ] && [ ! -L "$rs_d/Stream" ] && ! is_mounted "$rs_d/Stream"; then
+        ls -tr "$rs_d/Stream" 2>/dev/null | grep -E '^((netease-|soundcloud-|beatport-)?[0-9]+[.](flac|mp3|mp4)|spotify-[A-Za-z0-9]+[.](ogg|flac|mp3|mp4)|applemusic-(i[.])?[A-Za-z0-9]+[.]flac|nas-[0-9a-f]{64}[.][^/]*|subsonic-[A-Za-z0-9_-]*[.][^/]*)$' |
+            while IFS= read -r rs_n; do reap_path file "$rs_d/Stream/$rs_n"; done || :
+    fi
+    if [ -d "$rs_d/logs" ] && [ ! -L "$rs_d/logs" ]; then
+        rs_lat=$(cat "$rs_d/ui/boot-report-latest" 2>/dev/null || :)
+        ls -tr "$rs_d/logs" 2>/dev/null | grep -E '^EngineX-boot-report-.*\.txt$' |
+            awk '{ a[NR] = $0 } END { for (i = 1; i <= NR - 2; i++) print a[i] }' |
+            while IFS= read -r rs_n; do
+                [ "$rs_n" = "$rs_lat" ] || [ "$rs_d/logs/$rs_n" = "$rs_lat" ] || reap_path file "$rs_d/logs/$rs_n"
+            done || :
+    fi
+}"""
+
 SWAP_UNDO = r"""# BH-G2-4: install.sh moves every part it replaces (and copies of the version markers and the
 # ALSA file) into $dest/.install-old, and renames that to .install-done once everything is in
 # place. An .install-old that is still there means an install failed or lost power half-way:
@@ -41,7 +137,7 @@ SWAP_UNDO = r"""# BH-G2-4: install.sh moves every part it replaces (and copies o
 swap_undo() {
     # A stage an interrupted install left: a whole bundle copy taking room on /data.
     for su_stage in "$dest"/.bundle.*; do
-        [ ! -d "$su_stage" ] || [ -L "$su_stage" ] || rm -rf "$su_stage"
+        [ ! -d "$su_stage" ] || [ -L "$su_stage" ] || is_active_workdir "$su_stage" "${src:-}" || rm -rf "$su_stage"
     done
     su_old="$dest/.install-old"
     su_have=0
@@ -83,6 +179,17 @@ BOOT_ACTIVATE = r'''#!/bin/sh
 # One-shot boot activator for SC LIVE 4 (inmusic,jp21) and read-only root decks (#61).
 set -eu
 @LEGACY_SHELL@
+@SPACE_HELPERS@
+
+# Reclaim rebuildable bloat before leave takes its lock if /data is nearly full (#244/#291).
+dest_early="${ENGINEX_CUSTOM:-/data/enginex}"
+if [ "$#" = 0 ] && [ -z "${ENGINEX_SPACE_CHECKED:-}" ] && [ -d "$dest_early" ]; then
+    if [ "$(avail_kib "$dest_early")" -lt 16384 ]; then
+        reclaim_rebuildable "$dest_early"
+    fi
+    ENGINEX_SPACE_CHECKED=1
+    export ENGINEX_SPACE_CHECKED
+fi
 
 # The suite holds the upgrade lock through migration and activation. The child marker
 # avoids entering the suite twice; a lock or metadata error stops activation.
@@ -114,12 +221,9 @@ hook_off() {
     sed 's/#.*//' "$dest/hook-disable.conf" | tr ',\t\r ' '\n\n\n\n' | grep -qx -- "$1"
 }
 
-# EngineX services the console can switch off (hookFeatures, Service): their units are
-# left out at boot.
-rb_bridge_on=1; deemixd_on=1
-! hook_off rb-bridge || rb_bridge_on=
-! hook_off deemixd || deemixd_on=
-services="enginex-stream-sync.service${rb_bridge_on:+ enginex-rb-bridge.service}${deemixd_on:+ enginex-deemixd.service} engine-guardian.service"
+# stream-sync hosts embedded deemixd and feature-gated Pro DJ Link in-process (3-in-1);
+# both honor hook-disable.conf live without standalone systemd daemons.
+services="enginex-stream-sync.service engine-guardian.service"
 
 @SWAP_UNDO@
 # The boot run (no arguments; --restore-tz runs on every Engine start and may overlap an
@@ -131,7 +235,7 @@ if [ "$#" = 0 ] && [ -d "$dest/.install-old" ] && [ ! -L "$dest/.install-old" ];
 fi
 @MIGRATE_IF_DEFAULT@
 # The guard belongs to this invocation; daemons it starts must take their own lock later.
-unset ENGINEX_LEAVE_LOCKED ENGINEX_LEAVE_PID
+unset ENGINEX_LEAVE_LOCKED ENGINEX_LEAVE_PID ENGINEX_SPACE_CHECKED
 
 check_gen2_tz_newer() {
     tz_file="$dest/state/timezone"
@@ -201,7 +305,7 @@ restore_gen2_timezone() {
         conf="$air_dir/Engine.conf"
         [ ! -L "$1" ] && [ ! -L "$air_dir" ] && [ ! -L "$conf" ] || return 0
         should_write_conf "$conf" || return 0
-        mkdir -p "$air_dir"
+        mkdir -p "$air_dir" 2>/dev/null || return 0
         tmp="$conf.tmp.$$"
         if [ -f "$conf" ]; then
             awk -v tz="$tz" '
@@ -225,15 +329,19 @@ restore_gen2_timezone() {
                         print "TZEnvVar=" tz
                     }
                 }
-            ' "$conf" > "$tmp"
+            ' "$conf" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
         else
-            printf '[TimeDateSettings]\nTZEnvVar=%s\n' "$tz" > "$tmp"
+            printf '[TimeDateSettings]\nTZEnvVar=%s\n' "$tz" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+        fi
+        if [ ! -s "$tmp" ]; then
+            rm -f "$tmp"
+            return 0
         fi
         if cmp -s "$tmp" "$conf" 2>/dev/null; then
             rm -f "$tmp"
         else
-            chmod 644 "$tmp"
-            mv "$tmp" "$conf"
+            chmod 644 "$tmp" 2>/dev/null || :
+            mv "$tmp" "$conf" 2>/dev/null || { rm -f "$tmp"; return 0; }
         fi
     }
     found=0
@@ -254,6 +362,26 @@ restore_gen2_timezone() {
     fi
 }
 
+mp3_mount_fp() {
+    _mm_m=$1
+    _mm_d="$_mm_m/Engine Library/Database2"
+    _mm_db="$_mm_d/m.db"
+    _mm_st="$_mm_d/.enginex-mp3-grid-stamp"
+    [ -f "$_mm_db" ] && [ -f "$_mm_st" ] && [ ! -s "$_mm_db-wal" ] && [ ! -s "$_mm_db-journal" ] || return 1
+    _mm_line=
+    { IFS= read -r _mm_line < "$_mm_st" || [ -n "$_mm_line" ]; } 2>/dev/null || _mm_line=
+    case $_mm_line in v1|v1\ *) ;; *) return 1 ;; esac
+    _mm_dbst=$(stat -c '%s:%Y' "$_mm_db" 2>/dev/null) || return 1
+    _mm_sz=${_mm_dbst%%:*}
+    case $_mm_sz in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_mm_sz" -ge 100 ] || return 1
+    _mm_dbh=$(dd if="$_mm_db" bs=4096 count=1 2>/dev/null | sha256sum 2>/dev/null) || return 1
+    _mm_dbh=${_mm_dbh%% *}
+    [ "${#_mm_dbh}" -eq 64 ] || return 1
+    _mm_sst=$(stat -c '%s:%Y' "$_mm_st" 2>/dev/null) || return 1
+    printf '%s|%s:%s|%s\n' "${_mm_m##*/}" "$_mm_dbst" "$_mm_dbh" "$_mm_sst"
+}
+
 # rekordbox sticks already mounted when the hook was not yet active (present at boot).
 convert_mounted() {
     [ ! -e "$dest/ui/safe-mode" ] || return 0
@@ -265,10 +393,30 @@ convert_mounted() {
             fi
         done
     fi
+    fp_file="$dest/state/mp3-grid-mounts.fp"
     if [ -x "$bin_dir/engine-guardian" ]; then
         for m in "${ENGINEX_MEDIA_ROOT:-/media}"/*; do
             if [ ! -d "$m/PIONEER" ] && [ ! -d "$m/.PIONEER" ] && [ -f "$m/Engine Library/Database2/m.db" ]; then
-                "$bin_dir/engine-guardian" --heal-mount "$m" --fix-mp3-grids --timeout 5s >/dev/null 2>&1 || :
+                skip_mp3=
+                if cur_fp=$(mp3_mount_fp "$m") && [ -f "$fp_file" ] && grep -Fqx -- "$cur_fp" "$fp_file" 2>/dev/null; then
+                    skip_mp3=1
+                fi
+                if [ -z "$skip_mp3" ]; then
+                    if "$bin_dir/engine-guardian" --heal-mount "$m" --fix-mp3-grids --timeout 5s >/dev/null 2>&1; then
+                        if new_fp=$(mp3_mount_fp "$m"); then
+                            mkdir -p "$dest/state" 2>/dev/null || :
+                            _mkey=${m##*/}
+                            {
+                                if [ -f "$fp_file" ]; then
+                                    awk -v key="$_mkey" -F'|' '$1 != key { print }' "$fp_file" 2>/dev/null || :
+                                fi
+                                printf '%s\n' "$new_fp"
+                            } | tail -n 32 > "$fp_file.tmp.$$" 2>/dev/null &&
+                                mv -f "$fp_file.tmp.$$" "$fp_file" 2>/dev/null ||
+                                rm -f "$fp_file.tmp.$$" 2>/dev/null || :
+                        fi
+                    fi
+                fi
             fi
         done
     fi
@@ -332,19 +480,47 @@ leave_old_names() {
 }
 leave_old_names
 
+# Gen-2 boot safety gate: require stock Engine 5.4.0 GNU BuildID before injecting 5.4.0 QML.
+# If a Gen-2 deck is still on stock 5.3.0 (or another mismatched build), skip activation cleanly.
+# Fail closed: an Engine we cannot read is an Engine we cannot prove is 5.4.0.
+# BusyBox 1.36.1 od rejects -A (stock Gen-2 rootfs), so hexdump comes first; the note sits at 0x1f0/0x2d0.
+engine_bin=${ENGINEX_ENGINE_BIN:-/usr/Engine/Engine}
+build_id=
+if [ -r "$engine_bin" ]; then
+    if command -v hexdump >/dev/null 2>&1; then
+        engine_hex=$(dd if="$engine_bin" bs=8192 count=1 2>/dev/null | hexdump -ve '1/1 "%02x"')
+    else
+        engine_hex=$(dd if="$engine_bin" bs=8192 count=1 2>/dev/null | od -An -tx1 -v | tr -d ' \n')
+    fi
+    build_id=$(printf '%s\n' "$engine_hex" | sed -n 's/.*040000001400000003000000474e5500\([0-9a-f]\{40\}\).*/\1/p')
+fi
+case $build_id in
+    cc223c8741b465a49a983619bae9fab0bc132958|1e672e735deaef5f96f66a89bd0c22fc7942f47a|aa7f6cc4b06396d69a498e5e0228649ad58f9729)
+        ;;
+    *)
+        msg="boot-activate: stock Engine build ID (${build_id:-unknown}) is not 5.4.0; skipping EngineX OS activation so 5.4.0 QML is not injected into older Engine"
+        echo "$msg" >&2
+        ! command -v logger >/dev/null 2>&1 || logger -p user.warning -t enginex-boot-activate "$msg" 2>/dev/null || :
+        exit 0
+        ;;
+esac
+
 mkdir -p /run/systemd/system/engine.service.d
 
 # No KillMode=process: engine.service is Type=forking with the Scripts/engine shell as main PID, so it would
 # leave the hook-less /usr/Engine/Engine running and nobody to run poweroff (#116). The daemons have their own units.
 cat <<EOF > /run/systemd/system/engine.service.d/99-enginex.conf
 [Unit]
-Wants=enginex-stream-sync.service${rb_bridge_on:+ enginex-rb-bridge.service}${deemixd_on:+ enginex-deemixd.service} engine-guardian.service
+Wants=enginex-stream-sync.service engine-guardian.service
 After=enginex-stream-sync.service
 
 [Service]
 UnsetEnvironment=LD_PRELOAD
 Environment="ENGINEX_UI_HOOK=$lib_hook"
 Environment="ENGINEX_ENGINE_GUARDIAN=$bin_dir/engine-guardian"
+Environment="ENGINEX_RB_BRIDGE=$bin_dir/rb-bridge"
+Environment="ENGINEX_STREAM_SYNC=$bin_dir/stream-sync"
+Environment="ENGINEX_PERF_TUNE=$bin_dir/enginex-perf-tune"
 ExecStart=
 ExecStart=$bin_dir/engine-ui-guard service /usr/Engine/Scripts/runengine
 Environment="QT_LOGGING_CONF=/data/logging.ini"
@@ -396,6 +572,16 @@ if [ -x "$bin_dir/engine-ui-guard" ] && [ -f /usr/Engine/Scripts/engine ]; then
     fi
 fi
 
+cat <<EOF > /run/systemd/system/enginex-background.slice
+[Unit]
+Description=EngineX background work on CPU3
+
+[Slice]
+AllowedCPUs=3
+CPUWeight=10
+IOWeight=10
+EOF
+
 cat <<EOF > /run/systemd/system/engine-guardian.service
 [Unit]
 Description=EngineX boot safety and diagnostic report export
@@ -404,11 +590,34 @@ Before=engine.service
 [Service]
 ExecStart=$bin_dir/engine-ui-guard watch
 Environment="ENGINEX_ENGINE_GUARDIAN=$bin_dir/engine-guardian"
+Environment="ENGINEX_PERF_TUNE=$bin_dir/enginex-perf-tune"
 Restart=on-failure
 RestartSec=1
+CPUAffinity=3
+CPUSchedulingPolicy=other
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
+EOF
+
+cat <<EOF > /run/systemd/system/enginex-power-profile.service
+[Unit]
+Description=EngineX dynamic AC/battery power profile
+After=engine.service
+
+[Service]
+Type=oneshot
+ExecStart=$bin_dir/enginex-perf-tune --if-changed
+Environment="ENGINEX_UI_DIR=$dest/ui"
+CPUAffinity=3
+Nice=10
+EOF
+
+udev_dir=${ENGINEX_UDEV_RUN_DIR:-/run/udev/rules.d}
+mkdir -p "$udev_dir"
+cat <<'EOF' > "$udev_dir/65-enginex-power.rules"
+# Dynamic AC <-> battery power profile switching via systemd (no long udev helpers).
+SUBSYSTEM=="power_supply", ACTION=="change", TAG+="systemd", ENV{SYSTEMD_WANTS}+="enginex-power-profile.service"
 EOF
 
 # Converts a rekordbox stick inside the mount, before Engine sees it (as on the 1st-gen images).
@@ -494,13 +703,17 @@ if [ -x "$bin_dir/stream-sync" ]; then
     cat <<EOF > /run/systemd/system/enginex-stream-sync.service
 [Unit]
 Description=EngineX Stream Sync & Audio Analyzer Console
-After=network.target enginex-deemixd.service
+After=local-fs.target
 
 [Service]
 Type=simple
+Environment=GOMEMLIMIT=48MiB
+Environment=GOGC=50
 ExecStart=$bin_dir/stream-sync --listen :8080 --cpu 3
 Restart=always
 RestartSec=3
+Slice=enginex-background.slice
+CPUAffinity=3
 Nice=19
 IOSchedulingClass=idle
 
@@ -508,45 +721,23 @@ IOSchedulingClass=idle
 WantedBy=multi-user.target
 EOF
 fi
+
+# #244: EngineX-Installer's mode C writes a 64 MiB /data (it cannot ask the deck how big the
+# partition is) and the stock boot formats only an empty partition, so the kernel grows /data to
+# its partition once, in the background; on a /data that already fills it, this only reads.
+cat <<EOF > /run/systemd/system/enginex-data-grow.service
+[Unit]
+Description=EngineX /data uses its whole partition (#244)
+
+[Service]
+Type=oneshot
+ExecStart=$bin_dir/enginex-suite data-grow /data
+Nice=19
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+EOF
 
 rm -f /run/systemd/system/enginex-rb-bridge.service /run/systemd/system/enginex-deemixd.service
-if [ -x "$bin_dir/rb-bridge" ] && [ -n "$rb_bridge_on" ]; then
-    cat <<EOF > /run/systemd/system/enginex-rb-bridge.service
-[Unit]
-Description=EngineX Rekordbox Zero-Scan & Pro DJ Link Bridge
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=$bin_dir/rb-bridge --prolink
-Restart=always
-RestartSec=3
-Nice=19
-IOSchedulingClass=idle
-
-[Install]
-WantedBy=multi-user.target
-EOF
-fi
-
-if [ -x "$bin_dir/enginex-deemixd" ] && [ -n "$deemixd_on" ]; then
-    cat <<EOF > /run/systemd/system/enginex-deemixd.service
-[Unit]
-Description=EngineX Deezer Download Queue
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=$bin_dir/enginex-deemixd -state-dir $dest/state
-Restart=always
-RestartSec=3
-Nice=19
-IOSchedulingClass=idle
-
-[Install]
-WantedBy=multi-user.target
-EOF
-fi
 
 # host-install-userdata.py --ssh-key (#116). The root fs is read-only on these decks, so when the
 # copy fails the key is bind-mounted over the stock /root/.ssh/authorized_keys.
@@ -590,21 +781,25 @@ accounts=${ENGINEX_STREAMING_ACCOUNTS:-/data/StreamingAccounts.json}
 if [ ! -e "$dest/ui/safe-mode" ] && [ -d "${accounts%/*}" ] && ! hook_off gateway && ! hook_off sso && ! grep -qx 'scope=tidal' "$dest/ui/settings.conf" 2>/dev/null; then
     export T='"TIDAL": "{\"provider\":\"TIDAL\",\"providerType\":\"TIDAL\",\"accessToken\":\"enginex\",\"refreshToken\":\"enginex\"}"'
     if grep -Eq '"TIDAL"[[:space:]]*:' "$accounts" 2>/dev/null && ! grep -E '"TIDAL"[[:space:]]*:' "$accounts" 2>/dev/null | grep -q 'accessToken'; then
-        awk '{
-            if ($0 ~ /"TIDAL"[[:space:]]*:/ && $0 !~ /accessToken/) {
-                comma = ($0 ~ /,[[:space:]]*$/) ? "," : ""
-                print "    " ENVIRON["T"] comma
-            } else {
-                print
-            }
-        }' "$accounts" > "$accounts.tmp" && mv "$accounts.tmp" "$accounts"
+        {
+            awk '{
+                if ($0 ~ /"TIDAL"[[:space:]]*:/ && $0 !~ /accessToken/) {
+                    comma = ($0 ~ /,[[:space:]]*$/) ? "," : ""
+                    print "    " ENVIRON["T"] comma
+                } else {
+                    print
+                }
+            }' "$accounts" > "$accounts.tmp" && mv "$accounts.tmp" "$accounts"
+        } 2>/dev/null || rm -f "$accounts.tmp" 2>/dev/null || :
     elif ! grep -q '"TIDAL"' "$accounts" 2>/dev/null; then
-        if grep -q '"' "$accounts" 2>/dev/null; then
-            awk '!d && (i = index($0, "{")) { $0 = substr($0, 1, i) "\n    " ENVIRON["T"] "," substr($0, i + 1); d = 1 } 1' "$accounts" > "$accounts.tmp"
-        else
-            printf '{\n    %s\n}\n' "$T" > "$accounts.tmp"
-        fi
-        mv "$accounts.tmp" "$accounts"
+        {
+            if grep -q '"' "$accounts" 2>/dev/null; then
+                awk '!d && (i = index($0, "{")) { $0 = substr($0, 1, i) "\n    " ENVIRON["T"] "," substr($0, i + 1); d = 1 } 1' "$accounts" > "$accounts.tmp"
+            else
+                printf '{\n    %s\n}\n' "$T" > "$accounts.tmp"
+            fi
+            mv "$accounts.tmp" "$accounts"
+        } 2>/dev/null || rm -f "$accounts.tmp" 2>/dev/null || :
     fi
 fi
 
@@ -618,10 +813,11 @@ fi
 # Sticks mounted before this ran never went through the edisksd hook.
 # In a chroot systemctl only prints "Running in chroot, ignoring" and exits 0, so require systemd as PID 1.
 if [ "$(cat "${ENGINEX_PID1_COMM:-/proc/1/comm}" 2>/dev/null)" = systemd ] && systemctl daemon-reload >/dev/null 2>&1; then
-    # A service switched off since the last run (its unit is gone now) stops as well.
-    [ -n "$rb_bridge_on" ] || systemctl stop --no-block enginex-rb-bridge.service 2>/dev/null || :
-    [ -n "$deemixd_on" ] || systemctl stop --no-block enginex-deemixd.service 2>/dev/null || :
+    [ -n "${ENGINEX_CUSTOM:-}" ] || [ -n "${ENGINEX_UDEV_RUN_DIR:-}" ] || ! command -v udevadm >/dev/null 2>&1 || udevadm control --reload-rules >/dev/null 2>&1 || :
+    # Stop legacy Gen-2 standalone units before starting stream-sync so ports release before bind.
+    systemctl stop enginex-rb-bridge.service enginex-deemixd.service 2>/dev/null || :
     systemctl restart --no-block $services || :
+    systemctl start --no-block enginex-data-grow.service || :
     [ -z "$ssh_start" ] || systemctl start --no-block sshd.service || :
     [ ! -x "$bin_dir/enginex-sd-highspeed" ] || ENGINEX_UI_DIR="$dest/ui" ENGINEX_RUN_ROOT=/run/enginex "$bin_dir/enginex-sd-highspeed" boot || :
     # Blocking, so edisksd is up again before the hooked start converts what is in /media.
@@ -648,9 +844,7 @@ else
             stream-sync|rb-bridge|enginex-deemixd|"$legacy_deemix") kill "$suite_pid" 2>/dev/null || : ;;
         esac
     done
-    [ -x "$bin_dir/stream-sync" ] && "$bin_dir/stream-sync" --listen :8080 --cpu 3 >/dev/null 2>&1 &
-    [ -x "$bin_dir/rb-bridge" ] && [ -n "$rb_bridge_on" ] && "$bin_dir/rb-bridge" --prolink >/dev/null 2>&1 &
-    [ -x "$bin_dir/enginex-deemixd" ] && [ -n "$deemixd_on" ] && "$bin_dir/enginex-deemixd" -state-dir "$dest/state" >/dev/null 2>&1 &
+    [ -x "$bin_dir/stream-sync" ] && GOMEMLIMIT=48MiB GOGC=50 "$bin_dir/stream-sync" --listen :8080 --cpu 3 >/dev/null 2>&1 &
 fi
 '''
 
@@ -673,19 +867,28 @@ INSTALL = r'''#!/bin/sh
 # keeps the previous generation until every part is in place, so a failed or interrupted install leaves the old one.
 set -eu
 @LEGACY_SHELL@
+@SPACE_HELPERS@
 # <MODEL>-<VERSION>-EngineX-OS-<Name>-Update.img (128-byte header + this bundle's .tar.gz): check the SHA-256
 # in the header, unpack the payload and run its own install.sh.
 if [ "$#" -gt 0 ] && [ -f "$1" ] && [ "$(dd if="$1" bs=27 count=1 2>/dev/null)" = ENGINEX_DATA_BUNDLE_IMG_V1 ]; then
     want=$(dd if="$1" bs=128 count=1 2>/dev/null | tr -d '\000' | sed -n 2p)
     got=$(tail -c +129 "$1" | sha256sum | cut -d' ' -f1)
     [ -n "$want" ] && [ "$want" = "$got" ] || { echo "image damaged: SHA-256 mismatch" >&2; exit 1; }
-    mkdir -p "${ENGINEX_CUSTOM:-/data/enginex}"
+    img_dest=${ENGINEX_CUSTOM:-/data/enginex}
+    mkdir -p "$img_dest"
+    img_self=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P || dirname "$0")
     # BH2-A7-8: an install that lost power or was killed never ran its exit trap and
     # left its unpacked copy of the bundle here, tens of megabytes of /data each time.
-    for stale in "${ENGINEX_CUSTOM:-/data/enginex}"/.img-install.*; do
-        [ ! -d "$stale" ] || [ -L "$stale" ] || rm -rf "$stale"
+    for stale in "$img_dest"/.img-install.* /tmp/.img-install.*; do
+        [ ! -d "$stale" ] || [ -L "$stale" ] || is_active_workdir "$stale" "$img_self" || rm -rf "$stale"
     done
-    work=$(mktemp -d "${ENGINEX_CUSTOM:-/data/enginex}/.img-install.XXXXXX")
+    [ "$(avail_kib "$img_dest")" -ge 32768 ] || reclaim_rebuildable "$img_dest" "$img_self"
+    stage_parent=$img_dest
+    if [ "$(avail_kib "$img_dest")" -lt 32768 ] && [ "$(avail_kib /tmp)" -ge 49152 ]; then
+        stage_parent=/tmp
+    fi
+    work=$(mktemp -d "$stage_parent/.img-install.XXXXXX")
+    printf '%s\n' "$$" > "$work/.pid" 2>/dev/null || :
     trap 'rm -rf "$work"' 0
     trap 'exit 1' HUP INT TERM # a signal ends through the exit trap
     tail -c +129 "$1" | tar -xzf - -C "$work"
@@ -731,7 +934,12 @@ case " $boards" in *" inmusic,"*)
         done
         [ "$deck" = "$(cat model)" ] ||
             { echo "bundle is for $(cat model), this deck is ${deck:-not a second-generation model}" >&2; exit 1; }
-    fi ;;
+    fi
+    # #244: a /data that mode C left at 64 MiB has no room for the copy staged below.
+    if [ -d "$dest" ] && [ ! -L "$dest" ] && [ "$(avail_kib "$dest")" -lt 16384 ]; then
+        reclaim_rebuildable "$dest" "$src"
+    fi
+    [ "$dest" != /data/enginex ] || "$src/bin/enginex-suite" data-grow /data || : ;;
 esac
 for path in "$dest" "$dest/bundle" "$dest/ui" "$dest/ui/packs" "$dest/ui/icons" "$dest/.install-old" "$dest/.install-done"; do
     [ ! -L "$path" ] || { echo "refusing symlink: $path" >&2; exit 1; }
@@ -741,7 +949,9 @@ chmod 700 "$dest"
 umask 022
 @SWAP_UNDO@
 swap_undo
+[ "$(avail_kib "$dest")" -ge 16384 ] || reclaim_rebuildable "$dest" "$src"
 stage=$(mktemp -d "$dest/.bundle.XXXXXX")
+printf '%s\n' "$$" > "$stage/.pid" 2>/dev/null || :
 trap 'rm -rf "$stage"' 0
 mkdir "$stage/bundle" "$stage/ui"
 cp -R bin lib SHA256SUMS version.txt alsa-dir boot-activate.sh 99-enginex.conf install.sh uninstall.sh "$stage/bundle/"
@@ -863,30 +1073,38 @@ rm -rf "$dest/bundle"
 if [ -z "${ENGINEX_CUSTOM:-}" ]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active basic.target >/dev/null 2>&1; then
         # enginex-deemixd: the unit's name before 5.3.0.5 (#234), still loaded until a reboot after an update.
-        for applet in stream-sync rb-bridge deemixd "$legacy_deemix"; do
+        for applet in stream-sync rb-bridge deemixd data-grow power-profile "$legacy_deemix"; do
             systemctl stop "enginex-$applet.service" 2>/dev/null || :
             rm -f "/run/systemd/system/enginex-$applet.service"
         done
         systemctl stop engine-guardian.service 2>/dev/null || :
-        rm -f /run/systemd/system/engine-guardian.service
+        systemctl stop enginex-background.slice 2>/dev/null || :
+        rm -f /run/systemd/system/engine-guardian.service \
+              /run/systemd/system/enginex-background.slice
         rm -f /run/systemd/system/engine.service.d/99-enginex.conf /run/systemd/system/edisksd.service.d/99-enginex.conf \
               /run/systemd/system/engine.service.d/${legacy_dropin} /run/systemd/system/edisksd.service.d/${legacy_dropin} \
-              /run/systemd/timesyncd.conf.d/10-enginex-ntp.conf /run/enginex-tz-newer /run/enginex/leave.sh
+              /run/systemd/timesyncd.conf.d/10-enginex-ntp.conf /run/enginex-tz-newer /run/enginex/leave.sh \
+              /run/enginex/power-profile-mode "${ENGINEX_UDEV_RUN_DIR:-/run/udev/rules.d}/65-enginex-power.rules"
         systemctl daemon-reload 2>/dev/null || :
+        [ -n "${ENGINEX_UDEV_RUN_DIR:-}" ] || [ "${ENGINEX_PID1_COMM:-/proc/1/comm}" != /proc/1/comm ] || ! command -v udevadm >/dev/null 2>&1 || udevadm control --reload-rules 2>/dev/null || :
         systemctl restart --no-block edisksd.service systemd-timesyncd.service 2>/dev/null || :
     fi
     pkill -x enginex-suite 2>/dev/null || :
     pkill -x "$legacy_suite" 2>/dev/null || :
     rm -f /run/systemd/system/enginex-stream-sync.service \
+          /run/systemd/system/enginex-data-grow.service \
+          /run/systemd/system/enginex-power-profile.service \
           /run/systemd/system/engine-guardian.service \
           /run/systemd/system/enginex-rb-bridge.service \
           /run/systemd/system/enginex-deemixd.service \
+          /run/systemd/system/enginex-background.slice \
           /run/systemd/system/${legacy_deemix_unit} \
           /run/systemd/system/engine.service.d/99-enginex.conf \
           /run/systemd/system/edisksd.service.d/99-enginex.conf \
           /run/systemd/system/engine.service.d/${legacy_dropin} \
           /run/systemd/system/edisksd.service.d/${legacy_dropin} \
-          /run/systemd/timesyncd.conf.d/10-enginex-ntp.conf /run/enginex-tz-newer
+          /run/systemd/timesyncd.conf.d/10-enginex-ntp.conf /run/enginex-tz-newer \
+          /run/enginex/power-profile-mode "${ENGINEX_UDEV_RUN_DIR:-/run/udev/rules.d}/65-enginex-power.rules"
 fi
 # Bytecode is disposable and must not outlive the resource pack that produced it.
 rm -rf "$dest/ui/qml-cache"
@@ -900,8 +1118,8 @@ echo "EngineX OS $version removed from $dest"
 
 
 # Every standalone bundle script carries the same migration readers.
-BOOT_ACTIVATE = BOOT_ACTIVATE.replace('@LEGACY_SHELL@', LEGACY_SHELL)
-INSTALL = INSTALL.replace('@LEGACY_SHELL@', LEGACY_SHELL)
+BOOT_ACTIVATE = BOOT_ACTIVATE.replace('@LEGACY_SHELL@', LEGACY_SHELL).replace('@SPACE_HELPERS@', SPACE_HELPERS)
+INSTALL = INSTALL.replace('@LEGACY_SHELL@', LEGACY_SHELL).replace('@SPACE_HELPERS@', SPACE_HELPERS)
 UNINSTALL = UNINSTALL.replace('@LEGACY_SHELL@', LEGACY_SHELL)
 
 def fail(msg):
@@ -1055,7 +1273,7 @@ def is_static_elf(data):
                for i in range(phnum))
 
 
-def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=None, release_tag=None, fsck_hfsplus=None, lklfuse=None, require_lklfuse=False, no_edisksd_hook=False):
+def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=None, release_tag=None, fsck_hfsplus=None, lklfuse=None, require_lklfuse=False, no_edisksd_hook=False, aacenc=None):
     """no_edisksd_hook leaves the mount hook out: sticks are never converted or healed at mount."""
     if no_edisksd_hook and edisksd_hook:
         fail('--edisksd-hook and --no-edisksd-hook exclude each other')
@@ -1080,6 +1298,9 @@ def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=No
         lklfuse = Path(hook).parent / 'lklfuse'
     if require_lklfuse and prefix not in AZ04 and not lklfuse:
         fail(f'missing lklfuse for armhf Gen-2 bundle {prefix}')
+    # The live stream's SHOUTcast mode: stream-sync runs enginex-aacenc from its own directory (tools/aacenc).
+    if aacenc is None and (Path(hook).parent / 'enginex-aacenc').is_file():
+        aacenc = Path(hook).parent / 'enginex-aacenc'
     parts = [(suite, 'bin/enginex-suite'), (hook, 'lib/libengine-ui-hook.so')]
     if edisksd_hook:
         parts.append((edisksd_hook, 'lib/libedisksd-hook.so'))
@@ -1089,6 +1310,10 @@ def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=No
         if not Path(lklfuse).is_file():
             fail(f'missing lklfuse binary: {lklfuse}')
         parts.append((lklfuse, 'bin/lklfuse'))
+    if aacenc:
+        if not Path(aacenc).is_file():
+            fail(f'missing enginex-aacenc binary: {aacenc}')
+        parts.append((aacenc, 'bin/enginex-aacenc'))
     for path, name in parts:
         data = Path(path).read_bytes()
         if data[:4] != b'\x7fELF':
@@ -1108,6 +1333,8 @@ def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=No
                                   'rootfs-overlay/etc/enginex/engine-ui-guard').read_bytes(), 0o755)
     files['bin/enginex-sd-highspeed'] = ((Path(__file__).resolve().parents[2] /
                                           'rootfs-overlay/usr/local/bin/enginex-sd-highspeed').read_bytes(), 0o755)
+    files['bin/enginex-perf-tune'] = ((Path(__file__).resolve().parents[2] /
+                                       'rootfs-overlay/usr/local/bin/enginex-perf-tune').read_bytes(), 0o755)
     files['ui-packs.tar'] = (ui_packs_tar(ui_packs), 0o644)
     files['version.txt'] = (f'{version}\n'.encode(), 0o644)
     files['model'] = (f'{prefix}\n'.encode(), 0o644)  # install.sh refuses it on another model (BH-G2-1)
@@ -1166,6 +1393,7 @@ def main(argv=None):
     p.add_argument('--fsck-hfsplus', type=Path, help='static fsck.hfsplus (AZ04 default: next to --hook, if present)')
     p.add_argument('--lklfuse', type=Path, help='static-libfuse lklfuse for armhf Gen-2 (default: next to --hook, if present)')
     p.add_argument('--require-lklfuse', action='store_true', help='fail if lklfuse is missing for armhf Gen-2 models')
+    p.add_argument('--aacenc', type=Path, help='enginex-aacenc, the SHOUTcast AAC front end (default: next to --hook, if present)')
     p.add_argument('--no-edisksd-hook', action='store_true',
                    help='leave the mount hook out (no rekordbox conversion or library heal when a stick is inserted)')
     p.add_argument('--ui-packs', required=True, type=Path, help='build_packs.py packs.tar(.gz)')
@@ -1173,7 +1401,7 @@ def main(argv=None):
     p.add_argument('--prefix', default='SCLIVE4', choices=PREFIXES, help='model prefix in the file name')
     p.add_argument('--release-tag', help='tag of the release, default v<version>; v<version>-rN for a same-version re-release')
     a = p.parse_args(argv)
-    json.dump(build(a.version, a.suite, a.hook, a.ui_packs, a.out, a.prefix, a.edisksd_hook, a.release_tag, a.fsck_hfsplus, a.lklfuse, a.require_lklfuse, a.no_edisksd_hook), sys.stdout, indent=2)
+    json.dump(build(a.version, a.suite, a.hook, a.ui_packs, a.out, a.prefix, a.edisksd_hook, a.release_tag, a.fsck_hfsplus, a.lklfuse, a.require_lklfuse, a.no_edisksd_hook, a.aacenc), sys.stdout, indent=2)
     print()
 
 

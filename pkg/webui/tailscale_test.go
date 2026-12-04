@@ -272,7 +272,12 @@ func TestTailscaleLoginServeAndStop(t *testing.T) {
 	if !f.has("systemctl stop " + migration.TailscaleUnit) {
 		t.Fatal("the pre-5.3.0.5 tailscaled unit is not stopped before the new one starts")
 	}
-	if !f.has("systemd-run --unit=enginex-tailscaled") || !f.has("--tun=userspace-networking") || !f.has("--login-server=https://hs.example ") && !f.has("--login-server=https://hs.example") {
+	if !f.has("systemd-run --unit=enginex-tailscaled") ||
+		!f.has("--slice=enginex-background.slice") ||
+		!f.has("--property=CPUAffinity=3") ||
+		!f.has("--property=IOSchedulingClass=idle") ||
+		!f.has("--tun=userspace-networking") ||
+		!f.has("--login-server=https://hs.example ") && !f.has("--login-server=https://hs.example") {
 		cmds, _ := f.snapshot()
 		t.Fatalf("daemon/up flags wrong: %v", cmds)
 	}

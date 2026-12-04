@@ -132,7 +132,13 @@ func TestCantStreamAndCancellation(t *testing.T) {
 				json.NewEncoder(w).Encode(QueueStatus{ID: "job", State: state})
 			}))
 			defer srv.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+			// CantStream is the server's answer and must not depend on timing: a 10 ms deadline
+			// expired before the first reply on a loaded host. Only the cancellation case is timed.
+			timeout := 10 * time.Second
+			if state == "queued" {
+				timeout = 10 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			_, err := (&Client{BaseURL: srv.URL, PollInterval: time.Millisecond}).Download(ctx, providers.Track{ID: "1", Provider: "deezer"}, nil)
 			if err == nil {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -152,6 +153,55 @@ func TestDisconnectKillsWorkerIgnoringStdin(t *testing.T) {
 	}
 	if len(b.Slot) != 0 {
 		t.Fatal("worker ignoring stdin was not killed")
+	}
+}
+
+type syncLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *syncLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *syncLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// #197 round 3: when the deck hangs up first, the renderer stops the worker itself; its log must say so rather
+// than "renderer session failed: signal: killed", which read like the computer killing it for memory.
+func TestDisconnectLogsThatTheDeckEndedTheSession(t *testing.T) {
+	log := &syncLog{}
+	b := &Backend{Secret: secret, Worker: []string{"/bin/sh", "-c", "printf 'session=1\\n\\n'; exec sleep 60"},
+		Slot: make(chan struct{}, 1), Log: log}
+	s := httptest.NewServer(b)
+	defer s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	in, send := io.Pipe()
+	defer send.Close()
+	out, receive := io.Pipe()
+	done := make(chan error, 1)
+	b.Slot <- struct{}{} // held until the session starts below
+	<-b.Slot
+	go func() { e := Proxy(ctx, s.URL, secret, in, receive); receive.CloseWithError(e); done <- e }()
+	if _, e := io.ReadFull(out, make([]byte, 11)); e != nil {
+		t.Fatal(e)
+	}
+	cancel()
+	out.Close()
+	<-done
+	until := time.Now().Add(5 * time.Second)
+	for !strings.Contains(log.String(), "renderer session") && time.Now().Before(until) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := log.String(); !strings.Contains(got, "renderer session ended: the deck closed the connection") ||
+		strings.Contains(got, "renderer session failed") {
+		t.Fatalf("log: %q", got)
 	}
 }
 

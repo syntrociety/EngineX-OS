@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/assets/hero-banner-zh-TW.svg" alt="EngineX OS 5.3.0.5" width="100%">
+<img src="./docs/assets/hero-banner-zh-TW.svg" alt="EngineX OS 5.4.0.1" width="100%">
 
 <br>
 
@@ -18,7 +18,7 @@
 
 <br>
 
-**EngineX OS 5.3.0.5** 是基於官方 Engine OS 5.3.0+ 建置的客製系統，支援天龍 Denon DJ、Numark 與 Rane 共 16 款獨立設備：
+**EngineX OS 5.4.0.1** 是基於官方 Engine OS 5.4.0 建置的客製系統，支援天龍 Denon DJ、Numark 與 Rane 共 16 款獨立設備：
 
 | 世代 | 架構 | 機型（板號） |
 | :--- | :--- | :--- |
@@ -34,42 +34,36 @@
 
 ## 核心功能
 
-- **4 軌 Stems 分軌**：在本機或串流曲目上向左滑即可拆出人聲、旋律、貝斯、鼓組四軌並歸入側邊欄 `Stems` 清單。可透過打擊墊或通道 EQ 旋鈕（`設定檔 → 播放 → 分軌 EQ 模式` 或 `Shift + Cue`）控制各軌，支援播放機本機分軌（基礎音質）或呼叫同區域網路電腦執行 `htdemucs` 高音質分軌（`PRIME 4 G2` 與 `SYSTEM ONE` 維持官方 Stems）。
-- **7 大串流音源**：來源選單內建 TIDAL、網易雲音樂、Spotify、Deezer、SoundCloud、Beatport、Apple Music，支援手機掃碼登入、FLAC / 320 kbps 音質切換（`設定 → 服務 → 串流音質`）、分平台本機快取，以及跨音源聯合搜尋 `設定檔 → 曲庫 → OmniSource（在串流中顯示 USB/SD）`。
-- **Rekordbox 隨身碟直讀與 Pro DJ Link**：直讀 rekordbox 5/6/7 匯出的隨身碟（支援 `FAT32`、`exFAT`、`NTFS` 與 Mac `HFS+` 讀寫；不支援 `APFS`）中的歌單、Hot Cue、Memory Cue、Loop 與拍線。`設定 → 服務 → Pro DJ Link` 支援與 CDJ 及電腦 rekordbox 7（`Export` 模式開啟 `LINK`）互聯、分享 USB/SD、交接 `MASTER`，並在影子軌或 `線路輸入`（`Line In`）通道顯示 CDJ 波形。
-- **聯機視圖、波形樣式與四語介面**：`版面 → ENGINEX 視圖預設 → 聯機視圖` 讓獨立播放機在 `原廠`、`雙碟機配對` 與 `4 軌` 之間切換（4 軌一體機可在 `原廠` 與 `4 軌` 之間切換），提供 5 組儲存視圖（`視圖 1`–`視圖 5`）、`介面縮放`、`熱標拍數倒數`、`Denon` / `RGB` / `3-Band` 波形（`設定檔 → 顯示 → 波形樣式`），以及繁體中文、简体中文、English、Español 免重啟切換（`設定 → 裝置 → 語言`）。
-- **音訊保護、一體機效果與 Web 主控台**：內建 `0dB 防破音軟限幅`、`自動增益`、一代獨立播放機 `Hi-Fi 高頻補償輸出`（`設定檔 → 播放 → Hi-Fi 高頻補償輸出`）、`推桿回音`、`PRIME 4` `(PX)` 硬體效果、通道 `FILTER` 旋鈕效果 `設定檔 → 播放 → 先鋒風格效果 (Color FX)`、`先鋒效果延遲模式 (PX)`、控制中心智慧同步、1 Gbps Gigabit 有線網路，以及 `:8080` 網頁主控台（傳歌、重新定位、WAV `直播推流` 與 Mod 外掛中心）。
+- **4 軌 Stems 分軌**：在本機、rekordbox 資料夾或串流曲目上向左滑即可拆出人聲、旋律、貝斯、鼓組四軌並歸入 `Stems` 清單（對串流曲目拆分軌優先使用空閒播放機，不覆蓋已預備曲目）。可透過打擊墊或通道 EQ 旋鈕（`設定檔 → 播放 → 分軌 EQ 模式` 或 `Shift + Cue`）控制，支援本機頻譜分軌（基礎音質）或區域網路電腦執行 `htdemucs` 高音質分軌（`PRIME 4 G2` 與 `SYSTEM ONE` 在本機與串流曲目上皆使用官方 Stems Pro 並開啟 `分軌 EQ 模式`）。
+- **7 大串流音源與 WebDAV/NAS**：來源選單內建 TIDAL、網易雲音樂、Spotify、Deezer、SoundCloud、Beatport 與 `Apple Music (EngineX)`（保留原廠 `Apple Music`），支援手機掃碼登入、FLAC / 320 kbps 音質切換（`設定 → 服務 → 串流音質`）、分平台快取、跨音源搜尋 `設定檔 → 曲庫 → OmniSource（在串流中顯示 USB/SD）` 與全機型歌單排序按鈕。`設定 → 服務 → 雲端` 管理多組 `WebDAV` 與 `NAS` 伺服器（各自獨立列於 `來源` 並跨 Engine Link 分享），`設定 → 裝置 → 從另一台裝置複製登入資訊` 可憑 `裝置代碼` 在播放機間複製登入與伺服器。
+- **Rekordbox 隨身碟直讀與 Pro DJ Link**：直讀 rekordbox 5/6/7 隨身碟（`FAT32`、`exFAT`、`NTFS` 與 Mac `HFS+` 讀寫；不支援 `APFS`），插碟即顯示 `Device Library` 歌單並在播放期間於背景完成 `OneLibrary` 匯入，封面原位直讀不拷貝，支援 Hot Cue / Memory Cue / Loop 自動寫回、`曲目資訊` 編輯 `Genre` / `Label` / `Comment`、`三個資料夾` 各資料夾頂端顯示 `Stems` 列，以及 `設定檔 → 曲庫 → rekordbox 曲庫檢視`（`三個資料夾` / `合併曲庫` / `Device Library` / `OneLibrary`）。`設定 → 服務 → Pro DJ Link` 支援與 CDJ、XDJ-AZ 及電腦 rekordbox 7（`Export` 開 `LINK`）互聯、依需求載入拍線與 Cue、分享 USB/SD、交接 `MASTER` 並在影子軌或一體機 `線路輸入` 通道顯示波形。
+- **聯機視圖、波形與四語介面**：`版面 → ENGINEX 視圖預設 → 顯示聯機碟機`（`關 / 開`）切換獨立播放機的聯機視圖：開啟後原廠 `版面 → 演出配置 → 播放機`（`2 軌` / `4 軌`）與 `波形`（`2 條波形` / `4 條波形`）各自獨立（`2 軌 + 2 條波形` 為雙播放機配對，`4 軌 + 2 條波形` 顯示四條曲目標題與兩條大波形，`4 軌 + 4 條波形` 顯示四條波形，所有雙軌波形版面下兩台皆將第 1 軌置於上方），`碟軌角色` 於 `2 軌` 下提供 `自動 / 1 / 2`、於 `4 軌` 下提供全部 7 項，`顯示聯機碟機` 下方提示會標明本機所用碟軌，兩台選用同一軌時雙方皆會發出警告（配 `顯示一體機` / `共享碟軌`；4 軌一體機使用 `聯機視圖` `原廠 / 線路輸入`）。提供 `視圖 1`–`視圖 5`、`介面縮放`、`熱標拍數倒數`、`雙欄瀏覽`（顯示 `曲風`，或目前排序的 `年份`/`新增日期`/`備註`）、`節拍跳躍打擊墊`（獨立播放機 `Shift + LOOP`，預設關閉）、`Denon` / `RGB` / `3-Band` 波形（`設定檔 → 顯示 → 波形樣式`）與四語切換（`設定 → 裝置 → 語言`）。
+- **音訊、拔碟保護與 Web 主控台**：內建 `設定檔 → 安全 → 儲存裝置拔除保護`（`強制退出` 或熱拔時繼續播完已快取的 150 MiB 內本機曲目）、`0dB 防破音軟限幅`、`自動增益`、`推桿回音`、`PRIME 4 G2` `反轉交叉推桿`（`設定 → 混音器`）、`PRIME 4` `(PX)` 效果、通道 `FILTER` `先鋒風格效果 (Color FX)`、雙擊效果 `Frequency` 歸零 `All Bands`、`SC LIVE 2/4` 螢幕效果路由目標徽章、`先鋒效果延遲模式 (PX)`、`智慧同步`、21 項 DSP 保護、1 Gbps 網口與 `:8080` 主控台（Wi-Fi 傳歌、遺失重新定位、Icecast WAV / Shoutcast AAC `直播推流`、`音訊欠載（xrun）` 與含 `minimal-club-mode` 的 Mod 中心）。
 
 DMX Studio 的選用 MaestroDMX 整合透過 OSC 跟隨已加上標記的曲目。音訊、乙太網路、DMX 和選用的 Xone:96 MIDI 接線請參閱 [MaestroDMX 設定指南](docs/mods/src/dmx-studio/README.md#maestrodmx-setup)。
 
 ---
 
-## 5.3.0.5 更新內容
+## 5.4.0.1 更新內容（基於官方 Engine OS 5.4.0）
 
-- **原生安裝器與簽章更新**：`EngineX-Installer` 無需安裝 Python、fastboot、libusb 或 WSL 即可透過 USB 刷寫，在 Windows 下辨識處於韌體更新模式的 `PRIME 4 G2`，且安裝器與螢幕線上更新皆校驗 `SHA256SUMS.txt.sig` 簽章（#255、#239）。
-- **恢復官方韌體**：`Restore-Official-Firmware` 可恢復原廠 Engine OS 5.3.0；回退原廠前請先啟動一次 5.3.0.5 並正常關機。
-- **HFS+ 磁碟讀寫**：通過唯讀檢查的 Mac `HFS+` 隨身碟與 SD 卡在全部 16 款機型上以讀寫方式掛載，Engine 可直接在磁碟上儲存曲庫、Cue 與 Loop。
-- **電腦 rekordbox Link 與統一 Pro DJ Link**：`設定 → 服務 → Pro DJ Link` 合併原有的兩個開關，與 CDJ-3000 聯機不再提示舊版韌體，並將電腦 rekordbox 7（`Export` 模式）列為播放機音源，載入即帶拍線、Cue 與封面（#198、#300）。
-- **影子軌顯示與跟隨**：立即以一致的總覽顏色顯示對側播放機曲目，僅跟隨來源播放機位置而不實際播放以降低 CPU 佔用，不支援的機型自動回退原方式。
-- **大型 rekordbox 隨身碟快速匯入**：大容量 rekordbox 隨身碟插入後幾秒內即可使用歌單與 Cue，波形於背景轉換並在閒置 30 秒後自動發佈（#301）。
-- **Rekordbox 拍線對齊**：為 Pro DJ Link、隨身碟與影子軌的 MP3 與 AAC/M4A 統一拍線起點偏移規則，舊轉換曲目自動重新對齊一次並保留播放機上的編輯。
-- **rekordbox Cue 寫回**：把播放機上修改的 Hot Cue、Memory Cue 與 Loop 寫回 rekordbox 隨身碟，並在 `/.enginex-backup/` 儲存備份（`:8080` 網頁主控台 `擴充 → 寫回 Hot Cue / Loop 到 rekordbox 隨身碟`，#271）。
-- **隨身碟曲庫安全保護**：當字元集不符等原因導致大量檔名無法讀取時，曲庫更新不會改動任何資料，並在下次掛載時重試。
-- **通道 FILTER 旋鈕 Color FX**：在一體機各通道的 `FILTER` 旋鈕上掛載 `Spiral`、`Pitch Echo`、`Slip Roll`、`Dub Echo` 或 `Space`，位於 `設定檔 → 播放 → 先鋒風格效果 (Color FX)`。
-- **Hi-Fi 高頻補償輸出**：為第一代 SC5000 / SC6000 獨立播放機新增可選的高頻補償，預設關閉，位於 `設定檔 → 播放 → Hi-Fi 高頻補償輸出`（#172）。
-- **自動增益餘量與防削波**：將安靜曲目提升至約 `-4.4 dBFS` 並提供削波保護以減少泵動，`設定檔 → 播放` 中的開關名稱簡化為 `自動增益`。
-- **Apple Music 助手與 Spotify 音源選擇**：二代機支援透過 `enginex-amd` 快取 Apple Music 無損音訊（`/m/applemusic`），`:8080` 主控台可指定 Spotify 曲目的比對音源。
-- **藍牙喇叭輸出來源**：為已配對的藍牙喇叭選擇播放的碟位或混音匯流排（`設定 → 裝置 → 藍牙 → 輸出來源`）。
-- **碟機間複製設定**：經區域網路在兩台播放機間確認並複製設定，隨身碟儲存設定檔時也包含 EngineX 設定（`設定 → 裝置 → 從另一台裝置複製設定`，#205）。
-- **Mixstream 與 4 墊機型控制**：在 Mixstream Pro / Pro+ / Pro Go 上新增 Pitch Bend 跳拍、4 個可指派 FX 槽位、精簡打擊墊列與逐通道分軌 EQ 開關（`設定 → 裝置` 與 `設定檔 → 播放`，#261、#286），並在 Mixstream 系列與 `PRIME GO` 上使 Stems 保持在第 1 頁、按 `CUE` 返回熱標頁。
-- **PRIME 4 效果器與一體機控制**：`PRIME 4` 瀏覽效果時保持彈窗開啟並新增 `Jet Flanger (PX)` 與更長的 `Reverb` 尾音，全部一體機支援 `推桿回音`，電動轉盤支援 4 軌視圖（#195、#207、#258、#263、#285）。
-- **分側反轉轉盤方向**：單轉盤機型或雙轉盤機型左右兩側可獨立反轉轉盤方向（`設定 → 裝置 → 反轉轉盤方向`，#213）。
-- **推桿整數 BPM 平台與熱標倒數**：`設定檔 → 顯示 → BPM 小數位數` 設為 `2` 時在整數 BPM 處提供推桿平台，熱標拍數倒數按拍線跳變（#151）。
-- **本機與串流 Stems**：不連電腦時採用保留立體聲的頻譜分軌，串流分軌按「藝人 - 標題」命名並存入私有分區，電腦端支援 RTX 50 系顯示卡（#238、#243）。
-- **Web 主控台、遠端存取與區域網路工具**：改版 `:8080` 主控台，新增關於頁掃碼、Cloudflare Quick Tunnel（`設定 → 裝置 → 遠端存取`）、可選 HTTPS（`:8443`）、演出曲目表 CSV/文字匯出、`遠端載入（區域網路 API）`、`cpu-ram-monitor` Mod 與 `deploy/one-click-backend.sh` 一鍵後端（#242、#268、#281、#296）。
-- **西班牙語介面與高速 SD 卡**：新增 `Español` 西班牙語介面（`設定 → 裝置 → 語言`，#282），並在 RK3288 機型上提供實驗性 50 MHz 高速 SD 卡開關（`設定 → 裝置 → 高速 SD 卡模式`）。
-- **播放、串流與硬體修復**：修復 `PRIME 4` 載入曲目卡頓（#298），全機型關閉 Wi-Fi 省電（#309），二代機持久化儲存 SSH 密碼（#299），登入 Engine DJ 帳號不再導致串流斷線（#304），頂欄顯示目前串流圖示（#305），恢復一體機 `Shift + View` 切換，並恢復插入隨身碟時的設定檔匯入詢問。
-- **開機自動瀏覽唯一本機磁碟**：全部 16 款機型在開機僅接有一個本機磁碟時（含稍晚掛載的磁碟）自動瀏覽並載入曲庫，不再每次彈出音源清單；感謝 @sklempert（#315）。
+- **官方 Engine OS 5.4.0 底座**：全系 16 款機型升級至官方 Engine OS `5.4.0`（`5.4.0`、`5.4.0-sclive4`、`5.4.0-az04`），安裝器要求原廠 `5.4.0+`，徹底清理不再維護的 `5.0.4` 與 `5.3.0` 舊相容程式碼。
+- **採納官方高頻修復，移除 `#172` 高頻補償**：官方 5.4.0 原生切換至 32-tap Kaiser Sinc `FFmpegResampler`，直接消除舊版 `48 → 96 kHz` Catmull-Rom 高頻滾降；移除 EngineX 的 `#172` Hi-Fi Output 補償開關與 DSP（舊 `settings.conf` 中的 `hifi_output=1` 會被靜默忽略，升級零報錯）。
+- **記憶體與即時音訊路徑精簡**：移除僅 5.0.4 使用的主匯流排 Echo Out、主匯流排 Pioneer FX 死程式碼與 `#172` 補償鏈路，32 位元（armhf）鉤子的 `mlockall` 常駐 BSS 自 **`56.8 MiB` 降至 `41.5 MiB`**（淨省約 `15.3 MiB` 實體記憶體），同時完整保留每通道 Color FX（Sweep FX / `FILTER` 旋鈕）、PRIME 4 Beat FX 選型與原生 Transition FX。
+- **rekordbox 隨需模式拍線/Cue 偏移重填與 M4A 編輯清單修復（#318）**：在 `5.3.0.5` r1 或 r2 下以隨需模式使用過的 rekordbox 隨身碟，升級後仍會保留舊的拍線、Cue 與 Loop 偏移（LAME CBR MP3、Lavc VBR MP3 與 FFmpeg M4A 約提前 23–26 ms），因為已載入過一次的項目不會被重新填充。在 `5.4.0.1` 中首次插入這類隨身碟時，EngineX 會重設所有按舊規則填充的曲目，並在下次載入時以修正後的偏移重填；於播放機本機分析過的曲目，以及 DJ 在播放機上修改過拍線、Cue 或 Loop 的曲目皆原樣保留。以空編輯項開頭的 M4A 編輯清單現在也能取得正確的編碼器延遲偏移（此前約偏差 23 ms），iTunes 檔案仍優先使用 `iTunSMPB`。
+- **XDJ-AZ + 雙 SC6000 Pro DJ Link / 影子波形修復**：修復連接 XDJ-AZ 共享隨身碟時的影子波形恢復顯示與相容性辨識問題。
+- **串流 Stems 不再佔用播放機**：對串流曲目點 Stems 不再需要空播放機，不會提示退出已載入的播放機，不會假裝把曲目載入播放機，也不會重新整理瀏覽清單。曲目可以立即載入播放，分軌渲染完成後才切換到 Stems 版本。
+- **多服務離線曲庫瀏覽與免重算即時波形**：斷網開啟 **離線曲庫（Offline Library）** 即可直接瀏覽並載入 Spotify、Deezer、網易雲音樂、Apple Music (EngineX)、SoundCloud 與 Beatport 的本機快取曲目（支援一鍵切換原廠 `TIDAL（原生離線）`，並修復原廠 TIDAL 列誤顯示其他平台圖示）。快取檔案就地寫入真實曲名/歌手/專輯標籤（不再顯示數字或 Spotify 編碼），載入時直接複用既有波形與拍線，無需重新分析。
+- **Engine 5.4.0 資料庫 Schema `3.0.3`、首次載入轉盤封面與一代機 PHONO 唱機輸出修復**：完整相容 Engine 5.4.0 的 `3.0.3` 資料庫格式（同時相容 `3.0.2`）；串流載入前同步暫存封面，修復轉盤螢幕首次載入不顯示封面的問題；一代獨立播放機 PHONO 唱機輸出改為依板卡 ALSA ID（如 SC5000 的 `hw:2` `JP07`）動態繫結內建 DAC，避免被 USB 轉盤螢幕與控制器佔號而失效。
+- **隨身碟與 Pro DJ Link 穩定性修復（#372–#378、#381）**：隨身碟辨識更快，一支卡住的隨身碟不再拖住其他隨身碟或 SD 卡的掛載（#372、#373）；播放機延遲註冊時 Deck 2 播放保持穩定（#374）；讀不到 Engine 啟動時間時也會保留剛快取的串流曲目（#375）；透過 Pro DJ Link 瀏覽超過 4 萬首的 rekordbox 曲庫不再遺失第一頁，略過的曲目不再導致分析錯位或當機，分析快取限制大小並預留剩餘空間（#376–#378）；設定中的 `Show Stems List` 重新開機後保留，重新匯出既有的 rekordbox 隨身碟（含隨需模式）會同步更新後的 Cue 點，同時保留在播放機上分析過的曲目與在播放機上做的修改（#381）。
+- **打擊墊、Beat Jump、Cue 顯示與 Mixstream Pro 全面升級（#381）**：
+  - **Hot Cue 模式直觸 Hot Cue Loop**：在 Hot Cue 打擊墊模式下直接觸發與管理 Hot Cue Loop（啟用時打擊墊 LED 隨拍閃爍，Shift+打擊墊同步刪除），普通 Hot Cue 與無關 Memory Loop 維持原廠行為。
+  - **Cue 編號與 Mixstream Pro 波形擴容**：收緊 Mixstream Pro 打擊墊列上下留白以放大捲動波形；無自訂備註時顯示 `Cue N` / `Loop N` 並在 Hot Cue Loop 墊上顯示循環圖示；概覽波形 Cue 標記下方新增精簡 `1`–`8` 數字編號徽章。
+  - **Beat Jump 彈出調整與 Mixstream 碟軌快捷位**：點擊 Beat Jump 數值彈出 5 秒自動關閉的 `×1/2` / `×2` 浮層；Mixstream Pro 在碟軌列新增可設定快捷位（預設 `SLIP` 開關，可切換為內嵌 `Beat Jump ×1/2 ×2` 或關閉）。
+  - **Mixstream Pro 解鎖全部 26 種 Beat FX 與左下角選效彈窗**：為 Mixstream Pro / Pro+ / Pro Go 解鎖全部 26 種 Engine Beat FX，點擊左下角 `EFFECT` 即可呼出完整效果清單與 4 槽位列，一鍵指派到 4 個實體 FX 按鍵。
+  - **Roll 隱藏三連音與自訂 Pad Mode 按鍵 1–4**：新增 `隱藏 Roll 三連音 (1/4T, 1/2T)` 開關（重開機後切換為純 `1/32`–`4` 拍直拍），並支援在播放機設定與 Web 控制台自訂 4 個打擊墊模式鍵（預設 / Hot Cue / Saved Loop / Auto Loop / Roll / Slicer / Slicer Loop / Sampler / Stems / Beat Jump）。
+- **Wi-Fi 與網路調校**：最佳化系統網路堆疊與 Wi-Fi 參數，改善線上串流與遠端同步傳輸表現。
+- **Stems 純開源加速（Plan A）**：升級開源分軌管線與 `aac2` 編碼支援（純開源實作，絕不捆綁、擷取、散佈或寫死下載專有 inMusic / zplane `stems-processor` 二進位檔或模型權重）。
+- **發佈產物精簡與二代 5.4.0 BuildID 安全校驗（#215）**：徹底退役 legacy `*-Data-Bundle.tar.gz`，精簡為 20 個乾淨發佈工件（16 個 `*-Update.img` + 4 個 `EngineX-Installer`）；二代機開機啟用新增 5.4.0 BuildID 安全校驗。
 
 ---
 
@@ -106,7 +100,7 @@ DMX Studio 的選用 MaestroDMX 整合透過 OSC 跟隨已加上標記的曲目�
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/zh-TW/03-sources-5-streaming-platforms.png" width="100%" alt="7 大串流音源"><br>
 <b>來源選單內建 7 大串流</b><br>
-<sub>TIDAL · 網易雲 · Spotify · Deezer · SoundCloud · Beatport · Apple Music</sub>
+<sub>TIDAL · 網易雲 · Spotify · Deezer · SoundCloud · Beatport · Apple Music (EngineX)</sub>
 </td>
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/zh-TW/04-streaming-qr-login.png" width="100%" alt="手機掃碼登入"><br>
@@ -123,7 +117,7 @@ DMX Studio 的選用 MaestroDMX 整合透過 OSC 跟隨已加上標記的曲目�
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/zh-TW/11-layout-manager.png" width="100%" alt="版面頁視圖 1–5"><br>
 <b>版面頁（視圖 1–5 與 EngineX 視圖預設）</b><br>
-<sub>預設視圖、熱標拍數倒數、介面縮放、聯機視圖、四軌角色與影子軌模式</sub>
+<sub>視圖 1–5、熱標拍數倒數、介面縮放、雙欄瀏覽、節拍跳躍打擊墊、顯示聯機碟機與共享碟軌</sub>
 </td>
 </tr>
 <tr>
@@ -135,7 +129,7 @@ DMX Studio 的選用 MaestroDMX 整合透過 OSC 跟隨已加上標記的曲目�
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/zh-TW/06b-preferences-device.png" width="100%" alt="裝置設定"><br>
 <b>裝置設定選單</b><br>
-<sub>語言、打擊墊亮度、播放機編號、時間同步與電源</sub>
+<sub>語言、打擊墊亮度、電源、複製設定、複製登入資訊與高速 SD 卡模式</sub>
 </td>
 </tr>
 <tr>
@@ -158,13 +152,12 @@ DMX Studio 的選用 MaestroDMX 整合透過 OSC 跟隨已加上標記的曲目�
 
 ## 效能與佔用對比（SC5000 實測）
 
-| 對比項 | 官方原廠 / 舊版 | `EngineX OS 5.3.0.5`（SC5000 實測） | 實際效果 |
+| 對比項 | 官方原廠 / 舊版 | `EngineX OS 5.4.0.1`（SC5000 實測） | 實際效果 |
 | :--- | :--- | :--- | :--- |
-| **刷機包大小 (`*-Update.img`)** | 官方 5.3.0：`147.79 MB` | **`151.44 MB`**（SC6000 `151.58 MB`，PRIME 4 `151.52 MB`） | 比官方原廠大 `3.64 MB` |
-| **刷機後 `/data` 佔用** | 舊版殘留約 `243 MB` | **核心與介面 `17.2 MB`**（含檔案系統驅動共 `45.6 MB`） | 騰出約 `200 MB` 內建儲存 |
+| **刷機後內建儲存佔用** | 舊版殘留約 `243 MB` | **核心與介面 `17.2 MB`**（含檔案系統驅動共 `45.6 MB`） | 騰出約 `200 MB` 內建儲存 |
 | **閒置可用記憶體（總 `2 GB`）** | `~680 – 780 MB` | **`1,042 MB` 可用**（背景服務合計 `29.2 MB`） | 多留出 `~260 MB` 可用記憶體 |
 | **Rekordbox 隨身碟讀取耗時** | 首次約 `8 分鐘`，重插 `15–24 秒` | **首次插碟 `< 2 秒`**，再次插碟 **`0.03 秒`** | 插入 Rekordbox 隨身碟即可播放 |
-| **一代機 `Hi-Fi 高頻補償輸出`（`48 kHz` @ `20 kHz`）** | `-3.23 dB` 滾降（原廠關閉） | **`-0.01 dB`**（`設定檔 → 播放 → Hi-Fi 高頻補償輸出`） | 補償 `48 → 96 kHz` 輸出級高頻滾降 |
+| **Hook 常駐記憶體（`mlockall` BSS）** | `56.8 MiB`（舊版 EngineX armhf） | **`41.5 MiB`**（armhf） | 淨省約 `15.3 MiB` 實體記憶體；採納官方 5.4.0 32-tap Kaiser Sinc 重取樣 |
 | **有線網路孔速度** | 限制在 `100 Mbps` | **`1 Gbps`** 全雙工（Wi-Fi 約 `9–10 MB/s`） | 有線網路傳歌更快 |
 
 ---
@@ -175,44 +168,48 @@ DMX Studio 的選用 MaestroDMX 整合透過 OSC 跟隨已加上標記的曲目�
 
 ### 1. 命令列安裝器 `EngineX-Installer`（全系 16 款——原廠二代機首次必用一次）
 
-- [Windows 10/11 x64](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.3.0.5-windows-amd64.zip)
-- [macOS Apple Silicon M1–M4](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.3.0.5-macos-arm64.zip)
-- [macOS Intel](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.3.0.5-macos-amd64.zip)
-- [Linux x86_64](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.3.0.5-linux-amd64.tar.gz)
+- [Windows 10/11 x64](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.4.0.1-windows-amd64.zip)
+- [macOS Apple Silicon](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.4.0.1-macos-arm64.zip)
+- [macOS Intel](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.4.0.1-macos-amd64.zip)
+- [Linux x86_64](https://github.com/Cd1s/EngineX-OS/releases/latest/download/EngineX-Installer-5.4.0.1-linux-amd64.tar.gz)
 
 解壓後於終端機執行 `Install-EngineX.bat`（Windows）、`Install-EngineX.command`（macOS）或 `./install-enginex.sh`（Linux）。安裝器自動探索區域網路內或處於 USB 韌體更新模式的播放機，校驗 `SHA256SUMS.txt.sig` 簽章並原生刷入 `*-Update.img`，無需安裝 Python、fastboot、libusb 或 WSL（Windows 按提示自動綁定微軟簽章 WinUSB 驅動；Linux USB 存取可能需要 `sudo`）。
-**注意**：原廠二代機請先用 Engine DJ 官方更新工具升級至官方 Engine OS 5.3.0 或更新版本（在 `設定 → 關於 / 更新` 查看版本號：仍是 5.0.x 等舊原廠系統的播放機安裝後無法開機，安裝程式發現低於 5.3.0 會直接停止，#311），拔下隨身碟與 SD 卡，並在播放機正常執行時備份資料——二代機首次透過 USB 解鎖會清空內建 `/data` 分區（若已開啟 root SSH，走區域網路安裝會保留 `/data`）。`PRIME 4 G2` 與 `SYSTEM ONE` 在 USB 寫入完成後需按電源鍵關機再開機。刷寫過程中切勿斷電或拔線。
+**注意**：原廠二代機請先用 Engine DJ 官方更新工具升級至官方 Engine OS 5.4.0 或更新版本（在 `設定 → 關於 / 更新` 查看版本號：安裝器要求原廠 `5.4.0+` 並於舊原廠系統上直接停止，二代機開機啟動亦會執行 5.4.0 BuildID 安全校驗），拔下隨身碟與 SD 卡，並在播放機正常執行時備份資料——二代機首次透過 USB 解鎖會清空內建儲存（若已開啟 root SSH，走區域網路安裝會保留）。`PRIME 4 G2` 與 `SYSTEM ONE` 在 USB 寫入完成後需按電源鍵關機再開機。刷寫過程中切勿斷電或拔線。
 
 ### 2. 一代機——隨身碟直接刷入（`*-Update.img`）
 
 下載對應機型的 `*-Update.img`，不改名複製到 FAT32 或 exFAT 隨身碟根目錄，插入播放機後開啟 **設定 → 關於 / 更新 → 韌體更新模式 → 選項 → USB/SD**：
 
-- **Denon DJ SC5000 Prime**：[`SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC5000-5.3.0.5-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img)
-- **Denon DJ SC5000M Prime**：[`SC5000M-5.3.0.5-EngineX-OS-Denon-SC5000M-Prime-JP08-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC5000M-5.3.0.5-EngineX-OS-Denon-SC5000M-Prime-JP08-Update.img)
-- **Denon DJ SC6000 Prime**：[`SC6000-5.3.0.5-EngineX-OS-Denon-SC6000-Prime-JP13-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC6000-5.3.0.5-EngineX-OS-Denon-SC6000-Prime-JP13-Update.img)
-- **Denon DJ SC6000M Prime**：[`SC6000M-5.3.0.5-EngineX-OS-Denon-SC6000M-Prime-JP14-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC6000M-5.3.0.5-EngineX-OS-Denon-SC6000M-Prime-JP14-Update.img)
-- **Denon DJ PRIME 4**：[`PRIME4-5.3.0.5-EngineX-OS-Denon-PRIME-4-JC11-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME4-5.3.0.5-EngineX-OS-Denon-PRIME-4-JC11-Update.img)
-- **Denon DJ PRIME 2**：[`PRIME2-5.3.0.5-EngineX-OS-Denon-PRIME-2-JC16-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME2-5.3.0.5-EngineX-OS-Denon-PRIME-2-JC16-Update.img)
-- **Denon DJ PRIME GO**：[`PRIMEGO-5.3.0.5-EngineX-OS-Denon-PRIME-GO-JP11-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIMEGO-5.3.0.5-EngineX-OS-Denon-PRIME-GO-JP11-Update.img)
-- **Numark Mixstream Pro**：[`MIXSTREAMPRO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-NH08-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/MIXSTREAMPRO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-NH08-Update.img)
+- **Denon DJ SC5000 Prime**：[`SC5000-5.4.0.1-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC5000-5.4.0.1-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img)
+- **Denon DJ SC5000M Prime**：[`SC5000M-5.4.0.1-EngineX-OS-Denon-SC5000M-Prime-JP08-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC5000M-5.4.0.1-EngineX-OS-Denon-SC5000M-Prime-JP08-Update.img)
+- **Denon DJ SC6000 Prime**：[`SC6000-5.4.0.1-EngineX-OS-Denon-SC6000-Prime-JP13-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC6000-5.4.0.1-EngineX-OS-Denon-SC6000-Prime-JP13-Update.img)
+- **Denon DJ SC6000M Prime**：[`SC6000M-5.4.0.1-EngineX-OS-Denon-SC6000M-Prime-JP14-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SC6000M-5.4.0.1-EngineX-OS-Denon-SC6000M-Prime-JP14-Update.img)
+- **Denon DJ PRIME 4**：[`PRIME4-5.4.0.1-EngineX-OS-Denon-PRIME-4-JC11-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME4-5.4.0.1-EngineX-OS-Denon-PRIME-4-JC11-Update.img)
+- **Denon DJ PRIME 2**：[`PRIME2-5.4.0.1-EngineX-OS-Denon-PRIME-2-JC16-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME2-5.4.0.1-EngineX-OS-Denon-PRIME-2-JC16-Update.img)
+- **Denon DJ PRIME GO**：[`PRIMEGO-5.4.0.1-EngineX-OS-Denon-PRIME-GO-JP11-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIMEGO-5.4.0.1-EngineX-OS-Denon-PRIME-GO-JP11-Update.img)
+- **Numark Mixstream Pro**：[`MIXSTREAMPRO-5.4.0.1-EngineX-OS-Numark-Mixstream-Pro-NH08-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/MIXSTREAMPRO-5.4.0.1-EngineX-OS-Numark-Mixstream-Pro-NH08-Update.img)
 
 ### 3. 二代機——統一 `*-Update.img` 與螢幕線上升級（OTA）
 
-二代機用 `EngineX-Installer` 解鎖一次後（或已安裝舊版 EngineX 開機自動解鎖後），即可將下方 `*-Update.img` 放入 FAT32/exFAT 隨身碟升級，或在連網後點 **設定 → 關於 / 更新 → 更新** 線上升級（本版本 Release 最後一次同時提供 `*-Data-Bundle.tar.gz`，供 `5.3.0.2` / `5.3.0.3` 二代機線上升級並自動解鎖 `.img`；5.3.0.4 及更早版本請先升至 5.3.0.5 以啟用簽章校驗）：
+二代機先升級至官方 Engine OS `5.4.0+` 並用 `EngineX-Installer` 解鎖一次後（或已在已解鎖的 EngineX 上執行），即可將下方 `*-Update.img` 放入 FAT32/exFAT 隨身碟升級，或在連網後點 **設定 → 關於 / 更新 → 更新** 線上升級（`5.4.0.1` 已徹底退役 legacy `*-Data-Bundle.tar.gz`，#215；Release 精簡為 20 個統一工件：`16` 個 `*-Update.img` + `4` 個 `EngineX-Installer`）：
 
-- **Denon DJ SC LIVE 4**：[`SCLIVE4-5.3.0.5-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SCLIVE4-5.3.0.5-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img)
-- **Denon DJ SC LIVE 2**：[`SCLIVE2-5.3.0.5-EngineX-OS-Denon-SC-LIVE-2-JP20-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SCLIVE2-5.3.0.5-EngineX-OS-Denon-SC-LIVE-2-JP20-Update.img)
-- **Denon DJ PRIME 4+**：[`PRIME4PLUS-5.3.0.5-EngineX-OS-Denon-PRIME-4-Plus-JC11S-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME4PLUS-5.3.0.5-EngineX-OS-Denon-PRIME-4-Plus-JC11S-Update.img)
-- **Denon DJ PRIME GO+**：[`PRIMEGOPLUS-5.3.0.5-EngineX-OS-Denon-PRIME-GO-Plus-JP11S-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIMEGOPLUS-5.3.0.5-EngineX-OS-Denon-PRIME-GO-Plus-JP11S-Update.img)
-- **Numark Mixstream Pro+**：[`MIXSTREAMPROPLUS-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Plus-NH08S-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/MIXSTREAMPROPLUS-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Plus-NH08S-Update.img)
-- **Numark Mixstream Pro Go**：[`MIXSTREAMPROGO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Go-NH10-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/MIXSTREAMPROGO-5.3.0.5-EngineX-OS-Numark-Mixstream-Pro-Go-NH10-Update.img)
-- **Denon DJ PRIME 4 G2**：[`PRIME4G2-5.3.0.5-EngineX-OS-Denon-PRIME-4-G2-JP24-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME4G2-5.3.0.5-EngineX-OS-Denon-PRIME-4-G2-JP24-Update.img)
-- **Rane SYSTEM ONE**：[`SYSTEMONE-5.3.0.5-EngineX-OS-Rane-SYSTEM-ONE-RMZ2-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SYSTEMONE-5.3.0.5-EngineX-OS-Rane-SYSTEM-ONE-RMZ2-Update.img)
+- **Denon DJ SC LIVE 4**：[`SCLIVE4-5.4.0.1-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SCLIVE4-5.4.0.1-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img)
+- **Denon DJ SC LIVE 2**：[`SCLIVE2-5.4.0.1-EngineX-OS-Denon-SC-LIVE-2-JP20-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SCLIVE2-5.4.0.1-EngineX-OS-Denon-SC-LIVE-2-JP20-Update.img)
+- **Denon DJ PRIME 4+**：[`PRIME4PLUS-5.4.0.1-EngineX-OS-Denon-PRIME-4-Plus-JC11S-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME4PLUS-5.4.0.1-EngineX-OS-Denon-PRIME-4-Plus-JC11S-Update.img)
+- **Denon DJ PRIME GO+**：[`PRIMEGOPLUS-5.4.0.1-EngineX-OS-Denon-PRIME-GO-Plus-JP11S-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIMEGOPLUS-5.4.0.1-EngineX-OS-Denon-PRIME-GO-Plus-JP11S-Update.img)
+- **Numark Mixstream Pro+**：[`MIXSTREAMPROPLUS-5.4.0.1-EngineX-OS-Numark-Mixstream-Pro-Plus-NH08S-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/MIXSTREAMPROPLUS-5.4.0.1-EngineX-OS-Numark-Mixstream-Pro-Plus-NH08S-Update.img)
+- **Numark Mixstream Pro Go**：[`MIXSTREAMPROGO-5.4.0.1-EngineX-OS-Numark-Mixstream-Pro-Go-NH10-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/MIXSTREAMPROGO-5.4.0.1-EngineX-OS-Numark-Mixstream-Pro-Go-NH10-Update.img)
+- **Denon DJ PRIME 4 G2**：[`PRIME4G2-5.4.0.1-EngineX-OS-Denon-PRIME-4-G2-JP24-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/PRIME4G2-5.4.0.1-EngineX-OS-Denon-PRIME-4-G2-JP24-Update.img)
+- **Rane SYSTEM ONE**：[`SYSTEMONE-5.4.0.1-EngineX-OS-Rane-SYSTEM-ONE-RMZ2-Update.img`](https://github.com/Cd1s/EngineX-OS/releases/latest/download/SYSTEMONE-5.4.0.1-EngineX-OS-Rane-SYSTEM-ONE-RMZ2-Update.img)
 
 ### 4. 恢復官方韌體與選配電腦端服務
 
-- **恢復官方 Engine OS 5.3.0**：先讓播放機啟動一次 5.3.0.5 並連入與電腦相同的區域網路，執行 `Restore-Official-Firmware.bat` / `.command` / `.sh`（`enginex-installer --restore-stock`）。第一代機型先確認清理快取，拔除含更新檔案的儲存裝置，進入電腦更新模式（SC5000/SC6000 按住 `MEDIA EJECT + SOURCE + LAYER` 開機；其他第一代機型依[官方更新說明](https://support.enginedj.com/support/solutions/articles/69000797882)操作），保持供電與 USB 連線直到官方 5.3.0 刷入完成；若第一代機型已停在原廠 Logo，請先刷入 EngineX 啟動一次再恢復。第二代機型可在 `:8080` 主控台點 `解除安裝恢復原廠` 或區域網路執行 `enginex-installer --uninstall`（保留曲庫與設定）。
-- **電腦端 Stems、串流與中繼**：於同區域網路電腦解壓安裝器後執行 `./stems/run-home-worker.sh`（macOS/Linux）或 `powershell -ExecutionPolicy Bypass -File .\stems\run-home-worker.ps1`（Windows）即可啟用 `htdemucs` 高音質分軌。手機以 4G/5G 掃碼登入時，可在 `http://<deck-ip>:8080` 開啟 `Cloudflare Quick Tunnel`（`設定 → 裝置 → 遠端存取`），或於 Debian 12+ / Ubuntu 24.04+ 主機執行 `sudo bash deploy/one-click-backend.sh` 部署自建中繼、Stems 與 `enginex-amd` Apple Music 後端並以 `enginex-installer --setup-backend` 綁定播放機。詳見 [`deploy/relay-host/README.md`](./deploy/relay-host/README.md)、[線上使用文件](https://enginexdj.com)與 [`CONTRIBUTING.md`](./CONTRIBUTING.md)。
+- **恢復官方 Engine OS 5.4.0**：先讓播放機啟動一次 `5.4.0.1` 並連入與電腦相同的區域網路，執行 `Restore-Official-Firmware.bat` / `.command` / `.sh`（`enginex-installer --restore-stock`）。第一代機型先確認清理快取，拔除含更新檔案的儲存裝置，進入電腦更新模式（SC5000/SC6000 按住 `MEDIA EJECT + SOURCE + LAYER` 開機；其他第一代機型依[官方更新說明](https://support.enginedj.com/support/solutions/articles/69000797882)操作），保持供電與 USB 連線直到官方 `5.4.0` 刷入完成；若第一代機型已停在原廠 Logo，請先刷入 EngineX 啟動一次再恢復。第二代機型可在 `:8080` 主控台點 `解除安裝恢復原廠` 或區域網路執行 `enginex-installer --uninstall`（保留曲庫與設定）。
+- **電腦端 Stems 與自建後端（兩種模式）**：
+  - **模式 A — 一體式伺服器**：在 `Debian 12`、`Debian 13` 或 `Ubuntu 24.04`（`amd64`/`arm64`，`systemd`）原始碼目錄執行 `sudo bash deploy/one-click-backend.sh`（預設 `--stems auto`：備有 NVIDIA GPU 或至少 `8 GB` 記憶體時自動選用 `htdemucs`，較小的主機退回 `hpss`，r2 播放機會略過僅 `hpss` 的後端並改用區域網路電腦或本機分軌，#238；加 `--stems demucs` 可強制啟用 `htdemucs`），同一台主機同時執行登入中繼、選配 Apple Music 輔助服務與 Stems 渲染器；只要播放機能連上中繼位址，外出演出也能使用。以 `enginex-installer --setup-backend` 或 `:8080` 綁定一次即可（預設開啟 Quick Tunnel，或加 `--public https://relay.example.com` 接既有 HTTPS 反向代理）。
+  - **模式 B — 拆分部署（輕量中繼 + 家用電腦 Stems）**：小主機只跑登入中繼與選配 Apple Music 輔助服務：`sudo bash deploy/one-click-backend.sh --stems none`（此模式下中繼主控台的 Stems 卡片顯示 `離線 / 未連線` 屬正常設計；之後不帶 `--stems none` 重跑一鍵腳本即可恢復伺服器 Stems，無需重下模型或重設權杖）；同時於同區域網路電腦（預裝 Python 3）解壓安裝器並執行 `stems/run-home-worker.command`（macOS 雙擊）、`./stems/run-home-worker.sh`（macOS/Linux）或 `powershell -ExecutionPolicy Bypass -File .\stems\run-home-worker.ps1`（Windows），打碟期間保持視窗開啟，播放機免填 IP 與密碼自動探索（僅服務同區域網路播放機）。
+  - **播放機 Stems 選擇與退回順序**：每首曲目依「① 已設定的 `htdemucs` 後端（僅 `hpss`、忙碌中、`--stems none` 或 5 秒逾時則跳過）→ ② 同區域網路自動探索的 `htdemucs` 電腦服務 → ③ 本機基礎分軌」依序嘗試（遠端中途斷線/卡住會由本機接手完成，#197；狀態見 `設定檔 → 曲庫` 與 `設定 → 關於 / 更新`）。
+  - **4G/5G 掃碼與詳情**：手機以 4G/5G 掃碼登入時，可在 `http://<deck-ip>:8080` 開啟 `Cloudflare Quick Tunnel`（`設定 → 裝置 → 遠端存取`）或搭配上述自建後端；詳見 [`deploy/relay-host/README.md`](./deploy/relay-host/README.md)、[線上使用文件](https://enginexdj.com)與 [`CONTRIBUTING.md`](./CONTRIBUTING.md)。
 
 ---
 

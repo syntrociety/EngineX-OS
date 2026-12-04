@@ -210,3 +210,111 @@ func TestWiFiDropOutlivesServerReadTimeout(t *testing.T) {
 		t.Fatalf("%d %v", resp.StatusCode, err)
 	}
 }
+
+// #311: AZ04 decks (PRIME 4 G2 / SYSTEM ONE) mount /data without a
+// /media/az01-internal bind mount. Wi-Fi Drop must still expose /data as
+// internal storage, deduplicate when /media/az01-internal already points to
+// /data, avoid name collisions with a removable drive named az01-internal,
+// and refuse symlinks.
+func TestWiFiDropInternalDataFallback(t *testing.T) {
+	t.Run("az04 empty media exposes DataRoot", func(t *testing.T) {
+		media := t.TempDir()
+		data := t.TempDir()
+		ui := New(Config{AccessToken: "c", MediaRoot: media, DataRoot: data, StateDir: t.TempDir()}, nil)
+		srv := httptest.NewServer(ui)
+		defer srv.Close()
+
+		req, _ := http.NewRequest("GET", srv.URL+"/api/drives", nil)
+		req.Header.Set("Authorization", "Bearer c")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var drives []dropDrive
+		json.NewDecoder(resp.Body).Decode(&drives)
+		resp.Body.Close()
+		if len(drives) != 1 || drives[0].Name != internalDriveName || drives[0].Kind != "internal" || drives[0].Path != data || drives[0].Free <= 0 || drives[0].Total < drives[0].Free {
+			t.Fatalf("drives: %+v", drives)
+		}
+
+		code, res := dropPost(t, srv, "drive=az01-internal&playlist=Warmup", map[string][]byte{"track.mp3": []byte("audio")}, "c")
+		if code != 200 || len(res.Saved) != 1 || res.Saved[0] != "Wi-Fi Drop/Warmup/track.mp3" {
+			t.Fatalf("%d %+v", code, res)
+		}
+		if b, _ := os.ReadFile(filepath.Join(data, "Wi-Fi Drop", "Warmup", "track.mp3")); string(b) != "audio" {
+			t.Fatalf("saved content: %q", b)
+		}
+
+		// Placeholder label text or unknown drive is cleanly rejected with Connection: close.
+		reqBad, _ := http.NewRequest("POST", srv.URL+"/api/drop?drive=No+writable+drive", strings.NewReader("payload"))
+		reqBad.Header.Set("Authorization", "Bearer c")
+		respBad, err := srv.Client().Do(reqBad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var errBody map[string]string
+		json.NewDecoder(respBad.Body).Decode(&errBody)
+		respBad.Body.Close()
+		if respBad.StatusCode != 400 || errBody["error"] != "unknown or read-only drive" {
+			t.Fatalf("bad drive: %d %+v", respBad.StatusCode, errBody)
+		}
+	})
+
+	t.Run("deduplicates when media already holds DataRoot", func(t *testing.T) {
+		media := t.TempDir()
+		internal := filepath.Join(media, internalDriveName)
+		os.MkdirAll(internal, 0o755)
+		ui := New(Config{AccessToken: "c", MediaRoot: media, DataRoot: internal, StateDir: t.TempDir()}, nil)
+		drives := ui.dropDrives()
+		if len(drives) != 1 || drives[0].Name != internalDriveName || drives[0].Kind != "internal" || drives[0].Path != internal {
+			t.Fatalf("expected single deduped internal drive, got %+v", drives)
+		}
+	})
+
+	t.Run("avoids name collision with removable drive named az01-internal", func(t *testing.T) {
+		media := t.TempDir()
+		os.MkdirAll(filepath.Join(media, internalDriveName), 0o755)
+		data := t.TempDir()
+		ui := New(Config{AccessToken: "c", MediaRoot: media, DataRoot: data, StateDir: t.TempDir()}, nil)
+		drives := ui.dropDrives()
+		if len(drives) != 2 {
+			t.Fatalf("expected 2 drives, got %+v", drives)
+		}
+		if drives[0].Name != internalDriveName || drives[0].Kind == "internal" {
+			t.Fatalf("media drive misclassified: %+v", drives[0])
+		}
+		if drives[1].Name != "internal" || drives[1].Kind != "internal" || drives[1].Path != data {
+			t.Fatalf("fallback internal drive mismatch: %+v", drives[1])
+		}
+	})
+
+	t.Run("refuses symlinked DataRoot", func(t *testing.T) {
+		media := t.TempDir()
+		realData := t.TempDir()
+		linkData := filepath.Join(t.TempDir(), "data-link")
+		os.Symlink(realData, linkData)
+		ui := New(Config{AccessToken: "c", MediaRoot: media, DataRoot: linkData, StateDir: t.TempDir()}, nil)
+		if drives := ui.dropDrives(); len(drives) != 0 {
+			t.Fatalf("symlinked DataRoot accepted: %+v", drives)
+		}
+	})
+}
+
+func TestWiFiDropConsoleUIContract(t *testing.T) {
+	b, err := assets.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(b)
+	for _, want := range []string{
+		`o.value='';o.textContent=t('noDrive')`,
+		`id==='rbWbDrive'?lastDrives.filter(d=>d.kind!=='internal'):lastDrives`,
+		`x.onerror=x.onabort=x.ontimeout=()=>bad(Error(t('netDown')))`,
+		`catch(err){$('dropState').textContent=(err&&err.message)||t('netDown')`,
+		`finally{$('dropProgress').hidden=true;$('dropProgress').value=0;$('dropFiles').value=''}`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("index.html missing %q", want)
+		}
+	}
+}

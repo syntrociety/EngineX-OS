@@ -5,18 +5,12 @@ import (
 	"bytes"
 	"cmp"
 	"compress/zlib"
-	"context"
-	"database/sql"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
 	"math"
-	"net/url"
-	"path/filepath"
 	"slices"
-	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/Cd1s/EngineX-OS/pkg/rekordbox"
@@ -28,10 +22,22 @@ var little = binary.LittleEndian
 func QCompress(raw []byte) ([]byte, error) {
 	var out bytes.Buffer
 	_ = binary.Write(&out, big, uint32(len(raw)))
-	// A new compressor is about a megabyte: one per blob was most of a 20 000-track import's time (#301).
-	w := zlibWriters.Get().(*zlib.Writer)
-	defer zlibWriters.Put(w)
-	w.Reset(&out)
+	// Keep compressors across GC cycles: under -race, sync.Pool drops ~1 MiB
+	// deflate tables on every GC and triggers repeated large allocations (#301).
+	var w *zlib.Writer
+	select {
+	case w = <-zlibWriters:
+		w.Reset(&out)
+	default:
+		w = zlib.NewWriter(&out)
+	}
+	defer func() {
+		w.Reset(io.Discard)
+		select {
+		case zlibWriters <- w:
+		default:
+		}
+	}()
 	if _, e := w.Write(raw); e != nil {
 		return nil, e
 	}
@@ -41,7 +47,7 @@ func QCompress(raw []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-var zlibWriters = sync.Pool{New: func() any { return zlib.NewWriter(nil) }}
+var zlibWriters = make(chan *zlib.Writer, 16)
 
 // QUncompress is bounded and rejects both trailing compressed data and incorrect lengths.
 func QUncompress(blob []byte, limit int) ([]byte, error) {
@@ -78,6 +84,8 @@ type Performance struct {
 	TrackData, Overview, Beats, QuickCues, Loops []byte
 	ActiveLoops                                  uint32
 	Complete                                     bool
+	// Digest is WrittenDigest of Beats, QuickCues and Loops when the builder has it already.
+	Digest []byte
 }
 
 func put(b *bytes.Buffer, order binary.ByteOrder, v any) { _ = binary.Write(b, order, v) }
@@ -90,20 +98,6 @@ func label(b *bytes.Buffer, s string) { // Engine uses an 8-bit UTF-8 byte lengt
 	}
 	b.WriteByte(byte(len(s)))
 	b.WriteString(s)
-}
-
-// EncodePerformance never synthesizes cues. Missing hot slots have position -1;
-// the first memory cue is used as main cue. Engine's native quickCues has
-// exactly eight slots; appending memory cues would produce an unsupported blob.
-// beatPositions returns each beat's sample offset. PQTZ times are whole
-// milliseconds, so using them directly gives a 130 BPM track spacings of 461 and
-// 462 ms, and Engine's per-beat BPM then jumps between 130.15 and 129.87. Beats in
-// a constant-BPM run are instead placed at one exact step from the run's first
-// beat. The step is 60/BPM unless the 0.01-precision BPM would leave the last beat
-// over 1 ms from its exported time; a long run then uses the step between its end
-// times, because at 130 BPM that rounding alone can reach 18 ms over 1000 beats.
-func beatPositions(beats []rekordbox.Beat, sampleRate float64) []float64 {
-	return beatPositionsWithOffset(beats, sampleRate, 0)
 }
 
 func beatPositionsWithOffset(beats []rekordbox.Beat, sampleRate, offsetSamples float64) []float64 {
@@ -174,10 +168,6 @@ func TrackDataPeaks(track, overview []byte) []byte {
 	return out
 }
 
-// overviewBatch is how many overviews FillOverviewMaxima reads and commits at a time. A
-// variable only for tests.
-var overviewBatch = 256
-
 // OverviewMaxima returns raw overviewWaveFormData with its 3-byte band-maxima
 // trailer populated if the trailer was zero and the waveform has non-zero bins.
 func OverviewMaxima(raw []byte) []byte {
@@ -201,99 +191,15 @@ func OverviewMaxima(raw []byte) []byte {
 	return out
 }
 
-// FillOverviewMaxima completes the overviews that end in a zero triple where Engine expects
-// each band's maximum, the value it scales that band by. An earlier build imported them so,
-// and they stay so in a row Engine has written again: once it has loaded a track it writes
-// the row back with the overview as it read it and without the mark of an import
-// (thirdPartySourceId), so that mark does not say which rows are meant. Engine's own
-// analysis ends in the maxima, and an overview that is all zero stays as it is.
-// It commits a batch at a time and stops at deadline (zero: none): the mount hook kills
-// rb-bridge when its time is up. After each batch it records how far it has come
-// (OverviewProgress), and the next mount goes on from there: a library whose finished
-// part alone takes a mount's time to read would never be finished otherwise. done reports
-// that it has been through every overview.
-func FillOverviewMaxima(ctx context.Context, mount string, deadline time.Time) (done bool, err error) {
-	return fillOverviewMaxima(ctx, mount, deadline, time.Now)
-}
-
-func fillOverviewMaxima(ctx context.Context, mount string, deadline time.Time, now func() time.Time) (bool, error) {
-	progress := ReadOverviewProgress(mount)
-	if progress.done {
-		return true, nil
-	}
-	dbPath := filepath.Join(mount, "Engine Library", "Database2", "m.db")
-	if err := safeFile(dbPath); err != nil {
-		return false, err
-	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: dbPath}).String()+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		return false, err
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	for {
-		if !deadline.IsZero() && !now().Before(deadline) {
-			return false, nil
-		}
-		n, last, err := fillOverviewBatch(ctx, db, progress.after)
-		if err != nil {
-			return false, err
-		}
-		// Only what is committed counts: killed before the next line, the next mount reads
-		// this batch once more and finds it complete.
-		progress.after, progress.done = last, n < overviewBatch
-		if err := progress.Keep(mount); err != nil || progress.done {
-			return progress.done, err
-		}
-	}
-}
-
-// fillOverviewBatch completes the next overviewBatch overviews past the track after, and
-// returns how many it read and the last track among them.
-func fillOverviewBatch(ctx context.Context, db *sql.DB, after int64) (n int, last int64, err error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT trackId, overviewWaveFormData FROM PerformanceData WHERE trackId>? ORDER BY trackId LIMIT ?`, after, overviewBatch)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer rows.Close()
-	fixed := map[int64][]byte{}
-	for rows.Next() {
-		var blob []byte
-		if err := rows.Scan(&last, &blob); err != nil {
-			return 0, 0, err
-		}
-		n++
-		raw, err := QUncompress(blob, 8<<20)
-		if err != nil || len(raw) < 27 || len(raw)%3 != 0 {
-			continue
-		}
-		updated := OverviewMaxima(raw)
-		if &updated[0] != &raw[0] {
-			if fixed[last], err = QCompress(updated); err != nil {
-				return 0, 0, err
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return 0, 0, err
-	}
-	if err := rows.Close(); err != nil {
-		return 0, 0, err
-	}
-	for id, blob := range fixed {
-		if _, err := tx.ExecContext(ctx, `UPDATE PerformanceData SET overviewWaveFormData=? WHERE trackId=?`, blob, id); err != nil {
-			return 0, 0, err
-		}
-	}
-	return n, last, tx.Commit()
-}
-
 func EncodePerformance(t rekordbox.Track, a *rekordbox.Analysis) (Performance, error) {
+	return encodePerformance(t, a, false)
+}
+
+func encodeCuesOnly(t rekordbox.Track, cues []rekordbox.Cue) (Performance, error) {
+	return encodePerformance(t, &rekordbox.Analysis{Cues: cues}, true)
+}
+
+func encodePerformance(t rekordbox.Track, a *rekordbox.Analysis, cuesOnly bool) (Performance, error) {
 	if a == nil {
 		a = &rekordbox.Analysis{}
 	}
@@ -408,27 +314,29 @@ func EncodePerformance(t rekordbox.Track, a *rekordbox.Analysis) (Performance, e
 			return p, e
 		}
 	}
-	peaks := defaultPeaks
-	if wave != nil && wave.Tag == "PWV7" { // PWV7 bytes share Engine's overview scale
-		for c := range peaks {
-			if top[c] > 0 {
-				peaks[c] = min(1, float64(top[c])*peakPerOverviewByte[c])
+	if !cuesOnly {
+		peaks := defaultPeaks
+		if wave != nil && wave.Tag == "PWV7" { // PWV7 bytes share Engine's overview scale
+			for c := range peaks {
+				if top[c] > 0 {
+					peaks[c] = min(1, float64(top[c])*peakPerOverviewByte[c])
+				}
 			}
 		}
-	}
-	var track bytes.Buffer
-	put(&track, big, float64(sr))
-	put(&track, big, sampleCount)
-	key := uint32(0)
-	if k, ok := EngineKey(t.Key).(int); ok {
-		key = uint32(k)
-	}
-	put(&track, big, key)
-	put(&track, big, peaks)
-	put(&track, big, [3]float64{}) // stem peaks: Engine keeps its own while these are zero
-	p.TrackData, e = QCompress(track.Bytes())
-	if e != nil {
-		return p, e
+		var track bytes.Buffer
+		put(&track, big, float64(sr))
+		put(&track, big, sampleCount)
+		key := uint32(0)
+		if k, ok := EngineKey(t.Key).(int); ok {
+			key = uint32(k)
+		}
+		put(&track, big, key)
+		put(&track, big, peaks)
+		put(&track, big, [3]float64{}) // stem peaks: Engine keeps its own while these are zero
+		p.TrackData, e = QCompress(track.Bytes())
+		if e != nil {
+			return p, e
+		}
 	}
 	var hot [8]*rekordbox.Cue
 	var memory []rekordbox.Cue
@@ -469,11 +377,13 @@ func EncodePerformance(t rekordbox.Track, a *rekordbox.Analysis) (Performance, e
 		writeCue(c)
 	}
 	main := float64(-1)
+	var mainAdjusted byte
 	if len(memory) > 0 {
 		main = max(0, float64(memory[0].TimeMS)*float64(sr)/1000-offset)
+		mainAdjusted = 1
 	}
 	put(&q, big, main)
-	q.WriteByte(0)
+	q.WriteByte(mainAdjusted)
 	put(&q, big, main)
 	p.QuickCues, e = QCompress(q.Bytes())
 	if e != nil {
@@ -550,7 +460,7 @@ func WaveRGB(w rekordbox.Waveform, i int) [3]byte {
 	}
 	p := w.Data[int(offset):]
 	switch w.Tag {
-	case "PWV7":
+	case "PWV7", "PWV6":
 		if w.EntryBytes >= 3 {
 			return [3]byte{p[0], p[1], p[2]}
 		}

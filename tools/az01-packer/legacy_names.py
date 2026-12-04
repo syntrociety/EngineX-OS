@@ -13,8 +13,13 @@ def managed_paths(managed):
     """Clear upper-layer files left by old released images before installing ours."""
     managed += sorted({p.replace('enginex', 'sc5000') for p in managed} - set(managed))
     # default/*-perf is retired (5.3.0.5, #298): no image ships it, so name it to drop old copies.
+    # rb-bridge.service and enginex-deemixd.service moved in-process into stream-sync (3-in-1):
+    # clear any stale multi-user.target.wants symlinks from upgrading Gen-1 /etc upper layers.
     return sorted(set(managed) | {'sc5000', 'sc5000/stems-runtime-prepare', 'enginex',
-                                  'dnsmasq.d/sc5000-telemetry.conf', 'default/sc5000-perf', 'default/enginex-perf'})
+                                  'dnsmasq.d/sc5000-telemetry.conf', 'default/sc5000-perf', 'default/enginex-perf',
+                                  'systemd/system/multi-user.target.wants/rb-bridge.service',
+                                  'systemd/system/multi-user.target.wants/enginex-deemixd.service',
+                                  'systemd/system/multi-user.target.wants/sc5000-deemixd.service'})
 DATA_DIR = '/data/sc5000-custom'  # Legacy migration fixture or reader.
 CUSTOM_ENV = 'SC5000_CUSTOM'  # Legacy migration fixture or reader.
 ALSA_ENV = 'SC5000_ALSA_OVERLAY'  # Legacy migration fixture or reader.

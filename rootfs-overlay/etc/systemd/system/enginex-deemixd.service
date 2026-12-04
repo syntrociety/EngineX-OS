@@ -3,7 +3,7 @@ Description=EngineX Deezer Download Queue (127.0.0.1:6595)
 # Not before enginex-prepare: it renames the legacy data directory to /data/enginex
 # and leaves a symlink, and the suite writes there (enginex-suite-exec: bin/) (#103).
 Wants=enginex-prepare.service
-After=local-fs.target network.target data.mount enginex-prepare.service
+After=local-fs.target data.mount enginex-prepare.service
 
 [Service]
 Type=simple

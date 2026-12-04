@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	"github.com/Cd1s/EngineX-OS/pkg/bridge"
+	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
+	"github.com/Cd1s/EngineX-OS/pkg/resourceguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,7 +32,8 @@ import (
 // library before Engine sees the stick. It waits while any deck holds a track from the stick,
 // loaded, playing or not: Engine could not save that track's play count or edits after the
 // remount ("pool is disposed"). A stick the DJ ejected (the hook's mark) is never mounted again,
-// and one ejected or pulled meanwhile publishes at its next insert.
+// and one ejected or pulled meanwhile publishes at its next insert. When the decks are clear and a
+// next library waits, the rows the deck wrote meanwhile are taken into it first (design 1.11 item 6).
 //
 // EngineX peers report loaded tracks through /peer/decks. Silent peers cannot report an
 // unload, so they do not block forever: publication also requires a quiet window with no
@@ -53,6 +57,11 @@ var (
 	ownDecks = func() ([]string, bool) { return decksAt("127.0.0.1:8080") }
 	// peerDecks asks an Engine Link peer's stream-sync the same: an EngineX deck answers.
 	peerDecks = func(ip net.IP) ([]string, bool) { return decksAt(net.JoinHostPort(ip.String(), "8080")) }
+	// takeDeckRows takes the rows the deck wrote since the job's last pass into a next library that
+	// waits for this remount, reporting whether it looked or failed.
+	takeDeckRows    = bridge.TakeDeckRowsChecked
+	deckRowPasses   = 3 // a library the deck goes on writing is left to the window after this many
+	deckRowFailures = 3 // repeated takeDeckRows failures defer and eventually abort remount safely
 )
 
 // decksAt reads the decks an EngineX stream-sync at addr serves the other player
@@ -208,13 +217,35 @@ func remountUnit(mount string) string {
 	return fmt.Sprintf("enginex-rb-remount-%016x.service", h.Sum64())
 }
 
+// publishMark says that the next mount of the volume is the remount the background job asked
+// for: nobody waits for the stick, so that window spends all its time on staged data.
+func publishMark(mount string) string {
+	h := fnv.New64a()
+	h.Write([]byte(mount))
+	return filepath.Join(ejectMarkDir, fmt.Sprintf("enginex-rb-publish-%016x", h.Sum64()))
+}
+
+// takePublishMark reports and removes a fresh publish mark of mount.
+func takePublishMark(mount string) bool {
+	p := publishMark(mount)
+	st, err := os.Lstat(p)
+	if err != nil {
+		return false
+	}
+	_ = os.Remove(p)
+	return st.Mode().IsRegular() && time.Since(st.ModTime()) < 2*remountLimit
+}
+
 // startRemount starts --remount in a unit of its own: the hook stops the import job at the remove.
 var startRemount = func(mount string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	args := []string{"--unit=" + remountUnit(mount), "--collect", "--no-block", "--quiet", exe}
+	args := []string{"--unit=" + remountUnit(mount), "--collect", "--no-block", "--quiet",
+		"--slice=enginex-background.slice", "--property=CPUAffinity=3", "--nice=19",
+		"--property=CPUSchedulingPolicy=idle", "--property=IOSchedulingClass=idle", "--property=TimeoutStopSec=5",
+		"--setenv=GOMAXPROCS=1", "--setenv=GOMEMLIMIT=128MiB", exe}
 	if filepath.Base(exe) != "rb-bridge" {
 		args = append(args, "rb-bridge")
 	}
@@ -229,6 +260,7 @@ func runRemount(ctx context.Context, mount string) error {
 	if !filepath.IsAbs(mount) {
 		return fmt.Errorf("--remount must be absolute")
 	}
+	_ = applyRBBridgeResourceGuard(resourceguard.DefaultConfig())
 	ctx, cancel := context.WithCancel(ctx)
 	rep := newDriveReporter(mount)
 	done := make(chan struct{})
@@ -245,6 +277,10 @@ func runRemount(ctx context.Context, mount string) error {
 }
 
 func remount(ctx context.Context, mount string, rep *usbLoadingReporter) error {
+	if rwHFS(mount) {
+		log.Printf("rb-bridge: %s is read-write HFS+ and is never remounted; its next insert publishes", mount)
+		return nil
+	}
 	dev, devno, err := mountDevice(mount)
 	if err != nil {
 		return err
@@ -257,7 +293,7 @@ func remount(ctx context.Context, mount string, rep *usbLoadingReporter) error {
 		quietSince = st.ModTime()
 	}
 	waiting := false
-	for clear := 0; clear < 2; {
+	for clear, passes, failPasses := 0, 0, 0; clear < 2; {
 		if !mounted(mount) || ejected() {
 			return nil // ejected or pulled: the next mount publishes
 		}
@@ -278,12 +314,44 @@ func remount(ctx context.Context, mount string, rep *usbLoadingReporter) error {
 		} else {
 			clear++
 		}
+		// The decks are clear. What the deck wrote to the library while a next one waited is taken
+		// into it now, with no window's limit, so that the remount's window only renames whatever
+		// the library's size. Looking for it reads every row (seconds on a big library): the decks
+		// are looked at again afterwards.
+		if clear == 2 && passes < deckRowPasses {
+			looked, takeErr := takeRowsWhileMounted(ctx, mount, ejected)
+			if takeErr != nil {
+				if !mounted(mount) || ejected() || ctx.Err() != nil {
+					return nil
+				}
+				failPasses++
+				if failPasses >= deckRowFailures {
+					return fmt.Errorf("take deck rows on %s: %w", mount, takeErr)
+				}
+				log.Printf("rb-bridge: %s defers remount after deck-row pass failed (%d/%d): %v", mount, failPasses, deckRowFailures, takeErr)
+				clear, wait = 0, deckWait
+			} else {
+				failPasses = 0
+				if looked {
+					clear, wait = 0, 0
+					passes++
+				}
+			}
+		}
+		if !mounted(mount) || ejected() {
+			return nil
+		}
 		if err = sleepCtx(ctx, wait); err != nil {
 			return nil
 		}
 	}
 	rep.Publishing()
 	start := time.Now()
+	pre, err := readRemountPending(mount)
+	if err != nil {
+		return err
+	}
+	_ = os.WriteFile(publishMark(mount), nil, 0o600)
 	if err = os.WriteFile(uevent, []byte("remove"), 0); err != nil {
 		return fmt.Errorf("remove %s: %w", dev, err)
 	}
@@ -295,6 +363,7 @@ func remount(ctx context.Context, mount string, rep *usbLoadingReporter) error {
 	if pollUntil(ctx, closeLimit, func() bool { return !engineHolds(devno) }) != nil {
 		log.Printf("rb-bridge: Engine still holds files of %s; mounting it again anyway", dev)
 	}
+	cleanupEmptyMountDir(ctx, mount)
 	if ejected() {
 		return nil
 	}
@@ -304,8 +373,158 @@ func remount(ctx context.Context, mount string, rep *usbLoadingReporter) error {
 	if err = pollUntil(ctx, remountLimit, func() bool { return mounted(mount) }); err != nil {
 		return fmt.Errorf("%s not mounted again", dev)
 	}
+	if err = verifyRemountPublished(mount, pre); err != nil {
+		if errors.Is(err, ErrRemountDiscarded) {
+			log.Printf("rb-bridge: %s obsolete pending library was discarded rather than published: %v", mount, err)
+		}
+		return err
+	}
 	log.Printf("rb-bridge: %s published by a remount in %s", mount, time.Since(start).Round(10*time.Millisecond))
 	return nil
+}
+
+// ErrRemountDiscarded indicates pending publish files were discarded rather than promoted into m.db.
+var ErrRemountDiscarded = errors.New("pending next library discarded")
+
+type remountPending struct {
+	hadNextDB      bool
+	hadSwap        bool
+	hadBrowseSwap  bool
+	wantUUID       string
+	wantCommit     int64
+	wantMode       string
+	hadPendingSnap bool
+	snapCommit     int64
+	snapApplied    int64
+	snapPending    rbstate.Pending
+}
+
+func remountFilePresent(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func readRemountPending(mount string) (remountPending, error) {
+	dbDir := filepath.Join(mount, "Engine Library", "Database2")
+	hasNext, err := remountFilePresent(filepath.Join(dbDir, ".rb-next.db"))
+	if err != nil {
+		return remountPending{}, fmt.Errorf("%s pre-remount check .rb-next.db: %w", mount, err)
+	}
+	hasSwap, err := remountFilePresent(filepath.Join(dbDir, rbstate.SwapName))
+	if err != nil {
+		return remountPending{}, fmt.Errorf("%s pre-remount check %s: %w", mount, rbstate.SwapName, err)
+	}
+	hasBrowseSwap, err := remountFilePresent(filepath.Join(dbDir, rbstate.BrowseSwapName))
+	if err != nil {
+		return remountPending{}, fmt.Errorf("%s pre-remount check %s: %w", mount, rbstate.BrowseSwapName, err)
+	}
+	p := remountPending{
+		hadNextDB:     hasNext,
+		hadSwap:       hasSwap,
+		hadBrowseSwap: hasBrowseSwap,
+	}
+	if hasSwap {
+		swapHdr, err := rbstate.ReadHeaderFile(filepath.Join(dbDir, rbstate.SwapName))
+		if err != nil {
+			return remountPending{}, fmt.Errorf("%s pre-remount read %s header: %w", mount, rbstate.SwapName, err)
+		}
+		p.wantUUID = swapHdr.LibraryUUID
+		p.wantCommit = swapHdr.Commit
+		p.wantMode = swapHdr.Mode
+	}
+	hdr, err := rbstate.ReadHeader(dbDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, rbstate.ErrNoSnapshot) {
+			return remountPending{}, fmt.Errorf("%s pre-remount read snapshot header: %w", mount, err)
+		}
+	} else if !hdr.Pending.None() {
+		p.hadPendingSnap = true
+		p.snapCommit = hdr.Commit
+		p.snapApplied = hdr.Applied
+		p.snapPending = hdr.Pending
+	}
+	return p, nil
+}
+
+// verifyRemountPublished confirms the mount hook actually consumed and published the intended
+// pending artifacts during the remount instead of silently skipping or discarding them.
+func verifyRemountPublished(mount string, pre remountPending) error {
+	dbDir := filepath.Join(mount, "Engine Library", "Database2")
+	for _, item := range []struct {
+		had  bool
+		file string
+		msg  string
+	}{
+		{pre.hadNextDB, ".rb-next.db", "next library (.rb-next.db still present)"},
+		{pre.hadSwap, rbstate.SwapName, fmt.Sprintf("snapshot (%s still present)", rbstate.SwapName)},
+		{pre.hadBrowseSwap, rbstate.BrowseSwapName, fmt.Sprintf("browse index (%s still present)", rbstate.BrowseSwapName)},
+	} {
+		if !item.had {
+			continue
+		}
+		present, err := remountFilePresent(filepath.Join(dbDir, item.file))
+		if err != nil {
+			return fmt.Errorf("%s remount verification failed checking %s: %w", mount, item.file, err)
+		}
+		if present {
+			return fmt.Errorf("%s remounted without publishing pending %s", mount, item.msg)
+		}
+	}
+	if pre.hadSwap {
+		after, err := rbstate.ReadHeader(dbDir)
+		if err != nil {
+			return fmt.Errorf("%s remount verification failed reading published snapshot header: %w", mount, err)
+		}
+		liveUUID, liveCommit, err := bridge.LiveLibraryIdentity(context.Background(), dbDir)
+		if err != nil {
+			return fmt.Errorf("%s remount verification failed reading live m.db identity: %w", mount, err)
+		}
+		if (pre.wantUUID != "" && (after.LibraryUUID != pre.wantUUID || liveUUID != pre.wantUUID)) ||
+			(pre.wantCommit != 0 && (after.Commit != pre.wantCommit || liveCommit != pre.wantCommit)) {
+			return fmt.Errorf("%s remount discarded pending swap (%s/%d); live is %s/%d (snapshot %s/%d): %w",
+				mount, pre.wantUUID, pre.wantCommit, liveUUID, liveCommit, after.LibraryUUID, after.Commit, ErrRemountDiscarded)
+		}
+		if pre.wantMode == rbstate.ModeOnDemand && !rbstate.BrowseIndexMatches(dbDir, after) {
+			return fmt.Errorf("%s remount verification failed: %s does not match published snapshot generation", mount, rbstate.BrowseIndexName)
+		}
+	}
+	if !pre.hadNextDB && !pre.hadSwap && !pre.hadBrowseSwap && pre.hadPendingSnap {
+		after, err := rbstate.ReadHeader(dbDir)
+		if err != nil {
+			return fmt.Errorf("%s remount verification failed reading snapshot header: %w", mount, err)
+		}
+		if after.Commit == pre.snapCommit && after.Applied == pre.snapApplied && after.Pending == pre.snapPending {
+			return fmt.Errorf("%s remounted without applying pending library state", mount)
+		}
+	}
+	return nil
+}
+
+// takeRowsWhileMounted is takeDeckRows, stopped when the stick is ejected or gone: the pass holds
+// files of the stick open and writes its next library, and after an Eject nothing may (the hook
+// marks the eject before its own pass and the unmount, and stops only the import job's unit).
+// It looks every 100 ms: the unmount follows the mark by the start of the hook's own pass.
+func takeRowsWhileMounted(ctx context.Context, mount string, ejected func() bool) (bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for sleepCtx(ctx, min(remountWait, 100*time.Millisecond)) == nil {
+			if ejected() || !mounted(mount) {
+				cancel()
+			}
+		}
+	}()
+	looked, err := takeDeckRows(ctx, mount)
+	cancel()
+	<-done
+	return looked, err
 }
 
 // mountID is the id of the mount at mount, "" when there is none.
@@ -370,6 +589,39 @@ func mountDevice(mount string) (string, uint64, error) {
 		return "", 0, fmt.Errorf("%s is not mounted from a device", mount)
 	}
 	return dev, devno, nil
+}
+
+// rwHFS reports a read-write HFS+ volume on the kernel driver (hfsplus, hfsplusx). It is never
+// remounted. Its unmount is never lazy (edisksd_hook.c mnt_context_enable_lazy), and edisksd
+// forgets the volume at the remove whether that unmount goes through or not: with Engine still
+// closing its library it stayed mounted and gone from Engine, or the hook took the remove for an
+// Eject and no add followed (right deck, 2026-11-29). Its next insert swaps the next library in.
+func rwHFS(mount string) bool {
+	f, err := os.Open(mountinfoPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<20)
+	rw := false
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 10 || strings.ReplaceAll(fields[4], `\040`, " ") != mount {
+			continue
+		}
+		// Read-write on the mount (field 6) and on the superblock (after the fstype and the source): a
+		// driver that turned the volume read-only after an error keeps "rw" on the mount (review Finding 6;
+		// edisksd_hook.c reads ST_RDONLY, which has both).
+		for i := 6; i < len(fields)-1; i++ {
+			if fields[i] == "-" {
+				rw = (fields[i+1] == "hfsplus" || fields[i+1] == "hfsplusx") && slices.Contains(strings.Split(fields[5], ","), "rw") &&
+					i+3 < len(fields) && slices.Contains(strings.Split(fields[i+3], ","), "rw")
+				break
+			}
+		}
+	}
+	return rw
 }
 
 // engines are the pids of Engine.
@@ -453,4 +705,45 @@ func engineHolds(devno uint64) bool {
 		}
 	}
 	return false
+}
+
+// cleanupEmptyMountDir removes an unmounted, empty mount directory (for example a stale
+// /media/<label> dir left by an earlier kernel/udisks unmount) before writing "add" to uevent
+// so udisks does not create /media/<label>1 on re-mount.
+func cleanupEmptyMountDir(ctx context.Context, mount string) {
+	clean := filepath.Clean(mount)
+	if clean == "" || clean == "." || filepath.Dir(clean) == clean {
+		return
+	}
+	if mounted(clean) {
+		return
+	}
+	st, err := os.Lstat(clean)
+	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	for i := 0; i < 5; i++ {
+		if mounted(clean) {
+			return
+		}
+		entries, err := os.ReadDir(clean)
+		if err != nil || len(entries) != 0 {
+			return
+		}
+		err = os.Remove(clean)
+		if err == nil || os.IsNotExist(err) {
+			if err == nil {
+				log.Printf("rb-bridge: removed leftover empty mount directory %s before remount add", clean)
+			}
+			return
+		}
+		if !errors.Is(err, syscall.EBUSY) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

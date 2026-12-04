@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -18,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -25,8 +27,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Cd1s/EngineX-OS/pkg/bridge"
+	"github.com/Cd1s/EngineX-OS/pkg/compat"
 	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
 	"github.com/Cd1s/EngineX-OS/pkg/prolink"
+	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
 	"github.com/Cd1s/EngineX-OS/pkg/rekordbox"
 )
 
@@ -96,6 +101,9 @@ func displayPeerID(p peerDeck) string {
 	id := p.Link
 	if id == "" {
 		id = p.ip
+	}
+	if p.GridGen != "" {
+		return fmt.Sprintf("peer:%s:%d:%s:%s", id, p.Deck, p.Key, p.GridGen)
 	}
 	return fmt.Sprintf("peer:%s:%d:%s", id, p.Deck, p.Key)
 }
@@ -174,6 +182,39 @@ func placeDisplayPeers(peers map[int]peerDeck, role string, now time.Time) map[i
 	return placed
 }
 
+// peerDisplayDeck is one EngineX peer's deck on the display path, placed on deck, and the entry
+// its picture comes from (nil until that is ready). No file, no copy, nothing for Engine to load.
+func (s *Server) peerDisplayDeck(p peerDeck, deck int, now time.Time) (deckState, *shadowDisplayEntry) {
+	p = s.localPeerTrack(p, now)
+	d := p.deckState
+	d.Deck, d.Key = deck, displayTrackKey(p)
+	d.Src = 0
+	if p.Deck != deck {
+		d.Src = p.Deck
+	}
+	d.LineIn = false
+	d.Stale = p.Stale || now.Sub(p.at) >= 2*time.Second
+	if d.Playing && !p.Scratch {
+		if !p.Stale {
+			d.PositionMS, d.Rate = p.carried(min(2*time.Second, max(0, now.Sub(p.at))))
+		}
+	}
+	d.Path, d.Ext, d.Net = "", "", ""
+	d.DisplayOnly = true
+	d.Progress, d.Error = 0, ""
+	d.At = now.UnixMilli()
+	var e *shadowDisplayEntry
+	if p.Key != "" {
+		e = s.ensureShadowDisplay(p, now)
+		d.Loading = e == nil
+		d.DisplayDetail = e != nil && e.asset != nil && !e.asset.DetailPending
+		if e != nil && e.asset != nil && e.asset.DetailPending {
+			d.Progress = e.asset.DetailProgress // as of the last re-read, every 2 s
+		}
+	}
+	return d, e
+}
+
 // shadowComposeDisplay has no file resolver, download, EXPF or Engine control
 // path. Even a locally accessible peer file must not load into Engine.
 func (s *Server) shadowComposeDisplay(role string, now time.Time, lines ...[]int) []deckState {
@@ -202,34 +243,17 @@ func (s *Server) shadowComposeDisplay(role string, now time.Time, lines ...[]int
 		}
 		candidates = append(candidates, deck)
 	}
+	if len(consoleLines) == 0 {
+		yieldEmptyPeersForCDJs(peers, candidates, s.mergedDevices(), now)
+	}
 	for _, deck := range candidates {
 		p, ok := peers[deck]
 		if !ok {
 			free = append(free, deck)
 			continue
 		}
-		p = s.localPeerTrack(p, now)
-		d := p.deckState
-		d.Deck, d.Key = deck, displayTrackKey(p)
-		d.LineIn = false
-		d.Stale = p.Stale || now.Sub(p.at) >= 2*time.Second
-		if d.Playing && !p.Scratch {
-			if !p.Stale {
-				d.PositionMS, d.Rate = p.carried(min(2*time.Second, max(0, now.Sub(p.at))))
-			}
-		}
-		d.Path, d.Ext, d.Net = "", "", ""
-		d.DisplayOnly = true
-		d.Progress, d.Error = 0, ""
-		d.At = now.UnixMilli()
-		if p.Key != "" {
-			e := s.ensureShadowDisplay(p, now)
-			d.Loading = e == nil
-			d.DisplayDetail = e != nil && e.asset != nil && !e.asset.DetailPending
-			if e != nil && e.asset != nil && e.asset.DetailPending {
-				d.Progress = e.asset.DetailProgress // as of the last re-read, every 2 s
-			}
-		}
+		d, _ := s.peerDisplayDeck(p, deck, now)
+		d.Player, d.Model = 0, "" // only a console's Line In lane uses them
 		out = append(out, d)
 	}
 	if len(consoleLines) > 0 {
@@ -249,7 +273,6 @@ func (s *Server) shadowComposeDisplay(role string, now time.Time, lines ...[]int
 // (lineIn: the decks are the console's Line In channels). Only cached
 // rekordbox analysis is used here, never shadowFetchCDJ/audio.
 func (s *Server) shadowDisplayCDJs(free []int, lineIn bool, now time.Time, only map[int]string) []deckState {
-	sh := s.shadow
 	devices := s.mergedDevices()
 	var lineFree []int
 	if lineIn {
@@ -261,38 +284,47 @@ func (s *Server) shadowDisplayCDJs(free []int, lineIn bool, now time.Time, only 
 		if only != nil && !ok {
 			continue
 		}
-		d := deckState{Deck: deck, DisplayOnly: true, LineIn: lineIn, Fallback: why, Title: dev.Title, Artist: dev.Artist, DurationMS: float64(dev.DurationMS), MetadataOnly: true, Playing: dev.Playing, PositionMS: float64(dev.PlayPositionMS), Pitch: dev.Pitch, Master: new(dev.Master), Lead: new(dev.Master), Sync: dev.Sync, BPM: dev.BPM, At: now.UnixMilli()}
-		if dev.TrackID != 0 {
-			host := net.ParseIP(dev.Address)
-			if dev.SourcePlayer != dev.Number {
-				host = sourceHost(prolink.ExportStatus{}, devices, dev.SourcePlayer)
-			}
-			version := ""
-			if s.loadUI().ProlinkShare && s.prolinkExport != nil {
-				version = s.prolinkExport.DisplayMediaCache().MediaIdentity(dev, host)
-			}
-			d.Key = fmt.Sprintf("cdj:%s:%d:%d:%d:%s", host, dev.SourcePlayer, dev.SourceSlot, dev.TrackID, version)
-			slot := s.ensureCDJDisplay(dev, host, d.Key, version, now)
-			d.MetadataOnly = slot == nil
-			if slot != nil && slot.asset != nil {
-				if d.DurationMS == 0 && slot.asset.DurationMS > 0 {
-					d.DurationMS = slot.asset.DurationMS
-				}
-				if d.KeyName == "" && slot.asset.KeyName != "" {
-					d.KeyName = slot.asset.KeyName
-				}
-				if d.BPM == 0 && slot.asset.BPM > 0 {
-					d.BPM = slot.asset.BPM
-				}
-			}
-		}
-		sh.mu.Lock()
-		d.PositionMS, d.Playing = sh.cdjPlayhead(dev, d.Playing, d.Pitch, now)
-		d.Scratch = sh.cdj[dev.Number].scratch
-		sh.mu.Unlock()
+		d, _ := s.cdjDisplayDeck(dev, deck, lineIn, why, devices, now)
 		out = append(out, d)
 	}
 	return out
+}
+
+// cdjDisplayDeck is one CDJ's state on the display path, shown on deck, and the entry its picture
+// comes from (nil without cached analysis). Only cached rekordbox analysis, never audio.
+func (s *Server) cdjDisplayDeck(dev prolink.Device, deck int, lineIn bool, why string, devices []prolink.Device, now time.Time) (deckState, *shadowDisplayEntry) {
+	sh := s.shadow
+	var slot *shadowDisplayEntry
+	d := deckState{Deck: deck, DisplayOnly: true, LineIn: lineIn, Fallback: why, Title: dev.Title, Artist: dev.Artist, DurationMS: float64(dev.DurationMS), MetadataOnly: true, Playing: dev.Playing, PositionMS: float64(dev.PlayPositionMS), Pitch: dev.Pitch, Master: new(dev.Master), Lead: new(dev.Master), Sync: dev.Sync, BPM: dev.BPM, At: now.UnixMilli()}
+	if dev.TrackID != 0 {
+		host := net.ParseIP(dev.Address)
+		if dev.SourcePlayer != dev.Number {
+			host = sourceHostForDevice(prolink.ExportStatus{}, devices, dev)
+		}
+		version := ""
+		if s.loadUI().ProlinkShare && s.prolinkExport != nil {
+			version = s.prolinkExport.DisplayMediaCache().MediaIdentity(dev, host)
+		}
+		d.Key = fmt.Sprintf("cdj:%s:%d:%d:%d:%s", host, dev.SourcePlayer, dev.SourceSlot, dev.TrackID, version)
+		slot = s.ensureCDJDisplay(dev, host, d.Key, version, now)
+		d.MetadataOnly = slot == nil
+		if slot != nil && slot.asset != nil {
+			if d.DurationMS == 0 && slot.asset.DurationMS > 0 {
+				d.DurationMS = slot.asset.DurationMS
+			}
+			if d.KeyName == "" && slot.asset.KeyName != "" {
+				d.KeyName = slot.asset.KeyName
+			}
+			if d.BPM == 0 && slot.asset.BPM > 0 {
+				d.BPM = slot.asset.BPM
+			}
+		}
+	}
+	sh.mu.Lock()
+	d.PositionMS, d.Playing = sh.cdjPlayhead(dev, d.Playing, d.Pitch, now)
+	d.Scratch = sh.cdj[dev.Number].scratch
+	sh.mu.Unlock()
+	return d, slot
 }
 
 func (s *Server) ensureCDJDisplay(dev prolink.Device, host net.IP, key, version string, now time.Time) *shadowDisplayEntry {
@@ -496,12 +528,15 @@ func (s *Server) fetchShadowDisplay(p peerDeck, id string, slot *shadowDisplayEn
 	var err error
 	if p.local != "" {
 		var own *shadowDisplayAsset
-		if own, err = s.sourceDisplayAsset(ctx, p.local, p.Key, !p.head); err == nil {
+		if own, err = s.sourceDisplayAssetFor(ctx, p.local, p.Key, p.GridGen, !p.head); err == nil {
 			copyAsset := *own // the source cache's asset stays immutable
 			a = &copyAsset
 		}
 	} else {
 		u := fmt.Sprintf("http://%s/peer/decks/%d/display?key=%s", net.JoinHostPort(p.ip, strconv.Itoa(port)), p.Deck, url.QueryEscape(p.Key))
+		if p.GridGen != "" {
+			u += "&gridGen=" + url.QueryEscape(p.GridGen)
+		}
 		if p.head {
 			u += "&detail=0"
 		}
@@ -816,20 +851,20 @@ func renderShadowWaveStyle(w enginedb.DisplayWave, width, height int, style shad
 }
 
 func (s *Server) peerDisplayGet(w http.ResponseWriter, r *http.Request) {
-	path := s.ownDeckFile(r)
-	if path == "" {
+	d, _ := s.ownDeck(r)
+	if d.Path == "" {
 		http.Error(w, "not loaded", http.StatusConflict)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 750*time.Millisecond)
 	defer cancel()
-	a, err := s.sourceDisplayAsset(ctx, path, r.URL.Query().Get("key"), r.URL.Query().Get("detail") != "0")
+	a, err := s.sourceDisplayAssetForDeck(ctx, d, r.URL.Query().Get("key"), r.URL.Query().Get("gridGen"), r.URL.Query().Get("detail") != "0")
 	if err != nil {
 		http.Error(w, "display data not ready", http.StatusNotFound)
 		return
 	}
 	// Recheck after the read: a track switch must not label old data as new.
-	if s.ownDeckFile(r) != path {
+	if s.ownDeckFile(r) != d.Path {
 		http.Error(w, "track changed", http.StatusConflict)
 		return
 	}
@@ -873,41 +908,169 @@ func libraryDisplay(ctx context.Context, f, dataRoot, mediaRoot string) (*shadow
 	return nil, err
 }
 
-func bridgeDisplayWave(ctx context.Context, file, rel string, id int64, rate, durationMS float64) *enginedb.DisplayWave {
-	// rb-bridge's side database is separate from Engine's library and read-only.
-	// Its track IDs belong only to m.db; stm.db can have unrelated matching IDs.
+// bridgeSnapshots keeps the rekordbox bridge's snapshot of each stick's library, read again when
+// the file changes: the detail waveform of a track is in its ANLZ files, and the snapshot says which.
+var bridgeSnapshots = struct {
+	sync.Mutex
+	byDir map[string]*cachedSnapshot
+}{byDir: map[string]*cachedSnapshot{}}
+
+type cachedSnapshot struct {
+	size  int64
+	mtime time.Time
+	snap  *rbstate.Snapshot
+}
+
+func bridgeSnapshot(dbDir string) *rbstate.Snapshot {
+	st, err := os.Stat(filepath.Join(dbDir, rbstate.SnapshotName))
+	if err != nil {
+		return nil
+	}
+	bridgeSnapshots.Lock()
+	defer bridgeSnapshots.Unlock()
+	if c := bridgeSnapshots.byDir[dbDir]; c != nil && c.size == st.Size() && c.mtime.Equal(st.ModTime()) {
+		return c.snap
+	}
+	snap, err := rbstate.Load(dbDir)
+	if err != nil {
+		return nil
+	}
+	if len(bridgeSnapshots.byDir) >= 4 {
+		clear(bridgeSnapshots.byDir)
+	}
+	bridgeSnapshots.byDir[dbDir] = &cachedSnapshot{size: st.Size(), mtime: st.ModTime(), snap: snap}
+	return snap
+}
+
+func bridgeDisplayWave(_ context.Context, file, rel string, id int64, rate, durationMS float64) *enginedb.DisplayWave {
+	// The bridge's snapshot is beside m.db and read-only here. Its track IDs belong only to
+	// m.db; stm.db can have unrelated matching IDs.
 	if filepath.Base(file) != "m.db" {
 		return nil
 	}
-	file = filepath.Join(filepath.Dir(file), ".rb-bridge-state.db")
-	if _, err := os.Stat(file); err != nil {
+	snap := bridgeSnapshot(filepath.Dir(file))
+	if snap == nil {
 		return nil
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: file}).String()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(100)")
-	if err != nil {
+	t, ok := snap.TrackAt(rel)
+	if !ok || t.EngineID != id {
 		return nil
 	}
-	defer db.Close()
-	var b []byte
-	if db.QueryRowContext(ctx, `SELECT substr(a.sourceJSON,1,12582913) FROM BridgeAnalysis a JOIN BridgeState s ON s.trackId=a.trackId WHERE a.trackId=? AND s.path=?`, id, rel).Scan(&b) != nil || len(b) > shadowDisplayLimit {
-		return nil
+	files := enginedb.DetailFiles(t.Built.ANLZ)
+	if len(files) == 0 && t.AnalysisPath != "" {
+		ap := strings.TrimLeft(strings.ReplaceAll(t.AnalysisPath, "\\", "/"), "/")
+		base := strings.TrimSuffix(ap, path.Ext(ap))
+		files = []string{base + ".2EX", base + ".EXT"}
 	}
-	b, err = enginedb.UnpackAnalysis(b, shadowDisplayLimit)
-	if err != nil {
-		return nil
-	}
-	var source struct{ Analysis *rekordbox.Analysis }
-	if json.Unmarshal(b, &source) != nil {
-		return nil
-	}
-	w := enginedb.DisplayWaveFromRekordbox(source.Analysis, rate)
+	// The volume is the directory above Engine Library.
+	a := enginedb.DetailOf(filepath.Dir(filepath.Dir(filepath.Dir(file))), files)
+	w := enginedb.DisplayWaveFromRekordbox(a, rate)
 	if w == nil || math.Abs(float64(len(w.Bands)/3)*w.SamplesPerBin/rate*1000-durationMS) > 100 {
 		return nil
 	}
 	return w
 }
 
+var bridgeOnDemandBuilder = bridge.NewOnDemandBuilder()
+
+func bridgeDisplayArtwork(mount, artworkPath string) []byte {
+	if mount == "" || artworkPath == "" {
+		return nil
+	}
+	clean, err := compat.CleanRelative(artworkPath)
+	if err != nil {
+		return nil
+	}
+	root, err := os.OpenRoot(mount)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	openArt := func(rel string) []byte {
+		f, oerr := root.Open(filepath.FromSlash(rel))
+		if oerr != nil {
+			return nil
+		}
+		defer f.Close()
+		b, rerr := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+		if rerr == nil && validDisplayArtwork(b) {
+			return b
+		}
+		return nil
+	}
+	if b := openArt(clean); b != nil {
+		return b
+	}
+	if res, rerr := compat.NewResolver(mount); rerr == nil {
+		if resolved, rerr := res.Resolve(clean); rerr == nil {
+			return openArt(resolved)
+		}
+	}
+	return nil
+}
+
+func (s *Server) streamDisplay(ctx context.Context, d deckState) (*shadowDisplayAsset, error) {
+	var sig shadowDeckPerfSig
+	if !s.cachedStreamLookup(&sig, d.streamURI) {
+		return nil, os.ErrNotExist
+	}
+	var err error = os.ErrNotExist
+	if titles := s.streamTitles(d); len(titles) > 0 {
+		for _, title := range titles {
+			for _, r := range s.streamRows(ctx, sig, title, d.DurationMS) {
+				var a *shadowDisplayAsset
+				a, err = dbDisplayByID(ctx, r.lib, r.id)
+				if err == nil {
+					return a, nil
+				}
+			}
+		}
+		return nil, err
+	}
+	// Neither gateway nor deck post provided a title yet: match by URI only,
+	// preserving shared-drive collision safety for per-player TIDAL gateway IDs.
+	_, isGatewayID := gatewayTrackID(d.streamURI)
+	var realDeckPath string
+	if isGatewayID && d.Path != "" {
+		if rp, rerr := filepath.EvalSymlinks(d.Path); rerr == nil {
+			realDeckPath = filepath.Clean(rp)
+		}
+	}
+	for _, r := range s.streamRows(ctx, sig, "", d.DurationMS) {
+		if isGatewayID && r.lib != sig.uriSTMPath {
+			if realDeckPath == "" {
+				continue
+			}
+			resolved := resolveStreamingAudioPath(r.lib, r.path, s.shadow.dataRoot)
+			if resolved == "" {
+				continue
+			}
+			realRowPath, rerr := filepath.EvalSymlinks(resolved)
+			if rerr != nil || filepath.Clean(realRowPath) != realDeckPath {
+				continue
+			}
+		}
+		var a *shadowDisplayAsset
+		a, err = dbDisplayByID(ctx, r.lib, r.id)
+		if err == nil {
+			return a, nil
+		}
+	}
+	return nil, err
+}
+
 func dbDisplay(ctx context.Context, file, rel string) (*shadowDisplayAsset, error) {
+	return dbDisplayQuery(ctx, file, rel, 0)
+}
+
+func dbDisplayByID(ctx context.Context, file string, trackID int64) (*shadowDisplayAsset, error) {
+	if trackID <= 0 {
+		return nil, os.ErrNotExist
+	}
+	return dbDisplayQuery(ctx, file, "", trackID)
+}
+
+func dbDisplayQuery(ctx context.Context, file, rel string, trackID int64) (*shadowDisplayAsset, error) {
 	if _, err := os.Stat(file); err != nil {
 		return nil, err
 	}
@@ -925,10 +1088,52 @@ func dbDisplay(ctx context.Context, file, rel string) (*shadowDisplayAsset, erro
 		return nil, err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRowContext(ctx, `SELECT t.id, substr(COALESCE(t.title,''),1,4097), substr(COALESCE(t.artist,''),1,4097), COALESCE(t.bpmAnalyzed,t.bpm,0), t.key,
-		substr(p.trackData,1,4097), substr(p.overviewWaveFormData,1,8388609), substr(p.beatData,1,8388609), substr(p.quickCues,1,65537), substr(p.loops,1,65537)
-		FROM Track t JOIN PerformanceData p ON p.trackId=t.id WHERE t.path=? AND length(p.trackData)>4 AND length(p.overviewWaveFormData)>4 AND length(p.beatData)>4`, rel).
-		Scan(&id, &a.Title, &a.Artist, &a.BPM, &key, &track, &overview, &beats, &cues, &loops)
+	dbDir := filepath.Dir(file)
+	mount := filepath.Dir(filepath.Dir(dbDir))
+	var snapTrack *rbstate.Track
+	if trackID == 0 && filepath.Base(file) == "m.db" {
+		if snap := bridgeSnapshot(dbDir); snap != nil {
+			if st, ok := snap.TrackAt(rel); ok && st != nil && !st.Native {
+				snapTrack = st
+			}
+		}
+	}
+	if trackID > 0 {
+		err = tx.QueryRowContext(ctx, `SELECT t.id, substr(COALESCE(t.title,''),1,4097), substr(COALESCE(t.artist,''),1,4097), COALESCE(t.bpmAnalyzed,t.bpm,0), t.key,
+			substr(p.trackData,1,4097), substr(p.overviewWaveFormData,1,8388609), substr(p.beatData,1,8388609), substr(p.quickCues,1,65537), substr(p.loops,1,65537)
+			FROM Track t JOIN PerformanceData p ON p.trackId=t.id WHERE t.id=? AND length(p.trackData)>4 AND length(p.overviewWaveFormData)>4 AND length(p.beatData)>4`, trackID).
+			Scan(&id, &a.Title, &a.Artist, &a.BPM, &key, &track, &overview, &beats, &cues, &loops)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT t.id, substr(COALESCE(t.title,''),1,4097), substr(COALESCE(t.artist,''),1,4097), COALESCE(t.bpmAnalyzed,t.bpm,0), t.key,
+			substr(p.trackData,1,4097), substr(p.overviewWaveFormData,1,8388609), substr(p.beatData,1,8388609), substr(p.quickCues,1,65537), substr(p.loops,1,65537)
+			FROM Track t JOIN PerformanceData p ON p.trackId=t.id WHERE t.path=? AND length(p.trackData)>4 AND length(p.overviewWaveFormData)>4 AND length(p.beatData)>4`, rel).
+			Scan(&id, &a.Title, &a.Artist, &a.BPM, &key, &track, &overview, &beats, &cues, &loops)
+	}
+	if errors.Is(err, sql.ErrNoRows) && snapTrack != nil {
+		var libUUID string
+		var trackLen int
+		if qerr := tx.QueryRowContext(ctx, `SELECT t.id, COALESCE((SELECT uuid FROM Information LIMIT 1),''), substr(COALESCE(t.title,''),1,4097), substr(COALESCE(t.artist,''),1,4097), COALESCE(t.bpmAnalyzed,t.bpm,0), t.key, COALESCE(t.length,0)
+			FROM Track t WHERE t.path=?`, rel).Scan(&id, &libUUID, &a.Title, &a.Artist, &a.BPM, &key, &trackLen); qerr == nil && (snapTrack.EngineID == 0 || id == snapTrack.EngineID) {
+			engKey := -1
+			if key.Valid {
+				engKey = int(key.Int64)
+			}
+			if od, oerr := bridgeOnDemandBuilder.Build(ctx, bridge.OnDemandRequest{
+				Mount:      mount,
+				UUID:       libUUID,
+				EnginePath: rel,
+				EngineID:   id,
+				EngineKey:  engKey,
+				EngineBPM:  a.BPM,
+				EngineLen:  trackLen,
+			}); oerr == nil {
+				if perf, perr := rbstate.DecodePerf(od.RBXA1); perr == nil {
+					track, overview, beats, cues, loops = perf.TrackData, perf.Overview, perf.Beats, perf.QuickCues, perf.Loops
+					err = nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -941,7 +1146,9 @@ func dbDisplay(ctx context.Context, file, rel string) (*shadowDisplayAsset, erro
 	}
 	// Native Engine 5.3 stores detail only in process memory. A bridge's saved
 	// Rekordbox analysis is the only persisted detailed waveform consumed here.
-	a.Waveform = bridgeDisplayWave(ctx, file, rel, id, a.SampleRate, a.DurationMS)
+	if trackID == 0 {
+		a.Waveform = bridgeDisplayWave(ctx, file, rel, id, a.SampleRate, a.DurationMS)
+	}
 	a.Detail = a.Waveform != nil
 	if a.Detail {
 		a.DetailSource = "rekordbox"
@@ -951,7 +1158,7 @@ func dbDisplay(ctx context.Context, file, rel string) (*shadowDisplayAsset, erro
 		if validDisplayArtwork(cover) {
 			a.Artwork = cover
 		} else if len(hash) == 20 {
-			art := filepath.Join(filepath.Dir(filepath.Dir(file)), "Artwork", base64.RawURLEncoding.EncodeToString(hash)+".jpg")
+			art := filepath.Join(filepath.Dir(dbDir), "Artwork", base64.RawURLEncoding.EncodeToString(hash)+".jpg")
 			if f, e := os.Open(art); e == nil {
 				b, re := io.ReadAll(io.LimitReader(f, (1<<20)+1))
 				f.Close()
@@ -960,6 +1167,9 @@ func dbDisplay(ctx context.Context, file, rel string) (*shadowDisplayAsset, erro
 				}
 			}
 		}
+	}
+	if len(a.Artwork) == 0 && snapTrack != nil && snapTrack.ArtworkPath != "" {
+		a.Artwork = bridgeDisplayArtwork(mount, snapTrack.ArtworkPath)
 	}
 	return a, nil
 }
@@ -973,6 +1183,17 @@ func (s *Server) currentShadowDisplay(r *http.Request) (*shadowDisplayEntry, dec
 	s.uiMu.Lock()
 	v := s.loadUI()
 	s.uiMu.Unlock()
+	if v.ConsoleLineView { // the Line In view: the lane on this channel, by the same mapping the answer used
+		s.shadow.mu.Lock()
+		lines := slices.Clone(s.shadow.lines)
+		s.shadow.mu.Unlock()
+		for _, l := range s.consoleLineLanes(time.Now(), lines) {
+			if l.d.Deck == deck && l.d.Key == key && l.d.DisplayOnly && !l.d.MetadataOnly {
+				return l.e, l.d
+			}
+		}
+		return nil, deckState{}
+	}
 	role := s.activeRole(v)
 	s.shadow.mu.Lock()
 	lines := slices.Clone(s.shadow.lines)
@@ -994,6 +1215,9 @@ func (s *Server) currentShadowDisplay(r *http.Request) (*shadowDisplayEntry, dec
 		// Compose and HTTP use the same placement, including peer priority and
 		// exact current track keys. An old CDJ URL cannot read a different song.
 		for _, d := range s.shadowCompose(role, time.Now(), lines) {
+			if d.Deck == deck && d.Key == key && d.DisplayOnly && !d.MetadataOnly && d.Console > 0 { // a console's deck on this player
+				return s.consoleDeckEntry(d.Console, time.Now()), d
+			}
 			if d.Deck == deck && d.Key == key && d.DisplayOnly && !d.MetadataOnly {
 				c := &s.shadow.display
 				c.mu.Lock()

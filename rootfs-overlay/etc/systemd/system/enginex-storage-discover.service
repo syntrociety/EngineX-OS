@@ -10,6 +10,8 @@ ExecStart=/usr/local/bin/enginex-storage-mount --discover
 CPUAffinity=3
 CPUWeight=10
 IOWeight=10
+Nice=19
+IOSchedulingClass=idle
 Slice=enginex-background.slice
 
 [Install]
